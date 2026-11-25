@@ -286,6 +286,8 @@ impl eframe::App for App {
             power::Act::Suspend.run();
         }
         if self.lock.locked {
+            self.island.close();
+            self.lift_island(None);
             self.close_saver_preview();
             self.companion.close();
             self.shortcut_reference.close();
@@ -909,6 +911,7 @@ impl eframe::App for App {
         let (mut covered, chosen) = if self.config.status_island && self.island_room != egui::Rect::NOTHING {
             (None, self.show_island(ctx, &theme, status_top, overlay, state.as_ref(), animate))
         } else {
+            self.island.close();
             self.lift_island(None);
             let meter = self.osd.show(ctx, &theme, corner, animate);
             let toasts_at = meter.map_or(corner, |meter| corner + vec2(0.0, meter.height() + 8.0));
@@ -1177,7 +1180,9 @@ impl App {
             playing: now.playing,
             stale: island::stale(now.playing, now.age()),
         });
-        let (arriving, waiting, newest) = self.notices.island(island::ARRIVING_FOR);
+        let selected = self.island.selected_notice();
+        let (arriving, waiting, newest) = self.notices.island(island::ARRIVING_FOR, selected);
+        let selected_notice = selected.and_then(|key| self.notices.island_notice(key));
         let level = self.osd.visible(std::time::Instant::now(), animate).map(|(kind, level, _)| (kind, level));
         let quiet = self.notices.quiet_now();
         let happenings = self.happenings.get_or_insert_with(|| crate::happenings::Happenings::new(ctx.clone()));
@@ -1194,8 +1199,8 @@ impl App {
             arriving,
             waiting,
             newest,
-            // Who it is from, not what it says: when asked, and always while
-            // the screen is being recorded.
+            selected_notice,
+            // Recordings and the privacy preference both use app-only labels.
             private: self.config.island_private || self.capture.recording.is_some(),
             blip,
             task,
