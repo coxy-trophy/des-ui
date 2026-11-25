@@ -10,17 +10,15 @@ Turn on **Allow desktop actions** in Companion Settings to open installed apps, 
 
 **Attach screen** captures the focused display for preview. The capture is resized and kept in memory. It is sent only when you send the Chat message or explicitly choose **Share with voice**. Attachments and terminal explanations are for conversation. After sharing a screen in voice, restart voice before asking for desktop actions again.
 
-Chat supports multiline messages (Shift+Enter inserts a line), copying replies, and stopping a pending reply. The cursor-side voice card shows connection, listening, mute, speaking and remaining time while allowing pointer input to pass through.
+Chat supports multiline messages (Shift+Enter inserts a line), copying replies, and stopping a pending reply. The cursor-side voice card shows connection, listening, mute and speaking while allowing pointer input to pass through.
 
 At desktop startup a short-lived helper checks the name-listening and social opt-ins. The full companion worker starts for an active opt-in, or on demand for Settings, Chat, voice or the quiet shortcut.
 
-Use **Start / resume voice** to connect and listen. Manually opened voice stays open until stopped, the remaining allowance is exhausted, or the one-hour session cap is reached. Voice opened by name returns to local listening after silence. **Keep talking** keeps the current connection open. **Mute** stops capture for the current voice session and **Stop** closes that session. Conversation context survives a new connection.
-
-The session's available time is reserved from the daily allowance when it starts and reconciled with the provider's final usage when the session closes. If final usage cannot be confirmed, the reservation is retained so an interrupted connection cannot bypass the limit. An open or muted session still consumes billable voice time.
+Use **Start / resume voice** to connect and listen. Manually opened voice stays open until you stop it or the provider or connection ends the session. Voice opened by name returns to local listening after silence. **Keep talking** keeps the current connection open. **Mute** stops capture for the current voice session and **Stop** closes that session. Conversation context survives a new connection.
 
 Voice requires Python3, `websocket-client` (`python3-websocket` on Debian/Ubuntu), and PipeWire's `pw-record` / `pw-play`. Text uses Python's standard library. Audio uses the default PipeWire input and output at 24 kHz for manual voice and 16 kHz for voice opened by name. Choose devices in the desktop Sound controls. Raw audio stays in memory. Linux audio helpers exit with the worker.
 
-Daily controls count typed requests and voice starts. Delegated backend responses have separate token costs. Each connection reserves the smaller of the remaining daily allowance and one hour. Confirmed provider usage adjusts the reservation. The interface reports connection state and finalization. A Live session may bill while silent or muted.
+The daily text request limit applies to chat and proactive text messages. The voice provider manages session duration and billing. A Live session may bill while silent or muted.
 
 Conversation, approved memories, identity versions, usage counters and non-secret settings live under `$XDG_STATE_HOME/des-ui-companion/companion.sqlite3` (fallback `~/.local/state`). The directory is mode 0700 and database mode 0600. History is capped at 200 messages and 96,000 characters; each request selects at most 32 recent messages  /24,000 characters plus bounded identity and approved memories. Memory is capped at 128 entries  /32,000 characters. Only selected context is sent to OpenAI. Saved memories can be edited or forgotten in Settings → Companion. Forgetting a memory does not remove a separately stored conversation message containing that information: use Clear conversation too when desired. Reset identity removes its journal versions; Clear conversation preserves identity and approved memories.
 
@@ -34,6 +32,6 @@ Official references (checked 2026-10-23):
 - https://developers.openai.com/api/docs/guides/structured-outputs
 - https://developers.openai.com/api/docs/models/gpt-5.6-luna
 
-Connection recovery: voice now reports safe authentication/access, handshake, timeout, dependency, DNS and TLS errors. Reconnect clears stale listening state. The handshake has a ten-second timeout; failures before attempting session.start release the local reserved voice allowance. Account access and live voice still require a real test.
+Connection recovery: voice now reports safe authentication/access, handshake, timeout, dependency, DNS and TLS errors. Reconnect clears stale listening state. The handshake has a ten-second timeout. Account access and live voice still require a real test.
 
 Speaking indication: voice is independent of text Chat. Actual queued output PCM controls a restrained solid-cursor pulse and a pointer-transparent thought caption; reduced motion removes the pulse. Keep is Super+Shift+J; Stop, mute and Quiet retain configurable mappings in Settings. The caption currently uses the primary display; cursor pulsing supports all outputs.

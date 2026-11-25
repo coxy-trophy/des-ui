@@ -195,7 +195,6 @@ class PipeWireAudio:
 class _Session:
     started_at: float
     config: dict
-    limit: float = 3600
     lock: object = field(default_factory=threading.RLock)
     done: object = field(default_factory=threading.Event)
     outgoing: object = field(default_factory=lambda: queue.Queue(maxsize=40))
@@ -231,7 +230,6 @@ class _Session:
 
 
 class LiveVoice:
-    LIMIT = 3600
     FOLLOWUP = 12
     INITIAL_IDLE = 30
     FINALIZE_TIMEOUT = 2
@@ -250,7 +248,6 @@ class LiveVoice:
             event = dict(type='voice', state=state or ('stopping' if session.closing else
                          'speaking' if session.speaking else
                          'listening' if session.ready else 'connecting'),
-                         remaining=max(0, math.ceil(session.limit - (self.clock()-session.started_at))),
                          muted=session.muted, kept=session.kept, finalized=session.finalized, replaying=session.replaying,
                          reason=session.reason, message=session.message, usage_seconds=session.usage,
                          backend_usage=dict(session.backend_usage))
@@ -276,7 +273,7 @@ class LiveVoice:
                 else: self.transcript(*payload)
             except Exception: pass
 
-    def start(self, context, instructions, api_key, model='gpt-5.6-luna', limit_seconds=3600, *, desktop=None, wake_audio=None):
+    def start(self, context, instructions, api_key, model='gpt-5.6-luna', *, desktop=None, wake_audio=None):
         self.stop('replaced')
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError('Voice requires an API key')
@@ -316,7 +313,7 @@ class LiveVoice:
             config['delegation']['responses'].update(
                 tools=[TOOL], tool_choice='auto', parallel_tool_calls=False)
         now = self.clock()
-        session = _Session(now, config, limit=max(1, min(self.LIMIT, float(limit_seconds))),
+        session = _Session(now, config,
                            last_activity=now, playback_until=now, desktop=desktop,
                            desktop_allowed=desktop is not None, rate=rate,
                            wake_audio=wake_audio or b'', replaying=wake_audio is not None,
@@ -460,16 +457,13 @@ class LiveVoice:
         except Exception: pass
 
     def _watchdog(self, session):
-        last_remaining = None
         while not session.done.wait(.05):
             now = self.clock()
             if session.closing:
                 if now - session.close_at >= self.FINALIZE_TIMEOUT:
                     self._finish(session)
                 continue
-            if now - session.started_at >= session.limit:
-                self._stop(session, 'deadline')
-            elif not session.ready and now-session.started_at >= 15:
+            if not session.ready and now-session.started_at >= 15:
                 self._stop(session, 'startup_timeout')
             elif session.ready and not session.kept and not session.replaying and not session.pending_responses and not session.desktop_call_id:
                 quiet_since = max(session.last_activity, session.playback_until)
@@ -478,10 +472,6 @@ class LiveVoice:
                     self._stop(session, 'followup_complete')
             if session.speaking and now >= session.playback_until:
                 session.speaking = False
-                self._event(session)
-            remaining = math.ceil(session.limit-(now-session.started_at))
-            if remaining != last_remaining and not session.closing:
-                last_remaining = remaining
                 self._event(session)
 
     def _capture(self, session, chunk):
@@ -556,8 +546,8 @@ class LiveVoice:
                 if session.closing or session.done.is_set():
                     self._close_socket(sock)
                     return
-            # A failed send may have reached the provider: retain the allowance
-            # unless terminal usage arrives once this boundary is crossed.
+            # A failed send may still have reached the provider, so only a
+            # failure before this point guarantees zero provider voice usage.
             start_attempted = True
             sock.send(json.dumps(dict(type='session.start', session=session.config)))
             while not session.done.is_set():

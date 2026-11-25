@@ -340,30 +340,67 @@ class VoiceIntegrationTests(unittest.TestCase):
         self.service.pump()
         self.assertEqual(self.service.store.messages(),[])
         self.assertIn('cancelled', voice.stops)
-    def test_daily_allowance_reserved_and_final_usage_is_cumulative(self):
-        self.service.command({'type':'voice_start'})
-        self.assertEqual(self.service.store.usage(),(1,900))
-        self.assertEqual(self.service.voice.args[-1], 900)
-        self.service.voice.emit({'state':'listening','seconds':10})
-        self.service.voice.emit({'state':'listening','seconds':15})
-        self.service.voice.emit({'state':'stopped','finalized':True,'seconds':17})
-        self.service.pump()
-        self.assertEqual(self.service.store.usage(),(1,17))
-    def test_unfinalized_session_keeps_conservative_reservation_and_no_auto_restart(self):
-        self.service.command({'type':'voice_start'})
-        old = self.service.voice
-        old.emit({'state':'expired','finalized':False})
-        self.service.pump()
-        self.assertFalse(self.service.voice_active)
-        self.assertEqual(self.service.store.usage(),(1,900))
-        self.assertIs(self.service.voice,old)
-
-    def test_remaining_allowance_below_five_minutes_can_be_used(self):
-        self.service.store.charge(voice=840)
+    def test_manual_voice_ignores_legacy_voice_usage_and_text_request_cap(self):
+        self.service.store.save_settings({'daily_voice_minutes':15, 'daily_requests':1})
+        with self.service.store.db:
+            self.service.store.db.execute("INSERT INTO usage VALUES (date('now','localtime'),1,900)")
+        self.service.close()
+        self.service = Service(Store(Path(self.temp.name)/'state'), self.events.append,
+                               environment_key='fake', voice_factory=FakeVoice)
+        self.service.snapshot()
+        self.assertNotIn('daily_voice_minutes', self.events[-1])
+        self.assertNotIn('voice_seconds', self.events[-1])
         self.service.command({'type':'voice_start'})
         self.assertTrue(self.service.voice_active)
-        self.assertEqual(self.service.voice.args[-1], 60)
-        self.assertEqual(self.service.store.usage(), (1, 900))
+        self.assertEqual(len(self.service.voice.args), 4)
+        self.service.voice.emit({'state':'stopped','finalized':False})
+        self.service.pump()
+        self.assertFalse(self.service.voice_active)
+        self.service.command({'type':'voice_start'})
+        self.assertTrue(self.service.voice_active)
+        self.assertEqual(self.service.store.request_count(), 1)
+        self.assertEqual(self.service.store.db.execute('SELECT voice FROM usage').fetchone(), (900,))
+
+    def test_name_listener_returns_after_an_unconfirmed_session_with_old_exhausted_usage(self):
+        listeners = []
+        now = [100.0]
+
+        class Listener:
+            def __init__(self, emit):
+                self.emit = emit
+                listeners.append(self)
+            def start(self):
+                self.emit('listening', None)
+            def stop(self):
+                pass
+
+        with self.service.store.db:
+            self.service.store.db.execute("INSERT INTO usage VALUES (date('now','localtime'),1,900)")
+        self.service.clock = lambda: now[0]
+        self.service.wake_factory = Listener
+        self.service.command({'type':'configure','wake_enabled':True,'daily_requests':1})
+        self.service.command({'type':'wake_gate','allowed':True})
+        self.service.pump()
+        self.service.pump()
+        self.assertEqual(self.service.wake_state, 'listening')
+        listeners[0].emit('utterance', b'open Files, Des')
+        self.service.pump()
+        wake_id = next(event['wake_id'] for event in self.events if event['type'] == 'wake_trigger')
+        self.service.command({'type':'voice_start','id':8,'wake_id':wake_id})
+        voice = self.service.voice
+        self.assertTrue(self.service.voice_active)
+        self.assertEqual(voice.options['wake_audio'], b'open Files, Des')
+        voice.emit({'state':'stopped','finalized':False})
+        self.service.pump()
+        self.assertFalse(self.service.voice_active)
+        now[0] += 2
+        self.service.pump()
+        self.service.pump()
+        self.assertEqual(len(listeners), 2)
+        self.assertEqual(self.service.wake_state, 'listening')
+        self.assertIs(self.service.voice, voice)
+        self.assertEqual(self.service.store.request_count(), 1)
+
 
 class ErrorBoundaryTests(unittest.TestCase):
     def test_arbitrary_provider_exception_cannot_echo_key(self):
@@ -503,17 +540,6 @@ class CloseTranscriptTests(unittest.TestCase):
             service.voice.emit({'state':'stopped','finalized':True,'usage_seconds':4})
             service.pump()
             self.assertEqual(service.store.messages()[-1]['text'],'Last words before closing')
-            service.close()
-
-class ConfirmedUsageTests(unittest.TestCase):
-    def test_provider_final_usage_can_exceed_local_deadline(self):
-        with tempfile.TemporaryDirectory() as temp:
-            service=Service(Store(Path(temp)/'state'),lambda e:None,environment_key='fake',voice_factory=FakeVoice)
-            service.command({'type':'configure','enabled':True})
-            service.command({'type':'voice_start'})
-            service.voice.emit({'state':'stopped','finalized':True,'usage_seconds':302})
-            service.pump()
-            self.assertEqual(service.store.usage(),(1,302))
             service.close()
 
 class ProviderDiagnosticTests(unittest.TestCase):
