@@ -163,7 +163,10 @@ impl IpcServer {
 
     /// Sends `state` to every client, unless it is what they already have.
     pub fn publish(&mut self, state: &DesktopState) {
-        let line = state.encode();
+        let mut line = state.encode_legacy();
+        if !state.window_ids.is_empty() {
+            line.push_str(&state.encode());
+        }
         if line == self.last {
             return;
         }
