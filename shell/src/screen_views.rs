@@ -43,6 +43,8 @@ impl App {
             !self.config.animate || self.config.appearance.reduce_motion,
             self.mon.power.is_some_and(|battery| !battery.plugged),
         );
+        let snap = self.desktop.as_ref().and_then(|desktop| desktop.overview.as_ref())
+            .filter(|layout| layout.kind == des_common::ipc::OverviewKind::Snap);
         for screen in 1..count {
             if let Some(started) = saver {
                 // This surface has never painted desktop content. The compositor
@@ -89,6 +91,9 @@ impl App {
                         CentralPanel::default().frame(Frame::new().fill(ui::GROUND)).show(ctx, |ui| {
                             material::paint(ctx, ui.painter(), ctx.screen_rect(), 0.0, material::Role::Background);
                         });
+                        if let Some(layout) = snap {
+                            overview::show_on(ctx, &self.theme, layout, state, screen);
+                        }
                     }
                 },
             );

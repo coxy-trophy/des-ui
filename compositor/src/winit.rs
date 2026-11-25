@@ -206,7 +206,7 @@ pub fn init_winit(
                         toasts.extend(crate::overview::elements::<crate::splash::TopElements>(renderer, overview, &state.space, if overview.screen==0 {state.shell.as_ref()}else{state.backdrops.get(overview.screen-1)}, &output, now));
                     }
                     let covered = overview.is_some_and(|overview| {
-                        matches!(overview.kind, des_common::ipc::OverviewKind::Workspaces | des_common::ipc::OverviewKind::Drag) && state.space.output_geometry(&output).is_some_and(|geometry| geometry.contains_rect(overview.layout.display))
+                        overview.kind.covers_display() && state.space.output_geometry(&output).is_some_and(|geometry| geometry.contains_rect(overview.layout.display))
                     });
                     if !covered {
                     toasts.extend(crate::toast::elements(renderer, &mut state.island_shader, &state.rounded, state.shell.as_ref(), companion_bubble_area, primary,

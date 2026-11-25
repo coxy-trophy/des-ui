@@ -251,8 +251,9 @@ impl DesComp {
     /// at startup and whenever a display is added, removed or resized.
     pub fn set_screens(&mut self, mut screens: Vec<Rectangle<i32, Logical>>) {
         self.virtual_geometry(&mut screens);
-        if self.screens != screens && self.drag_session.is_some() {
-            self.cancel_file_drag();
+        if self.screens != screens {
+            if self.drag_session.is_some() { self.cancel_file_drag(); }
+            if self.overview_open() == Some(des_common::ipc::OverviewKind::Snap) { self.close_overview_now(); }
         }
         if screens.is_empty() {
             return;
@@ -347,13 +348,13 @@ impl DesComp {
     }
 
     /// The application in a slot of a display's workspace.
-    fn in_place(&self, screen: usize, place: Place) -> Option<usize> {
+    pub(crate) fn in_place(&self, screen: usize, place: Place) -> Option<usize> {
         self.apps
             .iter()
             .position(|app| app.screen == screen && app.place == place)
     }
 
-    fn mode(&self, screen: usize) -> ScreenMode {
+    pub(crate) fn mode(&self, screen: usize) -> ScreenMode {
         self.modes.get(screen).copied().unwrap_or_default()
     }
 
@@ -382,14 +383,15 @@ impl DesComp {
     fn shown_layout(&self, screen: usize) -> LayoutKind {
         let mode = self.mode(screen);
         let count = self.slots_in_use(screen);
-        let kind = if count > mode.layout.slots().max(2) { LayoutKind::Master } else { mode.layout };
+        let kind = if mode.layout.is_snap() { mode.layout } else if count > mode.layout.slots().max(2) { LayoutKind::Master } else { mode.layout };
         layout::effective(kind, count)
     }
 
     /// Where each slot in use of a display's workspace is, in slot order.
     fn slot_areas(&self, screen: usize) -> Vec<Rectangle<i32, Logical>> {
         let mode = self.mode(screen);
-        layout::slot_rects(self.shown_layout(screen), &mode.ratios, self.workspace_of(screen), self.slots_in_use(screen))
+        let count = if mode.layout.is_snap() { mode.layout.slots() } else { self.slots_in_use(screen) };
+        layout::slot_rects(self.shown_layout(screen), &mode.ratios, self.workspace_of(screen), count)
     }
 
     /// Moves a display's applications down into any slot left empty, so that a closed
@@ -476,13 +478,16 @@ impl DesComp {
     /// inside the wallpaper margin on extended displays. Fullscreen uses the output.
     /// Bars and other layer surfaces that reserve an edge keep applications clear of it.
     pub(crate) fn workspace_of(&self, screen: usize) -> Rectangle<i32, Logical> {
+        self.workspace_for(screen, self.mode(screen).fullscreen)
+    }
+
+    pub(crate) fn workspace_for(&self, screen: usize, fullscreen: bool) -> Rectangle<i32, Logical> {
         let rect = self.screens.get(screen).or(self.screens.first()).copied().unwrap_or_default();
         // The terminal lives inside the frame, so full screen needs an application in
         // the main slot: beside the terminal, an application stays in the workspace.
-        let fullscreen = self.mode(screen).fullscreen;
         let area = if screen != 0 {
             extended_workspace(rect, fullscreen)
-        } else if fullscreen && self.in_place(screen, Place::Main).is_some() {
+        } else if fullscreen && (self.mode(screen).layout.is_snap() || self.in_place(screen, Place::Main).is_some()) {
             rect
         } else {
             to_rectangle(
@@ -501,10 +506,15 @@ impl DesComp {
         };
         // No holes between the windows in view, and the keyboard on a slot in use.
         for screen in 0..self.modes.len() {
-            self.close_gaps(screen);
+            if !self.modes[screen].layout.is_snap() { self.close_gaps(screen); }
             let slot = self.modes[screen].focus_slot;
             if slot > 0 && self.in_place(screen, Place::of_slot(slot)).is_none() {
-                self.modes[screen].focus_slot = 0;
+                let kind = self.modes[screen].layout;
+                self.modes[screen].focus_slot = if kind.is_snap() {
+                    (0..kind.slots()).find(|slot| self.in_place(screen, Place::of_slot(*slot)).is_some()).unwrap_or(0)
+                } else {
+                    0
+                };
             }
         }
         let focus_app = self.keyboard_app().filter(|_| !self.locked);
@@ -545,6 +555,13 @@ impl DesComp {
             }
         }
         let areas: Vec<Vec<Rectangle<i32, Logical>>> = (0..self.screens.len()).map(|screen| self.slot_areas(screen)).collect();
+        let solo_snap: Vec<_> = (0..self.screens.len()).map(|screen| {
+            let mode = self.mode(screen);
+            if !mode.fullscreen || !mode.layout.is_snap() { return None; }
+            let mut occupants = (0..mode.layout.slots()).filter_map(|slot| self.in_place(screen, Place::of_slot(slot)));
+            let first = occupants.next();
+            if occupants.next().is_some() { None } else { first }
+        }).collect();
         // While a divider is dragged, the windows on its display are told their sizes
         // only now and then, and drawn scaled into place in between.
         let held = self.resize.filter(|drag| drag.last_configure.elapsed() < layout::RECONFIGURE_EVERY).map(|drag| drag.screen);
@@ -565,10 +582,13 @@ impl DesComp {
             };
             let slots = areas.get(screen).map(Vec::as_slice).unwrap_or(&[]);
             let whole = self.workspace_of(screen);
-            let area = place.slot().and_then(|slot| slots.get(slot)).or(slots.first()).copied().unwrap_or(whole);
+            let solo = solo_snap.get(screen).copied().flatten() == Some(i);
+            let area = if solo { whole } else {
+                place.slot().and_then(|slot| slots.get(slot)).or(slots.first()).copied().unwrap_or(whole)
+            };
             // An application alone on a display in full screen is told so, which lets
             // it drop its own toolbars; sharing it is merely as large as it can be.
-            let alone = client_fullscreen(self.mode(screen).fullscreen, slots.len(), area, self.screens.get(screen).copied().unwrap_or_default());
+            let alone = client_fullscreen(self.mode(screen).fullscreen, if solo { 1 } else { slots.len() }, area, self.screens.get(screen).copied().unwrap_or_default());
             if held != Some(screen) || place == Place::Hidden {
                 configure(&window, area, alone, focus_app == Some(i));
             }
@@ -684,7 +704,7 @@ impl DesComp {
 
     /// Recompute Smithay's cached target when a full-screen surface changes
     /// underneath a stationary pointer. Only the lock may break a grab.
-    fn refresh_pointer_focus(&mut self, release_grab: bool) {
+    pub(crate) fn refresh_pointer_focus(&mut self, release_grab: bool) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         let location = pointer.current_location();
         let serial = SERIAL_COUNTER.next_serial();
@@ -1003,7 +1023,7 @@ impl DesComp {
     /// and the terminal takes the left.
     pub fn toggle_split(&mut self) {
         let screen = self.focus_screen;
-        let kind = if self.slots_in_use(screen) > 1 { LayoutKind::Single } else { LayoutKind::Split };
+        let kind = if self.mode(screen).layout.is_snap() || self.slots_in_use(screen) > 1 { LayoutKind::Single } else { LayoutKind::Split };
         self.set_layout(screen, kind);
     }
 
@@ -1055,15 +1075,18 @@ impl DesComp {
     /// Super+Alt+Left or Right: moves the divider beside the application in use.
     pub fn nudge_ratio(&mut self, right: bool) {
         let screen = self.focus_screen;
-        if screen >= self.modes.len() || self.slots_in_use(screen) < 2 {
+        if screen >= self.modes.len() || self.mode(screen).fullscreen && self.mode(screen).layout.is_snap() {
             return;
         }
         let kind = self.shown_layout(screen);
-        let mode = &mut self.modes[screen];
+        if (!kind.is_snap() && self.slots_in_use(screen) < 2) || self.focused_on(screen).is_none() && screen != 0 {
+            return;
+        }
+        let mode = &self.modes[screen];
         let divider = layout::nudged_divider(kind, mode.focus_slot);
         let now = if divider == 0 { mode.ratios.primary(kind) } else { mode.ratios.secondary(kind) };
         let by = if right { layout::NUDGE } else { -layout::NUDGE };
-        mode.ratios.set(kind, divider, now + by);
+        self.resize_divider(screen, kind, divider, now + by);
         self.arrange();
     }
 
@@ -1167,21 +1190,29 @@ impl DesComp {
     /// The divider a press at `pos` would grab, and what it divides. None over the
     /// lock, the screenshot chooser, the shell's overlays or the pinned window.
     pub fn divider_under(&self, pos: Point<f64, Logical>) -> Option<layout::Drag> {
-        if self.locked || self.picking || self.shell_overlay_contains(pos) {
+        if self.locked || self.picking || self.overview_open().is_some() || self.shell_overlay_contains(pos) {
             return None;
         }
         if self.pinned_app().is_some_and(|i| self.pin_rect(i).to_f64().contains(pos)) {
             return None;
         }
         let screen = self.screen_at(pos);
-        let count = self.slots_in_use(screen);
-        if count < 2 {
+        let kind = self.shown_layout(screen);
+        let count = if kind.is_snap() { kind.slots() } else { self.slots_in_use(screen) };
+        if count < 2 || (kind.is_snap() && (self.mode(screen).fullscreen || self.focused_on(screen).is_none())) {
             return None;
         }
-        let kind = self.shown_layout(screen);
         let area = self.workspace_of(screen);
-        let divider = layout::divider_at(&layout::dividers(kind, &self.mode(screen).ratios, area, count), pos)?;
+        let point = if layout::row_divider(kind, area) { (pos.y, pos.x).into() } else { pos };
+        let divider = layout::divider_at(&layout::dividers(kind, &self.mode(screen).ratios, area, count), point)?;
         Some(layout::Drag { screen, divider: divider.index, kind, area, last_configure: Instant::now() })
+    }
+
+    pub(crate) fn update_resize_cursor(&mut self, pos: Point<f64, Logical>) {
+        use smithay::input::pointer::CursorIcon;
+        self.resize_hover = self.resize.or_else(|| self.divider_under(pos)).map(|drag| {
+            if layout::row_divider(drag.kind, drag.area) { CursorIcon::RowResize } else { CursorIcon::ColResize }
+        });
     }
 
     /// A press on a divider: it follows the pointer until let go. Returns whether the
@@ -1191,12 +1222,12 @@ impl DesComp {
             return false;
         };
         self.resize = Some(drag);
-        self.resize_hover = true;
+        self.update_resize_cursor(pos);
         true
     }
 
     /// The pointer moved to `x` while a divider is held.
-    pub fn drag_resize(&mut self, x: f64) {
+    pub fn drag_resize(&mut self, pos: Point<f64, Logical>) {
         let Some(drag) = self.resize else {
             return;
         };
@@ -1204,9 +1235,44 @@ impl DesComp {
             self.resize = None;
             return;
         }
-        let share = layout::share_at(drag.kind, drag.divider, drag.area, x);
-        self.modes[drag.screen].ratios.set(drag.kind, drag.divider, share);
+        let along = if layout::row_divider(drag.kind, drag.area) { pos.y } else { pos.x };
+        let share = layout::share_at(drag.kind, drag.divider, drag.area, along);
+        self.resize_divider(drag.screen, drag.kind, drag.divider, share);
         self.arrange();
+    }
+
+    fn resize_divider(&mut self, screen: usize, kind: LayoutKind, divider: usize, share: f32) {
+        let mut next = self.mode(screen).ratios;
+        next.set(kind, divider, share);
+        if kind.is_snap() {
+            let area = self.workspace_of(screen);
+            let fits = |ratios: &Ratios| {
+                layout::slot_rects(kind, ratios, area, kind.slots()).into_iter().enumerate().all(|(slot, rect)| {
+                    self.in_place(screen, Place::of_slot(slot)).is_none_or(|index| {
+                        crate::snap::window_fits(&self.apps[index].window, rect.size)
+                    })
+                })
+            };
+            if !fits(&next) {
+                let original = self.mode(screen).ratios;
+                if !fits(&original) { return; }
+                let current = if divider == 0 { original.primary(kind) } else { original.secondary(kind) };
+                let (mut low, mut high) = (0.0, 1.0);
+                next = original;
+                for _ in 0..12 {
+                    let portion = (low + high) / 2.0;
+                    let mut candidate = original;
+                    candidate.set(kind, divider, current + (share - current) * portion);
+                    if fits(&candidate) {
+                        next = candidate;
+                        low = portion;
+                    } else {
+                        high = portion;
+                    }
+                }
+            }
+        }
+        self.modes[screen].ratios = next;
     }
 
     /// The divider is let go: every window is told its final size.
@@ -1925,6 +1991,7 @@ impl DesComp {
                 Command::Unpin => self.unpin(),
                 Command::DragFiles(uris) => self.start_file_drag(uris),
                 Command::Overview => self.toggle_overview(),
+                Command::Snap => self.toggle_snap(),
                 Command::AppWindows(screen,id) => self.open_app_windows(screen,&id),
                 Command::Overlay(area) => {
                     if area.is_none() { self.companion_chat = false; }

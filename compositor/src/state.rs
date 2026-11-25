@@ -185,7 +185,7 @@ pub struct DesComp {
     /// A divider between columns being dragged with the pointer.
     pub resize: Option<crate::layout::Drag>,
     /// Whether the pointer is over a divider it could drag, or dragging one.
-    pub resize_hover: bool,
+    pub resize_hover: Option<smithay::input::pointer::CursorIcon>,
     /// The touch slot currently acting as the pointer (see input.rs).
     pub touch_pointer: Option<i32>,
     /// Which of the frame's panels are open.
@@ -385,7 +385,7 @@ impl DesComp {
             kept_modes: Vec::new(),
             use_clock: 0,
             resize: None,
-            resize_hover: false,
+            resize_hover: None,
             touch_pointer: None,
             panels: Panels::default(),
             focus_screen: 0,

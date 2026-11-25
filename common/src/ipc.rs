@@ -154,10 +154,17 @@ pub enum LayoutKind {
     Columns,
     /// The master on the left, up to four stacked on the right.
     Master,
+    SnapSplit,
+    SnapColumns,
+    SnapRows,
 }
 
 impl LayoutKind {
     pub const ALL: [LayoutKind; 4] = [LayoutKind::Single, LayoutKind::Split, LayoutKind::Columns, LayoutKind::Master];
+
+    pub fn is_snap(self) -> bool {
+        matches!(self, Self::SnapSplit | Self::SnapColumns | Self::SnapRows)
+    }
 
     pub fn word(self) -> &'static str {
         match self {
@@ -165,19 +172,22 @@ impl LayoutKind {
             LayoutKind::Split => "split",
             LayoutKind::Columns => "columns",
             LayoutKind::Master => "master",
+            LayoutKind::SnapSplit => "snap-split",
+            LayoutKind::SnapColumns => "snap-columns",
+            LayoutKind::SnapRows => "snap-rows",
         }
     }
 
     pub fn from_word(word: &str) -> Option<LayoutKind> {
-        LayoutKind::ALL.into_iter().find(|kind| kind.word() == word)
+        Self::ALL.into_iter().chain([Self::SnapSplit, Self::SnapColumns, Self::SnapRows]).find(|kind| kind.word() == word)
     }
 
     /// How many applications it shows at most.
     pub fn slots(self) -> usize {
         match self {
             LayoutKind::Single => 1,
-            LayoutKind::Split => 2,
-            LayoutKind::Columns => 3,
+            LayoutKind::Split | LayoutKind::SnapSplit | LayoutKind::SnapRows => 2,
+            LayoutKind::Columns | LayoutKind::SnapColumns => 3,
             LayoutKind::Master => Place::SLOTS,
         }
     }
@@ -709,6 +719,14 @@ pub enum OverviewKind {
     Drag,
     /// The windows of a display in the order they were last used, while Alt is held.
     Switcher,
+    /// Guided window placement, staged until the user applies it.
+    Snap,
+}
+
+impl OverviewKind {
+    pub fn covers_display(self) -> bool {
+        matches!(self, Self::Workspaces | Self::Drag | Self::Snap)
+    }
 }
 
 /// A rectangle in a display's own logical coordinates: left, top, width, height.
@@ -732,6 +750,53 @@ pub struct OverviewThumb {
     pub area: Area,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapPreset {
+    Halves,
+    WideLeft,
+    WideRight,
+    Three,
+    Stacked,
+}
+
+impl SnapPreset {
+    pub const ALL: [Self; 5] = [Self::Halves, Self::WideLeft, Self::WideRight, Self::Three, Self::Stacked];
+
+    pub fn kind(self) -> LayoutKind {
+        match self {
+            Self::Halves | Self::WideLeft | Self::WideRight => LayoutKind::SnapSplit,
+            Self::Three => LayoutKind::SnapColumns,
+            Self::Stacked => LayoutKind::SnapRows,
+        }
+    }
+
+    fn key(self) -> usize {
+        Self::ALL.iter().position(|preset| *preset == self).unwrap_or(0)
+    }
+}
+
+/// One drawn zone in a snap template or in the staged layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapZone {
+    pub area: Area,
+    pub app: Option<usize>,
+    pub selected: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapView {
+    pub zones: Vec<SnapZone>,
+    /// Layout labels below each template.
+    pub templates: Vec<(SnapPreset, Area)>,
+    pub apply: Option<Area>,
+    pub skip: Option<Area>,
+    pub cancel: Option<Area>,
+    pub focus: Option<Area>,
+    pub page: usize,
+    pub pages: usize,
+}
+
 /// Where the compositor draws the pictures of the windows, so that the shell can draw
 /// what goes around them.
 #[derive(Debug, Clone, PartialEq)]
@@ -746,6 +811,7 @@ pub struct OverviewLayout {
     pub strip: Option<Area>,
     pub workspaces: Vec<OverviewWorkspace>,
     pub thumbs: Vec<OverviewThumb>,
+    pub snap: Option<SnapView>,
 }
 
 /// At most this many pictures are described, however many windows there are.
@@ -772,6 +838,7 @@ impl OverviewLayout {
             OverviewKind::Switcher => "s",
             OverviewKind::Windows => "p",
             OverviewKind::Drag => "d",
+            OverviewKind::Snap => "n",
         };
         let selected = layout.selected.map_or("-".to_string(), |selected| selected.to_string());
         let mut filter: String = layout.filter.chars().filter(|c| !c.is_control()).collect();
@@ -788,6 +855,22 @@ impl OverviewLayout {
         for thumb in layout.thumbs.iter().take(OVERVIEW_THUMBS) {
             let (x, y, w, h) = thumb.area;
             line.push_str(&format!("\tt {} {x} {y} {w} {h}", thumb.app));
+        }
+        if let Some(snap) = &layout.snap {
+            line.push_str(&format!("\tn {} {}", snap.page, snap.pages));
+            for zone in &snap.zones {
+                let (x, y, w, h) = zone.area;
+                let app = zone.app.map_or("-".to_string(), |index| index.to_string());
+                line.push_str(&format!("\tz {x} {y} {w} {h} {app} {} {}", zone.selected as u8, zone.enabled as u8));
+            }
+            for (preset, (x, y, w, h)) in &snap.templates {
+                line.push_str(&format!("\tl {} {x} {y} {w} {h}", preset.key()));
+            }
+            for (tag, area) in [("a", snap.apply), ("k", snap.skip), ("c", snap.cancel), ("f", snap.focus)] {
+                if let Some((x, y, w, h)) = area {
+                    line.push_str(&format!("\t{tag} {x} {y} {w} {h}"));
+                }
+            }
         }
         line.push('\n');
         line
@@ -807,6 +890,7 @@ impl OverviewLayout {
             "s" => OverviewKind::Switcher,
             "p" => OverviewKind::Windows,
             "d" => OverviewKind::Drag,
+            "n" => OverviewKind::Snap,
             _ => return None,
         };
         let screen = words.next()?.parse::<usize>().ok().filter(|screen| *screen < 32)?;
@@ -836,6 +920,7 @@ impl OverviewLayout {
         }
         let mut workspaces = Vec::new();
         let mut thumbs = Vec::new();
+        let mut snap: Option<SnapView> = None;
         for field in fields {
             let mut words = field.split_whitespace();
             match words.next()? {
@@ -853,6 +938,39 @@ impl OverviewLayout {
                     let app = words.next()?.parse::<usize>().ok()?;
                     thumbs.push(OverviewThumb { app, area: decode_area(&mut words)? });
                 }
+                "n" if kind == OverviewKind::Snap && snap.is_none() => {
+                    let page = words.next()?.parse().ok()?;
+                    let pages = words.next()?.parse().ok()?;
+                    if page == 0 || page > pages { return None; }
+                    snap = Some(SnapView { zones: Vec::new(), templates: Vec::new(), apply: None, skip: None, cancel: None, focus: None, page, pages });
+                }
+                "z" => {
+                    let view = snap.as_mut()?;
+                    if view.zones.len() >= 12 { return None; }
+                    let area = decode_area(&mut words)?;
+                    let app = match words.next()? {
+                        "-" => None,
+                        index => Some(index.parse().ok()?),
+                    };
+                    let flag = |word| match word {
+                        "0" => Some(false),
+                        "1" => Some(true),
+                        _ => None,
+                    };
+                    let selected = flag(words.next()?)?;
+                    let enabled = flag(words.next()?)?;
+                    view.zones.push(SnapZone { area, app, selected, enabled });
+                }
+                "l" => {
+                    let view = snap.as_mut()?;
+                    if view.templates.len() >= 5 { return None; }
+                    let preset = *SnapPreset::ALL.get(words.next()?.parse::<usize>().ok()?)?;
+                    view.templates.push((preset, decode_area(&mut words)?));
+                }
+                "a" => snap.as_mut()?.apply = Some(decode_area(&mut words)?),
+                "k" => snap.as_mut()?.skip = Some(decode_area(&mut words)?),
+                "c" => snap.as_mut()?.cancel = Some(decode_area(&mut words)?),
+                "f" => snap.as_mut()?.focus = Some(decode_area(&mut words)?),
                 _ => return None,
             }
             if words.next().is_some() || thumbs.len() > OVERVIEW_THUMBS {
@@ -862,7 +980,8 @@ impl OverviewLayout {
         if selected.is_some_and(|selected| selected >= thumbs.len()) {
             return None;
         }
-        Some(Some(OverviewLayout { kind, screen, selected, filter, strip, workspaces, thumbs }))
+        if (kind == OverviewKind::Snap) != snap.is_some() { return None; }
+        Some(Some(OverviewLayout { kind, screen, selected, filter, strip, workspaces, thumbs, snap }))
     }
 }
 
@@ -1188,6 +1307,7 @@ pub enum Command {
     LayoutAt(LayoutInfo),
     /// Open the overview on the display under the pointer, or close it.
     Overview,
+    Snap,
     /// Show this application ID on a display; identity is never a stale window index.
     AppWindows(usize, Vec<String>),
 }
@@ -1264,6 +1384,7 @@ impl Command {
             Command::Pin(index) => format!("pin {index}\n"),
             Command::Unpin => "unpin\n".to_string(),
             Command::Overview => "overview\n".to_string(),
+            Command::Snap => "snap\n".to_string(),
             Command::AppWindows(screen, ids) => format!("app-windows {screen} {}\n", ids.iter().map(|id|if id.is_empty(){"-".into()}else{id.bytes().map(|b|format!("{b:02x}")).collect::<String>()}).collect::<Vec<_>>().join(":")),
             Command::Overlay(None) => "overlay none\n".to_string(),
             Command::Overlay(Some((x, y, w, h))) => format!("overlay {x} {y} {w} {h}\n"),
@@ -1437,6 +1558,7 @@ impl Command {
             ("layout-at", Some(word)) => Command::LayoutAt(LayoutInfo::from_word(word)?),
             ("unpin", None) => Command::Unpin,
             ("overview", None) => Command::Overview,
+            ("snap", None) => Command::Snap,
             ("companion-chat", Some("on")) => Command::CompanionChat(true),
             ("companion-chat", Some("off")) => Command::CompanionChat(false),
             ("companion-speaking", Some("on")) => Command::CompanionSpeaking(true),
@@ -1477,7 +1599,27 @@ mod tests {
             strip: None,
             workspaces: (0..WORKSPACES).map(|w| OverviewWorkspace { workspace: w, area: (48 + w as i32 * 400, 48, 376, 900), current: w == 2 }).collect(),
             thumbs: vec![OverviewThumb { app: 3, area: (60, 100, 300, 200) }, OverviewThumb { app: 0, area: (460, 100, 300, 170) }],
+            snap: None,
         }
+    }
+
+    #[test]
+    fn snap_overlay_round_trips_without_affecting_old_overviews() {
+        let area = (20, 45, 180, 80);
+        let snap = OverviewLayout {
+            kind: OverviewKind::Snap,
+            selected: None,
+            workspaces: Vec::new(),
+            snap: Some(SnapView {
+                zones: vec![SnapZone { area, app: Some(3), selected: true, enabled: true }],
+                templates: vec![(SnapPreset::WideLeft, area)],
+                apply: Some(area), skip: None, cancel: Some(area), focus: Some(area), page: 1, pages: 2,
+            }),
+            ..layout()
+        };
+        assert_eq!(OverviewLayout::decode(&OverviewLayout::encode(Some(&snap))), Some(Some(snap)));
+        assert_eq!(Command::decode(&Command::Snap.encode()), Some(Command::Snap));
+        assert_eq!(LayoutKind::from_word(LayoutKind::SnapRows.word()), Some(LayoutKind::SnapRows));
     }
 
     #[test]
@@ -1956,7 +2098,7 @@ mod window_shelf_tests {
     #[test]
     fn new_preview_modes_keep_bounded_layout_roundtrips() {
         for kind in [OverviewKind::Windows,OverviewKind::Drag] {
-            let layout=OverviewLayout{kind,screen:0,selected:Some(0),filter:"50".into(),strip:Some((16,250,600,240)),workspaces:vec![],thumbs:vec![OverviewThumb{app:3,area:(32,290,260,150)}]};
+            let layout=OverviewLayout{kind,screen:0,selected:Some(0),filter:"50".into(),strip:Some((16,250,600,240)),workspaces:vec![],thumbs:vec![OverviewThumb{app:3,area:(32,290,260,150)}],snap:None};
             assert_eq!(Event::decode(&OverviewLayout::encode(Some(&layout))),Some(Event::Overview(Some(layout))));
         }
     }

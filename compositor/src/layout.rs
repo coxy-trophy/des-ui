@@ -14,13 +14,14 @@ pub const GAP: i32 = des_common::SPLIT_GAP as i32;
 /// The narrowest a column may be. A layout whose columns would be narrower shows
 /// fewer of them, side by side or stacked.
 pub const MIN_COLUMN: i32 = 320;
+const MIN_ROW: i32 = 180;
 
 /// Dividers stay between a fifth and four fifths of the width.
 pub const MIN_SHARE: f32 = 0.2;
 pub const MAX_SHARE: f32 = 0.8;
 
 /// How wide the strip either side of a divider is that a press can grab, in all.
-pub const GRAB_BAND: i32 = 8;
+pub const GRAB_BAND: i32 = 16;
 
 /// How much one press of Super+Alt+Left or Right moves a divider.
 pub const NUDGE: f32 = 0.05;
@@ -35,11 +36,17 @@ pub struct Ratios {
     pub master: f32,
     /// The two dividers of three columns.
     pub columns: [f32; 2],
+    snap_split: f32,
+    snap_rows: f32,
+    snap_columns: [f32; 2],
 }
 
 impl Default for Ratios {
     fn default() -> Self {
-        Ratios { split: 0.5, master: 0.6, columns: [1.0 / 3.0, 2.0 / 3.0] }
+        Ratios {
+            split: 0.5, master: 0.6, columns: [1.0 / 3.0, 2.0 / 3.0],
+            snap_split: 0.5, snap_rows: 0.5, snap_columns: [1.0 / 3.0, 2.0 / 3.0],
+        }
     }
 }
 
@@ -50,6 +57,9 @@ impl Ratios {
             LayoutKind::Single | LayoutKind::Split => self.split,
             LayoutKind::Master => self.master,
             LayoutKind::Columns => self.columns[0],
+            LayoutKind::SnapSplit => self.snap_split,
+            LayoutKind::SnapRows => self.snap_rows,
+            LayoutKind::SnapColumns => self.snap_columns[0],
         }
     }
 
@@ -57,6 +67,7 @@ impl Ratios {
     pub fn secondary(&self, kind: LayoutKind) -> f32 {
         match kind {
             LayoutKind::Columns => self.columns[1],
+            LayoutKind::SnapColumns => self.snap_columns[1],
             _ => 0.5,
         }
     }
@@ -67,28 +78,34 @@ impl Ratios {
         if !share.is_finite() {
             return;
         }
-        match (kind, divider) {
-            (LayoutKind::Single | LayoutKind::Split, _) => self.split = clamp_share(share),
-            (LayoutKind::Master, _) => self.master = clamp_share(share),
-            (LayoutKind::Columns, 0) => {
-                self.columns[0] = share.clamp(MIN_SHARE, MAX_SHARE - MIN_SHARE).min(self.columns[1] - MIN_SHARE);
-            }
-            (LayoutKind::Columns, _) => {
-                self.columns[1] = share.clamp(2.0 * MIN_SHARE, MAX_SHARE).max(self.columns[0] + MIN_SHARE);
-            }
+        let columns = match kind {
+            LayoutKind::Single | LayoutKind::Split => { self.split = clamp_share(share); return; }
+            LayoutKind::Master => { self.master = clamp_share(share); return; }
+            LayoutKind::SnapSplit => { self.snap_split = clamp_share(share); return; }
+            LayoutKind::SnapRows => { self.snap_rows = clamp_share(share); return; }
+            LayoutKind::Columns => &mut self.columns,
+            LayoutKind::SnapColumns => &mut self.snap_columns,
+        };
+        if divider == 0 {
+            columns[0] = share.clamp(MIN_SHARE, MAX_SHARE - MIN_SHARE).min(columns[1] - MIN_SHARE);
+        } else {
+            columns[1] = share.clamp(2.0 * MIN_SHARE, MAX_SHARE).max(columns[0] + MIN_SHARE);
         }
     }
 
     /// Restored from a saved session or the shell: both dividers at once.
     pub fn restore(&mut self, kind: LayoutKind, primary: f32, secondary: f32) {
-        if kind != LayoutKind::Columns {
-            self.set(kind, 0, primary);
-            return;
-        }
-        // Both at once, so that neither is held back by where the other was.
+        let columns = match kind {
+            LayoutKind::Columns => &mut self.columns,
+            LayoutKind::SnapColumns => &mut self.snap_columns,
+            _ => {
+                self.set(kind, 0, primary);
+                return;
+            }
+        };
         let first = if primary.is_finite() { primary.clamp(MIN_SHARE, MAX_SHARE - MIN_SHARE) } else { 1.0 / 3.0 };
         let second = if secondary.is_finite() { secondary.clamp(2.0 * MIN_SHARE, MAX_SHARE) } else { 2.0 / 3.0 };
-        self.columns = [first, second.max(first + MIN_SHARE)];
+        *columns = [first, second.max(first + MIN_SHARE)];
     }
 }
 
@@ -98,20 +115,20 @@ pub fn clamp_share(share: f32) -> f32 {
 
 /// A share of `width` kept so that both sides are at least a column wide, when the
 /// width allows two columns at all.
-fn usable_share(share: f32, width: i32) -> f32 {
+fn usable_share(share: f32, width: i32, minimum: i32) -> f32 {
     let share = clamp_share(share);
     let width = width as f32;
-    if width < 2.0 * MIN_COLUMN as f32 {
+    if width < 2.0 * minimum as f32 {
         return share;
     }
-    let least = MIN_COLUMN as f32 / width;
+    let least = minimum as f32 / width;
     share.clamp(least, 1.0 - least)
 }
 
 /// Two side by side, the first `share` of the width, the gap between them.
-fn columns2(area: Rectangle<i32, Logical>, share: f32) -> [Rectangle<i32, Logical>; 2] {
+fn columns2(area: Rectangle<i32, Logical>, share: f32, minimum: i32) -> [Rectangle<i32, Logical>; 2] {
     let usable = (area.size.w - GAP).max(2);
-    let left = ((usable as f32 * usable_share(share, usable)).floor() as i32).clamp(1, usable - 1);
+    let left = ((usable as f32 * usable_share(share, usable, minimum)).floor() as i32).clamp(1, usable - 1);
     let right_x = area.loc.x + left + GAP;
     [
         Rectangle::new(area.loc, (left, area.size.h).into()),
@@ -145,7 +162,7 @@ fn master(area: Rectangle<i32, Logical>, share: f32, count: usize) -> Vec<Rectan
     if !fits(area, 2) {
         return rows(area, count);
     }
-    let [left, right] = columns2(area, share);
+    let [left, right] = columns2(area, share, MIN_COLUMN);
     let mut slots = vec![left];
     slots.extend(rows(right, count - 1));
     slots
@@ -179,20 +196,33 @@ pub fn fit_oversized(slot: Rectangle<i32, Logical>, size: Size<i32, Logical>, di
     (along(slot.loc.x, slot.size.w, size.w, display.loc.x, display.size.w), along(slot.loc.y, slot.size.h, size.h, display.loc.y, display.size.h)).into()
 }
 
+fn transpose(rect: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    Rectangle::new((rect.loc.y, rect.loc.x).into(), (rect.size.h, rect.size.w).into())
+}
+
+/// Rows share height with the same ratio math that columns use for width.
+pub fn row_divider(kind: LayoutKind, area: Rectangle<i32, Logical>) -> bool {
+    kind == LayoutKind::SnapRows || (kind == LayoutKind::SnapSplit && !fits(area, 2))
+}
+
 pub fn slot_rects(kind: LayoutKind, ratios: &Ratios, area: Rectangle<i32, Logical>, count: usize) -> Vec<Rectangle<i32, Logical>> {
     // A layout of one with two in use is the split the user asked for some other way.
     let count = count.clamp(1, kind.slots().max(2));
     if count == 1 {
         return vec![area];
     }
+    if row_divider(kind, area) {
+        return columns2(transpose(area), ratios.primary(kind), MIN_ROW).into_iter().map(transpose).collect();
+    }
     match effective(kind, count) {
-        LayoutKind::Single | LayoutKind::Split if fits(area, 2) => columns2(area, ratios.split).to_vec(),
+        LayoutKind::SnapSplit => columns2(area, ratios.primary(kind), MIN_COLUMN).to_vec(),
+        LayoutKind::Single | LayoutKind::Split if fits(area, 2) => columns2(area, ratios.split, MIN_COLUMN).to_vec(),
         LayoutKind::Master => master(area, ratios.master, count),
-        LayoutKind::Columns if count == 2 && fits(area, 2) => columns2(area, ratios.split).to_vec(),
-        LayoutKind::Columns if count == 3 && fits(area, 3) => {
+        LayoutKind::Columns if count == 2 && fits(area, 2) => columns2(area, ratios.split, MIN_COLUMN).to_vec(),
+        LayoutKind::Columns | LayoutKind::SnapColumns if count == 3 && fits(area, 3) => {
             let usable = (area.size.w - 2 * GAP).max(3);
-            let first = ((usable as f32 * ratios.columns[0]).floor() as i32).max(MIN_COLUMN.min(usable / 3));
-            let second = ((usable as f32 * ratios.columns[1]).floor() as i32)
+            let first = ((usable as f32 * ratios.primary(kind)).floor() as i32).max(MIN_COLUMN.min(usable / 3));
+            let second = ((usable as f32 * ratios.secondary(kind)).floor() as i32)
                 .clamp(first + MIN_COLUMN.min(usable / 3), usable - MIN_COLUMN.min(usable / 3));
             let x1 = area.loc.x + first + GAP;
             let x2 = area.loc.x + second + 2 * GAP;
@@ -203,7 +233,7 @@ pub fn slot_rects(kind: LayoutKind, ratios: &Ratios, area: Rectangle<i32, Logica
             ]
         }
         // Three columns that do not fit become the master and two stacked beside it.
-        LayoutKind::Columns if count == 3 => master(area, 0.5, count),
+        LayoutKind::Columns | LayoutKind::SnapColumns if count == 3 => master(area, 0.5, count),
         // Two that do not fit side by side go one above the other.
         _ => rows(area, count),
     }
@@ -320,10 +350,16 @@ pub struct Divider {
     pub bottom: i32,
 }
 
-/// The dividers between side-by-side columns, left to right. Stacked rows have none:
-/// only widths are shared out by hand.
+/// Dividers in axis order. Row dividers use transposed coordinates so hit testing
+/// and ratio calculations share the same math.
 pub fn dividers(kind: LayoutKind, ratios: &Ratios, area: Rectangle<i32, Logical>, count: usize) -> Vec<Divider> {
-    let slots = slot_rects(kind, ratios, area, count);
+    let mut slots = slot_rects(kind, ratios, area, count);
+    let area = if row_divider(kind, area) {
+        slots.iter_mut().for_each(|slot| *slot = transpose(*slot));
+        transpose(area)
+    } else {
+        area
+    };
     let mut columns: Vec<Rectangle<i32, Logical>> = Vec::new();
     for slot in slots {
         // A slot stacked under another shares its column.
@@ -360,7 +396,8 @@ pub fn divider_at(dividers: &[Divider], pos: Point<f64, Logical>) -> Option<Divi
 /// it. The second divider of three columns lies past one more gap.
 pub fn share_at(kind: LayoutKind, divider: usize, area: Rectangle<i32, Logical>, x: f64) -> f32 {
     // `kind` is the effective layout, as `effective` gives it for the slots in use.
-    let gaps = if kind == LayoutKind::Columns { 2 } else { 1 };
+    let area = if row_divider(kind, area) { transpose(area) } else { area };
+    let gaps = if matches!(kind, LayoutKind::Columns | LayoutKind::SnapColumns) { 2 } else { 1 };
     let usable = (area.size.w - gaps * GAP).max(1) as f64;
     let before = (divider as i32 * GAP) as f64 + GAP as f64 / 2.0;
     ((x - area.loc.x as f64 - before) / usable) as f32
@@ -370,7 +407,7 @@ pub fn share_at(kind: LayoutKind, divider: usize, area: Rectangle<i32, Logical>,
 /// one on its right, or for the last column the one on its left.
 pub fn nudged_divider(kind: LayoutKind, focused_slot: usize) -> usize {
     match kind {
-        LayoutKind::Columns => focused_slot.min(1),
+        LayoutKind::Columns | LayoutKind::SnapColumns => focused_slot.min(1),
         _ => 0,
     }
 }
@@ -392,6 +429,19 @@ mod tests {
                 assert!(!a.overlaps(*b), "{a:?} overlaps {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn stacked_snap_divider_uses_height_and_keeps_its_own_ratio() {
+        let display = Rectangle::new((-820, 25).into(), (820, 1100).into());
+        let kind = LayoutKind::SnapRows;
+        let mut ratios = Ratios::default();
+        let at = dividers(kind, &ratios, display, 2)[0];
+        assert_eq!(at.x, 575);
+        assert!(divider_at(&[at], (575.0, -420.0).into()).is_some());
+        ratios.set(kind, 0, share_at(kind, 0, display, 625.0));
+        assert_eq!(dividers(kind, &ratios, display, 2)[0].x, 625);
+        assert_eq!(ratios.primary(LayoutKind::Split), 0.5);
     }
 
     #[test]
@@ -505,8 +555,8 @@ mod tests {
         assert_eq!(dividers.len(), 2);
         let at = |x: f64, y: f64| divider_at(&dividers, (x, y).into()).map(|d| d.index);
         assert_eq!(at(dividers[0].x as f64, 300.0), Some(0));
-        assert_eq!(at(dividers[1].x as f64 + 4.0, 300.0), Some(1));
-        assert_eq!(at(dividers[1].x as f64 + 5.0, 300.0), None);
+        assert_eq!(at(dividers[1].x as f64 + GRAB_BAND as f64 / 2.0, 300.0), Some(1));
+        assert_eq!(at(dividers[1].x as f64 + GRAB_BAND as f64 / 2.0 + 1.0, 300.0), None);
         assert_eq!(at(dividers[0].x as f64, 20.0), None, "above the workspace");
         // Stacked rows have no divider of their own.
         assert_eq!(super::dividers(LayoutKind::Master, &ratios, whole, 4).len(), 1);

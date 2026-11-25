@@ -81,10 +81,11 @@ render_elements! {
 
 /// The pointer as something to draw at `position` on a display: the arrow, or the
 /// image the application under it supplies.
-pub fn effective_cursor_status(status: &CursorImageStatus, resizing: bool) -> CursorImageStatus {
-    if resizing {
-        CursorImageStatus::Named(smithay::input::pointer::CursorIcon::ColResize)
-    } else { status.clone() }
+pub fn effective_cursor_status(
+    status: &CursorImageStatus,
+    resizing: Option<smithay::input::pointer::CursorIcon>,
+) -> CursorImageStatus {
+    resizing.map_or_else(|| status.clone(), CursorImageStatus::Named)
 }
 
 pub fn cursor_elements<C>(
@@ -1121,7 +1122,7 @@ impl DesComp {
             if let Some(overview) = overview {
                 elements.extend(crate::overview::elements::<OutputElements>(renderer, overview, &self.space, if overview.screen==0 {self.shell.as_ref()}else{self.backdrops.get(overview.screen-1)}, &monitor.output, now));
             }
-            if !overview.is_some_and(|overview| matches!(overview.kind, des_common::ipc::OverviewKind::Workspaces | des_common::ipc::OverviewKind::Drag)) {
+            if !overview.is_some_and(|overview| overview.kind.covers_display()) {
             elements.extend(crate::toast::elements(renderer, &mut self.island_shader, &self.rounded, self.shell.as_ref(), companion_bubble_area, primary,
                 &self.companion_bubble_id, geometry.loc, scale).into_iter().map(OutputElements::Toast));
             match crate::toast::island_element(renderer, &mut self.island_shader, self.shell.as_ref(), island_shape, primary, geometry.loc, scale) {
@@ -1223,10 +1224,10 @@ mod tests {
         use smithay::input::pointer::CursorIcon;
         for icon in [CursorIcon::Default, CursorIcon::Pointer, CursorIcon::Text, CursorIcon::Wait] {
             let original = CursorImageStatus::Named(icon);
-            assert!(matches!(effective_cursor_status(&original, true), CursorImageStatus::Named(CursorIcon::ColResize)));
-            assert!(matches!(effective_cursor_status(&original, false), CursorImageStatus::Named(found) if found == icon));
+            assert!(matches!(effective_cursor_status(&original, Some(CursorIcon::ColResize)), CursorImageStatus::Named(CursorIcon::ColResize)));
+            assert!(matches!(effective_cursor_status(&original, None), CursorImageStatus::Named(found) if found == icon));
         }
-        assert!(matches!(effective_cursor_status(&CursorImageStatus::Hidden, false), CursorImageStatus::Hidden));
+        assert!(matches!(effective_cursor_status(&CursorImageStatus::Hidden, None), CursorImageStatus::Hidden));
     }
 
     /// The CTA extension of a 4K TV's EDID, as read from the TV itself.
