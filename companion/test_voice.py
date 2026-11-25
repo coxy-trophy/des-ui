@@ -78,8 +78,9 @@ class VoiceTests(unittest.TestCase):
         self.now = 100.
         self.events, self.words, self.audio = [], [], []
         self.socket = Socket()
-        def audio(capture, failure):
+        def audio(capture, failure, **options):
             value = Audio(capture, failure)
+            value.rate = options.get('rate', 24000)
             self.audio.append(value)
             return value
         self.voice = LiveVoice(self.events.append, lambda role, text: self.words.append((role, text)),
@@ -156,6 +157,22 @@ class VoiceTests(unittest.TestCase):
         until(lambda: self.words)
         self.assertEqual(self.words, [('user',' Hi')])
         self.assertEqual(self.audio[0].played, [b'ab'])
+
+    def test_des_utterance_waits_for_live_ack_and_precedes_the_new_microphone(self):
+        prefix = b'open files before Des, continue after Des!'
+        self.voice.start([], 'You are Des', 'key', wake_audio=prefix)
+        until(lambda: self.socket.sent)
+        self.assertEqual(self.socket.sent[0]['session']['audio']['format']['rate'], 16000)
+        self.assertFalse(self.audio)
+        self.assertFalse(any(e['type'] == 'session.input_audio.append' for e in self.socket.sent))
+        self.socket.event('session.started', session={'id':'test'})
+        until(lambda: self.audio and self.audio[0].started)
+        self.assertEqual(self.audio[0].rate, 16000)
+        until(lambda: not self.audio[0].muted)
+        self.audio[0].capture(b'next')
+        until(lambda: sum(e['type'] == 'session.input_audio.append' for e in self.socket.sent) == 2)
+        audio = [base64.b64decode(e['audio']) for e in self.socket.sent if e['type'] == 'session.input_audio.append']
+        self.assertEqual(b''.join(audio), prefix + b'next')
     def test_stop_immediately_stops_audio_and_rejects_late_events(self):
         self.ready()
         self.voice.stop('parent_closed')
@@ -326,7 +343,7 @@ class VoiceTests(unittest.TestCase):
             parent.wait(timeout=1)
             def dead():
                 try: return Path('/proc',str(pid),'stat').read_text().split()[2] == 'Z'
-                except FileNotFoundError: return True
+                except (FileNotFoundError, ProcessLookupError): return True
             until(dead)
         finally:
             parent.kill()
