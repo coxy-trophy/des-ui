@@ -14,6 +14,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition { id: "desktop.music", label: "Open music", group: "Desktop", scope: Scope::Desktop, default: "Super+M" },
     Definition { id: "desktop.notifications", label: "Open notifications", group: "Desktop", scope: Scope::Desktop, default: "Super+N" },
     Definition { id: "desktop.quick", label: "Quick settings", group: "Desktop", scope: Scope::Desktop, default: "Super+A" },
+    Definition { id: "desktop.displays", label: "Switch display mode", group: "Desktop", scope: Scope::Desktop, default: "Super+P" },
     Definition { id: "desktop.power", label: "Power menu", group: "Desktop", scope: Scope::Desktop, default: "Super+Escape" },
     Definition { id: "desktop.split", label: "Toggle split", group: "Windows", scope: Scope::Desktop, default: "Super+S" },
     Definition { id: "desktop.cycle_layout", label: "Next layout", group: "Windows", scope: Scope::Desktop, default: "Super+Shift+S" },
@@ -21,7 +22,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition { id: "desktop.nudge_right", label: "Move divider right", group: "Windows", scope: Scope::Desktop, default: "Super+Alt+Right" },
     Definition { id: "desktop.swap_master", label: "Make master", group: "Windows", scope: Scope::Desktop, default: "Super+Enter" },
     Definition { id: "desktop.fullscreen", label: "Toggle fullscreen", group: "Windows", scope: Scope::Desktop, default: "Super+F" },
-    Definition { id: "desktop.pin", label: "Pin application", group: "Windows", scope: Scope::Desktop, default: "Super+P" },
+    Definition { id: "desktop.pin", label: "Pin application", group: "Windows", scope: Scope::Desktop, default: "Super+Shift+P" },
     Definition { id: "desktop.focus_left", label: "Focus left half", group: "Windows", scope: Scope::Desktop, default: "Super+Left" },
     Definition { id: "desktop.focus_right", label: "Focus right half", group: "Windows", scope: Scope::Desktop, default: "Super+Right" },
     Definition { id: "desktop.panel_left", label: "Toggle left panel", group: "Panels", scope: Scope::Desktop, default: "Super+BracketLeft" },
@@ -121,6 +122,24 @@ impl Bindings {
         let value=if text.trim().starts_with("v1"){text.trim()}else{text.lines().filter_map(|line|line.split('#').next()?.split_once('=')).filter(|(key,_)|key.trim()=="shortcuts").last()?.1.trim()};
         let mut words=value.split(';'); if words.next()? != "v1" {return None} let mut result=Self::default();
         for word in words {let(id,chord)=word.split_once(':')?; if !DEFINITIONS.iter().any(|d|d.id==id)||result.overrides.contains_key(id){return None} let chord=if chord.is_empty(){String::new()}else{Chord::parse(chord).ok()?.to_string()}; result.overrides.insert(id.into(),chord);}
+        if !result.overrides.contains_key("desktop.displays")
+            && result.overrides.get("desktop.pin").is_some_and(|chord| chord == "Super+P")
+        {
+            result.overrides.remove("desktop.pin");
+        }
+        // A shortcut saved before these defaults existed still owns its chord.
+        for id in ["desktop.displays", "desktop.pin"] {
+            if result.overrides.contains_key(id) {
+                continue;
+            }
+            let chord = Chord::parse(&result.binding(id)).ok()?;
+            let taken = result.overrides.values().any(|text| Chord::parse(text).is_ok_and(|other| {
+                effective_chords(&chord).iter().any(|alias| effective_chords(&other).contains(alias))
+            }));
+            if taken {
+                result.overrides.insert(id.into(), String::new());
+            }
+        }
         result.validate().ok()?; Some(result)
     }
     pub fn load()->Self { super::input::config_path().and_then(|path|std::fs::read_to_string(path).ok()).and_then(|text|Self::parse(&text)).unwrap_or_default() }
@@ -138,6 +157,14 @@ fn effective_chords(chord:&Chord)->Vec<Chord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_switch_defaults_keep_older_custom_shortcuts() {
+        let configured = Bindings::parse("v1;desktop.pin:Super+P;desktop.music:Super+Shift+P").unwrap();
+        assert_eq!(configured.binding("desktop.displays"), "Super+P");
+        assert!(configured.matches("desktop.music", &Chord::parse("Super+Shift+P").unwrap()));
+        assert_eq!(configured.binding("desktop.pin"), "");
+        assert_eq!(Bindings::default().binding("desktop.pin"), "Super+Shift+P");
+    }
     #[test] fn companion_controls_are_distinct_configurable_global_shortcuts() {
         let mut b=Bindings::default();
         assert!(b.validate().is_ok());

@@ -464,14 +464,14 @@ impl DesComp {
     /// Bars and other layer surfaces that reserve an edge keep applications clear of it.
     pub(crate) fn workspace_of(&self, screen: usize) -> Rectangle<i32, Logical> {
         let rect = self.screens.get(screen).or(self.screens.first()).copied().unwrap_or_default();
+        if screen != 0 {
+            return rect;
+        }
         // The terminal lives inside the frame, so full screen needs an application in
         // the main slot: beside the terminal, an application stays in the workspace.
         let covered = self.in_place(screen, Place::Main).is_some();
-        let area = if self.mode(screen).fullscreen && (screen != 0 || covered) {
+        let area = if self.mode(screen).fullscreen && covered {
             rect
-        } else if screen != 0 {
-            // Below the strip an extended display's backdrop draws along its top.
-            to_rectangle(des_common::frame::extended_workspace(rect.size.w as f32, rect.size.h as f32), rect.loc)
         } else {
             to_rectangle(
                 des_common::frame::Layout::with_keyboard(rect.size.w as f32, rect.size.h as f32, self.panels, self.side_panel_behavior, self.keyboard_height as f32).workspace,
@@ -489,6 +489,21 @@ impl DesComp {
         };
         // No holes between the windows in view, and the keyboard on a slot in use.
         for screen in 0..self.modes.len() {
+            if screen != 0 {
+                // Keep one visible application, including when restoring an old split.
+                let active = self.focused_on(screen).or_else(|| {
+                    self.apps.iter().position(|app| app.screen == screen
+                        && app.place.slot().is_some() && !app.pinned && app.dialog_of.is_none())
+                });
+                for (index, app) in self.apps.iter_mut().enumerate() {
+                    if app.screen == screen && app.place.slot().is_some() && !app.pinned && app.dialog_of.is_none() {
+                        app.place = if active == Some(index) { Place::Main } else { Place::Hidden };
+                    }
+                }
+                self.modes[screen].focus_slot = 0;
+                self.modes[screen].layout = LayoutKind::Single;
+                continue;
+            }
             self.close_gaps(screen);
             let slot = self.modes[screen].focus_slot;
             if slot > 0 && self.in_place(screen, Place::of_slot(slot)).is_none() {
@@ -556,7 +571,7 @@ impl DesComp {
             let area = place.slot().and_then(|slot| slots.get(slot)).or(slots.first()).copied().unwrap_or(whole);
             // An application alone on a display in full screen is told so, which lets
             // it drop its own toolbars; sharing it is merely as large as it can be.
-            let alone = client_fullscreen(self.mode(screen).fullscreen, slots.len(), area, self.screens.get(screen).copied().unwrap_or_default());
+            let alone = client_fullscreen(screen != 0 || self.mode(screen).fullscreen, slots.len(), area, self.screens.get(screen).copied().unwrap_or_default());
             if held != Some(screen) || place == Place::Hidden {
                 configure(&window, area, alone, focus_app == Some(i));
             }
@@ -988,7 +1003,7 @@ impl DesComp {
 
     /// Shares a display's workspace another way; see `layout::plan`.
     pub fn set_layout(&mut self, screen: usize, kind: LayoutKind) {
-        if screen >= self.modes.len() {
+        if screen != 0 || screen >= self.modes.len() {
             return;
         }
         let focused = self.focused_on(screen);
@@ -1389,7 +1404,7 @@ impl DesComp {
     /// Keeps the application at `index` in a corner above everything, on every
     /// workspace of its display. Only one is pinned at a time.
     pub fn pin(&mut self, index: usize) {
-        if index >= self.apps.len() || self.apps[index].pinned {
+        if index >= self.apps.len() || self.apps[index].pinned || self.apps[index].screen != 0 {
             return;
         }
         if let Some(other) = self.pinned_app() {
@@ -1418,7 +1433,7 @@ impl DesComp {
         }
     }
 
-    /// Super+P: pins the application in use, or puts the pinned one back.
+    /// Super+Shift+P: pins the application in use, or puts the pinned one back.
     pub fn toggle_pin(&mut self) {
         match self.pinned_app() {
             Some(_) => self.unpin(),
@@ -1629,6 +1644,12 @@ impl DesComp {
         }
         if let Some(ipc) = self.ipc.as_mut() {
             ipc.send(Event::QUICK);
+        }
+    }
+
+    pub fn ask_display_switch(&mut self) {
+        if !self.locked && !self.picking && let Some(ipc) = self.ipc.as_mut() {
+            ipc.send(Event::DISPLAY_SWITCH);
         }
     }
 

@@ -887,6 +887,7 @@ pub enum Event {
     Notifications,
     /// The quick settings shortcut was pressed.
     Quick,
+    DisplaySwitch,
     /// The power key or shortcut was pressed.
     Power,
     /// A screenshot was taken: its width and height, and the file of plain pixels
@@ -934,6 +935,7 @@ impl Event {
     pub const MUSIC: &str = "music\n";
     pub const NOTIFICATIONS: &str = "notifications\n";
     pub const QUICK: &str = "quick\n";
+    pub const DISPLAY_SWITCH: &str = "display-switch\n";
     pub const POWER: &str = "power\n";
 
     pub fn shot(mode: ShotMode, width: i32, height: i32, window: Option<(i32, i32, i32, i32)>, path: &str) -> String {
@@ -999,6 +1001,7 @@ impl Event {
             "music" => return Some(Event::Music),
             "notifications" => return Some(Event::Notifications),
             "quick" => return Some(Event::Quick),
+            "display-switch" => return Some(Event::DisplaySwitch),
             "power" => return Some(Event::Power),
             "recording on" => return Some(Event::Recording(Recording::On)),
             "recording off" => return Some(Event::Recording(Recording::Off)),

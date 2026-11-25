@@ -10,6 +10,7 @@ mod bird;
 mod calculator;
 mod app_icons;
 mod dock;
+mod display_switch;
 mod extended;
 mod capture;
 mod companion;
@@ -181,8 +182,6 @@ struct App {
     desktop: Option<Desktop>,
     launcher: Launcher,
     dock: dock::Dock,
-    secondary_docks: std::collections::BTreeMap<usize,dock::Dock>,
-    secondary_areas: std::collections::BTreeMap<usize,Option<(i32,i32,i32,i32)>>,
     restore: Option<(session_restore::Restore, Vec<apps::AppEntry>, Instant)>,
     restore_placements: std::collections::VecDeque<(session_restore::Placement,String)>,
     restore_workspace: Option<usize>,
@@ -270,6 +269,8 @@ struct App {
     agenda: agenda::Agenda,
     /// The pull-down of things changed many times a day.
     quick: quick::Quick,
+    display_switch: display_switch::Switcher,
+    display_dock: Option<usize>,
     /// The meter shown when the volume or brightness changes from outside.
     osd: osd::Osd,
     /// The centre of the status strip (island.rs), and the room it had this frame.
@@ -427,8 +428,6 @@ impl App {
             desktop,
             launcher,
             dock: dock::Dock::default(),
-            secondary_docks: Default::default(),
-            secondary_areas: Default::default(),
             restore: None,
             restore_placements: Default::default(),
             restore_workspace: None,
@@ -482,6 +481,8 @@ impl App {
             polkit,
             agenda,
             quick: quick::Quick::default(),
+            display_switch: display_switch::Switcher::default(),
+            display_dock: None,
             osd: osd::Osd::default(),
             island: island::Island::default(),
             island_room: egui::Rect::NOTHING,
@@ -1105,13 +1106,17 @@ impl App {
 
     /// Application switching no longer opens a right-panel Apps destination.
     fn focus_apps(&mut self, screen: usize) {
-        if screen > 0 { self.secondary_docks.entry(screen).or_default().reveal_keyboard(); return; }
         self.shortcut_reference.close();
         self.quick.open = false;
         self.scratchpad.close_now();
         self.companion.blur_text();
         self.fs.blur();
         self.dock.reset();
+        self.display_dock = (screen > 0 && self.desktop.is_some()).then_some(screen);
+        if self.display_dock.is_some() {
+            self.dock.reveal_keyboard();
+            return;
+        }
         if self.desktop.is_some() {
             self.send(Command::Overview);
         } else {
@@ -1123,7 +1128,7 @@ impl App {
     fn take_shortcuts(&mut self, ctx: &egui::Context) -> Vec<Event> {
         if self.companion.open || self.dock.captures_keyboard() || self.connect.has_keyboard() { return Vec::new(); }
         let files_modal = self.files_browser.as_ref().is_some_and(files::Window::captures_keyboard) && !self.scratchpad.visible() && !self.quick.open;
-        if self.polkit.active() || self.shortcut_reference.open || self.settings.shortcut_capture_active() || files_modal || (self.settings.open && self.settings.appearance_editor.picker_open()) {
+        if self.polkit.active() || self.shortcut_reference.open || self.display_switch.open || self.settings.shortcut_capture_active() || files_modal || (self.settings.open && self.settings.appearance_editor.picker_open()) {
             return Vec::new();
         }
         let mut rest = Vec::new();

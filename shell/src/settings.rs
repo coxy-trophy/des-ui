@@ -399,7 +399,7 @@ impl Default for Settings {
 }
 
 /// The arrangement the compositor reports, as choices.
-fn current_choices(monitors: &[DisplayInfo]) -> Vec<DisplayChoice> {
+pub(crate) fn current_choices(monitors: &[DisplayInfo]) -> Vec<DisplayChoice> {
     monitors
         .iter()
         .map(|monitor| DisplayChoice {

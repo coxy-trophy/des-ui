@@ -42,6 +42,7 @@ enum Action {
     Notifications,
     /// Super+A: the quick settings, over whatever is in view.
     Quick,
+    DisplaySwitch,
     /// The power key, or its shortcut.
     Power,
     Shot(des_common::ipc::ShotMode),
@@ -107,6 +108,7 @@ fn desktop_shortcut(bindings: &des_common::shortcuts::Bindings, chord: &des_comm
         "desktop.music" => Action::Music,
         "desktop.notifications" => Action::Notifications,
         "desktop.quick" => Action::Quick,
+        "desktop.displays" => Action::DisplaySwitch,
         "desktop.power" => Action::Power,
         "desktop.split" => Action::Split,
         "desktop.cycle_layout" => Action::CycleLayout,
@@ -771,6 +773,7 @@ impl DesComp {
                     Some(Action::Music) => self.open_music(),
                     Some(Action::Notifications) => self.ask_notifications(),
                     Some(Action::Quick) => self.ask_quick(),
+                    Some(Action::DisplaySwitch) => self.ask_display_switch(),
                     // Behind the lock there is no menu to show: the key puts the machine to sleep.
                     // Nothing behind the lock is to be pictured.
                     Some(Action::Shot(_)) if self.locked => {}
