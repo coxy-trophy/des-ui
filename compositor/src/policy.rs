@@ -25,6 +25,7 @@ use crate::layout::{self, Ratios};
 
 /// An application window and its place on the desktop.
 pub struct App {
+    pub window_id: u64,
     pub window: Window,
     /// Index into `DesComp::screens` of the display it lives on.
     pub screen: usize,
@@ -727,6 +728,10 @@ impl DesComp {
             let place = if slot > 0 && self.in_place(screen, Place::of_slot(slot)).is_some() { Place::of_slot(slot) } else { Place::Main };
             let over = self.in_place(screen, place).map(|index| self.apps[index].window.clone());
             self.apps.push(App {
+                window_id: {
+                    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                },
                 window,
                 screen,
                 place: Place::Hidden,
@@ -979,6 +984,15 @@ impl DesComp {
             return;
         }
         let screen = (self.apps[index].screen + 1) % self.screens.len();
+        self.move_app_to(index, screen);
+    }
+
+    fn move_app_to(&mut self, index: usize, screen: usize) {
+        if self.apps[index].screen == screen {
+            self.activate(index);
+            self.arrange();
+            return;
+        }
         self.apps[index].pinned = false;
         self.apps[index].screen = screen;
         self.apps[index].place = Place::Hidden;
@@ -1819,6 +1833,21 @@ impl DesComp {
                 }
                 Command::Close(index) => self.close(index),
                 Command::Move(index) => self.move_app(index),
+                Command::CompanionWindow { id, screen } => {
+                    if self.picking || self.idle_lock_asked || self.saver.active() {
+                        continue;
+                    }
+                    if let Some(index) = self.apps.iter().position(|app| app.window_id == id && app.dialog_of.is_none()) {
+                        match screen {
+                            Some(screen) if screen < self.screens.len() => self.move_app_to(index, screen),
+                            Some(_) => {}
+                            None => {
+                                self.activate(index);
+                                self.arrange();
+                            }
+                        }
+                    }
+                }
                 Command::Workspace(workspace) => self.switch_workspace(workspace),
                 Command::SendTo(index, workspace) => self.send_to_workspace(index, workspace),
                 Command::Terminal => self.show_terminal(),
@@ -1950,6 +1979,7 @@ impl DesComp {
         let last_screen = self.screens.len().saturating_sub(1);
         ipc.publish(&DesktopState {
             saved_places:self.apps.iter().map(|app|if app.workspace==self.workspace{app.place}else{app.kept}).collect(),
+            window_ids: self.apps.iter().map(|app| app.window_id).collect(),
             screens: self.screens.len().max(1),
             panels: self.panels,
             terminal_split: self.in_place(0, Place::Side).is_some() && self.in_place(0, Place::Main).is_none(),

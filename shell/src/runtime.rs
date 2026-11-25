@@ -394,7 +394,9 @@ impl eframe::App for App {
         self.settings.appearance_editor.sync_visibility(self.settings.open && !self.polkit.active());
         if let Some(path) = files::take_request(ctx) { self.open_files(path); }
         if self.polkit.active() { self.shortcut_reference.close(); }
-        if self.polkit.active() || self.capture.marking() || self.lock.locked { self.companion.close(); }
+        if self.polkit.active() || self.capture.marking() || self.lock.locked || self.lock.preparing() {
+            self.companion.close();
+        }
         let display_dock_keys = self.display_dock.map(|_| self.dock.reserve_keyboard(ctx));
         let display_mode_keys = shortcuts::take_modal_input(ctx, self.display_switch.open);
         let events = self.take_shortcuts(ctx);
@@ -1037,6 +1039,9 @@ impl eframe::App for App {
         if scratchpad::changed(&mut self.overlay_area, overlay_area) {
             self.send(Command::CompanionChat(self.companion.open && chat_area.is_some() && quick_area.is_none() && display_mode_area.is_none()));
             self.send(Command::Overlay(overlay_area));
+        }
+        if !self.polkit.active() && !self.capture.marking() && !self.lock.preparing() {
+            self.companion.desktop_tick(ctx, self.desktop.as_mut());
         }
         // The rounded surfaces among what is lifted above the applications: the
         // compositor shows applications past their corners (material::rounded_shapes).

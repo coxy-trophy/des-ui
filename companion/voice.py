@@ -218,6 +218,12 @@ class _Session:
     heard_output: bool = False
     speaking: bool = False
     pending_byte: bytes = b''
+    desktop: object = None
+    desktop_allowed: bool = False
+    speech_at: float = float('-inf')
+    transcript_at: float = float('-inf')
+    desktop_call_id: str = ''
+    desktop_seen: set = field(default_factory=set)
 
 
 class LiveVoice:
@@ -262,10 +268,11 @@ class LiveVoice:
             # callbacks here, so final utterances survive graceful closure.
             try:
                 if kind == 'event': self.emit(payload)
+                elif kind == 'desktop': session.desktop(payload)
                 else: self.transcript(*payload)
             except Exception: pass
 
-    def start(self, context, instructions, api_key, model='gpt-5.6-luna', limit_seconds=3600):
+    def start(self, context, instructions, api_key, model='gpt-5.6-luna', limit_seconds=3600, *, desktop=None):
         self.stop('replaced')
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError('Voice requires an API key')
@@ -288,8 +295,17 @@ class LiveVoice:
                       delegation=dict(type='responses', responses=dict(
                           model=model, instructions=instructions, tools=[], tool_choice='none',
                           max_output_tokens=2048)))
+        if desktop is not None:
+            if __package__:
+                from .desktop import TOOL
+            else:
+                from desktop import TOOL
+            config['delegation']['responses'].update(
+                tools=[TOOL], tool_choice='auto', parallel_tool_calls=False)
         now = self.clock()
-        session = _Session(now, config, limit=max(1, min(self.LIMIT, float(limit_seconds))), last_activity=now, playback_until=now)
+        session = _Session(now, config, limit=max(1, min(self.LIMIT, float(limit_seconds))),
+                           last_activity=now, playback_until=now, desktop=desktop,
+                           desktop_allowed=desktop is not None)
         with self.lock:
             self.session = session
             if self.dispatcher is None:
@@ -329,7 +345,7 @@ class LiveVoice:
         if not session or not isinstance(image, str) or len(image) > 2_000_000:
             raise ValueError('voice image unavailable')
         with session.lock:
-            if session.closing or session.done.is_set() or not session.ready or session.image_pending:
+            if session.closing or session.done.is_set() or not session.ready or session.image_pending or session.desktop_call_id:
                 raise ValueError('voice image unavailable')
             events = (
                 {'type':'response.item.create', 'item':{'type':'message','role':'user','content':[
@@ -339,7 +355,44 @@ class LiveVoice:
             )
             session.outgoing.put_nowait(events)
             session.image_pending = True
+            session.desktop_allowed = False
             session.last_activity = self.clock()
+
+    def desktop_result(self, call_id, summary):
+        session = self.session
+        if session is None:
+            raise ValueError('No active voice session')
+        with session.lock:
+            if session.closing or session.done.is_set() or call_id != session.desktop_call_id:
+                raise ValueError('Desktop request is no longer pending')
+            self._queue_desktop_result(session, call_id, summary)
+            session.desktop_call_id = ''
+
+    @staticmethod
+    def _queue_desktop_result(session, call_id, summary):
+        session.outgoing.put_nowait((
+            {'type':'response.item.create', 'item':{'type':'function_call_output',
+             'call_id':call_id, 'output':json.dumps({'summary':summary}, ensure_ascii=False)}},
+            {'type':'response.create'},
+        ))
+
+    def _desktop_tool_call(self, session, item):
+        if session.desktop is None or not isinstance(item, dict) or item.get('type') != 'function_call':
+            return
+        call_id = item.get('call_id')
+        if not isinstance(call_id, str) or not 1 <= len(call_id) <= 128 or call_id in session.desktop_seen:
+            return
+        if len(session.desktop_seen) >= 128:
+            raise ValueError('too many voice desktop calls')
+        session.desktop_seen.add(call_id)
+        if (not session.ready or not session.desktop_allowed or session.muted or session.desktop_call_id
+                or self.clock()-session.transcript_at > 30):
+            self._queue_desktop_result(session, call_id, 'Desktop action unavailable. Ask again in a fresh voice request.')
+            return
+        session.transcript_at = float('-inf')
+        session.speech_at = float('-inf')
+        session.desktop_call_id = call_id
+        self.notifications.put_nowait(('desktop', session, item))
 
     def stop(self, reason='user'):
         session = self.session
@@ -425,6 +478,7 @@ class LiveVoice:
                 if sys.byteorder != 'little': samples.byteswap()
                 if any(abs(sample) > 600 for sample in samples):
                     session.last_activity = self.clock()
+                    session.speech_at = session.last_activity
                 session.outgoing.put_nowait(dict(type='session.input_audio.append',
                     audio=base64.b64encode(chunk).decode('ascii')))
         except Exception:
@@ -441,7 +495,9 @@ class LiveVoice:
                         if session.closing or session.done.is_set(): break
                     session.socket.send(json.dumps(part))
                 if isinstance(event, tuple):
-                    with session.lock: session.image_pending = False
+                    with session.lock:
+                        if event[0].get('item', {}).get('type') == 'message':
+                            session.image_pending = False
         except Exception:
             self._stop(session, 'connection_error')
 
@@ -533,6 +589,8 @@ class LiveVoice:
                             if isinstance(value, int) and value >= 0:
                                 session.backend_usage[key] = session.backend_usage.get(key, 0) + value
             if session.closing: return
+            if kind == 'response.event' and nested.get('type') == 'response.output_item.done':
+                self._desktop_tool_call(session, nested.get('item'))
             if kind == 'error':
                 # Never forward free-form provider text, parameters, or identifiers.
                 error = event.get('error')
@@ -576,6 +634,8 @@ class LiveVoice:
                 delta = event.get('delta')
                 if not isinstance(delta, str) or len(delta)>16000:
                     raise ValueError('invalid transcript')
+                if kind == 'session.input_transcript.delta' and delta.strip() and self.clock()-session.speech_at <= 30:
+                    session.transcript_at = self.clock()
                 try:
                     self.notifications.put_nowait(('transcript', session, (
                         'user' if kind=='session.input_transcript.delta' else 'assistant', delta)))

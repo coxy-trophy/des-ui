@@ -274,6 +274,8 @@ pub struct DesktopState {
     /// Layout retained while an application is hidden on an inactive workspace.
     /// Empty for peers predating this optional metadata.
     pub saved_places: Vec<Place>,
+    /// Stable compositor identities, in the same order as apps. Empty on older peers.
+    pub window_ids: Vec<u64>,
 }
 
 impl Default for DesktopState {
@@ -286,6 +288,7 @@ impl Default for DesktopState {
             workspace: 0,
             apps: Vec::new(),
             saved_places: Vec::new(),
+            window_ids: Vec::new(),
         }
     }
 }
@@ -299,6 +302,15 @@ impl DesktopState {
     }
 
     pub fn encode(&self) -> String {
+        let legacy = self.encode_legacy();
+        if self.window_ids.is_empty() {
+            return legacy;
+        }
+        let ids = self.window_ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        format!("state-with-ids {ids} {}", &legacy["state ".len()..])
+    }
+
+    pub fn encode_legacy(&self) -> String {
         let focus = match self.focus {
             Some(index) => index.to_string(),
             None => "-".to_string(),
@@ -337,8 +349,18 @@ impl DesktopState {
     }
 
     pub fn decode(line: &str) -> Option<DesktopState> {
+        let (line, window_ids) = if let Some(versioned) = line.strip_prefix("state-with-ids ") {
+            let (ids, state) = versioned.split_once(' ')?;
+            let mut seen = std::collections::HashSet::new();
+            let ids = ids.split(',').map(|id| {
+                id.parse::<u64>().ok().filter(|&id| id != 0 && seen.insert(id))
+            }).collect::<Option<Vec<_>>>()?;
+            (state, ids)
+        } else {
+            (line.strip_prefix("state ")?, Vec::new())
+        };
         let mut fields = line.trim_end_matches('\n').split('\t');
-        let mut head = fields.next()?.strip_prefix("state ")?.split(' ');
+        let mut head = fields.next()?.split(' ');
         let screens: usize = head.next()?.parse().ok()?;
         let panels = Panels::from_bits(head.next()?.parse().ok()?)?;
         let terminal_split = match head.next()? {
@@ -417,7 +439,9 @@ impl DesktopState {
                 dialog,
             });
         }
-        if focus.is_some_and(|index| index >= apps.len()) {
+        if focus.is_some_and(|index| index >= apps.len())
+            || (!window_ids.is_empty() && window_ids.len() != apps.len())
+        {
             return None;
         }
         Some(DesktopState {
@@ -428,6 +452,7 @@ impl DesktopState {
             workspace,
             apps,
             saved_places: if has_saved_places { saved_places } else { Vec::new() },
+            window_ids,
         })
     }
 }
@@ -1073,6 +1098,8 @@ pub enum Command {
     Close(usize),
     /// Move the application at this index to the next display.
     Move(usize),
+    /// Focus a stable window, optionally putting it on a specific display.
+    CompanionWindow { id: u64, screen: Option<usize> },
     /// Bring this workspace into view.
     Workspace(usize),
     /// Send the application at this index to this workspace.
@@ -1182,6 +1209,10 @@ impl Command {
             Command::Activate(index) => format!("activate {index}\n"),
             Command::Close(index) => format!("close {index}\n"),
             Command::Move(index) => format!("move {index}\n"),
+            Command::CompanionWindow { id, screen } => {
+                let screen = screen.map_or_else(|| "-".to_owned(), |screen| screen.to_string());
+                format!("companion-window {id} {screen}\n")
+            }
             Command::Workspace(workspace) => format!("workspace {workspace}\n"),
             Command::SendTo(index, workspace) => format!("send-to {index}:{workspace}\n"),
             Command::Terminal => "terminal\n".to_string(),
@@ -1295,6 +1326,14 @@ impl Command {
         }
 
         let mut words = line.split_whitespace();
+        if let Some(rest) = line.trim_end().strip_prefix("companion-window ") {
+            let (id, screen) = rest.split_once(' ')?;
+            let id = id.parse::<u64>().ok().filter(|&id| id != 0)?;
+            let screen = if screen == "-" { None } else {
+                Some(screen.parse::<usize>().ok().filter(|&screen| screen < 32)?)
+            };
+            return Some(Command::CompanionWindow { id, screen });
+        }
         if line.split_whitespace().next() == Some("displays-apply") {
             let choices: Option<Vec<DisplayChoice>> = words
                 .skip(1)
@@ -1656,6 +1695,7 @@ mod tests {
                 focus: Some(1),
                 workspace: 2,
                 saved_places: Vec::new(),
+                window_ids: Vec::new(),
                 apps: vec![
                     app("Text Editor", 0, Place::Side),
                     app("Files — Home", 1, Place::Main),
@@ -1666,6 +1706,22 @@ mod tests {
             assert_eq!(DesktopState::decode(&state.encode()), Some(state.clone()));
             assert_eq!(Event::decode(&state.encode()), Some(Event::State(state)));
         }
+    }
+
+    #[test]
+    fn desktop_actions_use_stable_window_ids_and_keep_the_legacy_state() {
+        let mut state = DesktopState {
+            apps: vec![app("Files", 0, Place::Main), app("Files", 0, Place::Hidden)],
+            ..Default::default()
+        };
+        let legacy = state.encode();
+        state.window_ids = vec![42, 43];
+        assert_eq!(DesktopState::decode(&state.encode()), Some(state.clone()));
+        assert_eq!(state.encode_legacy(), legacy);
+        assert!(DesktopState::decode(&state.encode().replace("42,43", "42,42")).is_none());
+        let command = Command::CompanionWindow { id: 42, screen: Some(1) };
+        assert_eq!(Command::decode(&command.encode()), Some(command));
+        assert!(Command::decode("companion-window 0 -").is_none());
     }
 
     #[test]

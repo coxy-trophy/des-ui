@@ -14,6 +14,7 @@ mod display_switch;
 mod extended;
 mod capture;
 mod companion;
+mod companion_actions;
 mod config;
 mod control;
 mod desktop;

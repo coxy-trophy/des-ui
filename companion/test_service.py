@@ -84,6 +84,16 @@ class StoreTests(unittest.TestCase):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_desktop_tool_is_offered_only_for_an_eligible_request(self):
+        body = Responses.body('model', 'instructions', [
+            {'role':'user','text':'Open Files.'}], desktop=True)
+        self.assertEqual(body['tools'][0]['name'], 'desktop_actions')
+        self.assertFalse(body['parallel_tool_calls'])
+        call = {'type':'function_call', 'name':'desktop_actions', 'call_id':'call_1',
+                'arguments':'{"actions":[{"action":"open_app","app":"Files","value":null}]}'}
+        self.assertEqual(Responses.extract({'status':'completed','output':[call]})['desktop'],
+                         [{'action':'open_app','app':'Files','value':None}])
+
     def test_model_cannot_change_permissions_or_write_unapproved_memories(self):
         with self.assertRaises(ValueError):
             validate_reply({'reply':'hi', 'identity':'', 'enabled':True})
@@ -128,6 +138,25 @@ class FakeProvider:
 
 
 class ServiceTests(unittest.TestCase):
+    def test_desktop_request_waits_for_the_correlated_shell_result(self):
+        class Provider:
+            def request(self, key, model, instructions, context, *, desktop=False):
+                if not desktop:
+                    raise AssertionError('Desktop tool unavailable')
+                return {'desktop': [{'action':'open_app','app':'Files','value':None}]}
+        self.service.provider = Provider()
+        self.command(type='configure', enabled=True, desktop_enabled=True, api_key='test-key')
+        self.command(type='send', id=123, text='Open Files.')
+        self.pump_until(lambda: any(e['type'] == 'desktop_request' for e in self.events))
+        command = next(e for e in self.events if e['type'] == 'desktop_request')
+        self.assertEqual(command['client_id'], 123)
+        self.assertTrue(self.service.busy)
+        self.command(type='desktop_result', task=command['task'] + 1, summary='Unrelated result')
+        self.assertTrue(self.service.busy)
+        self.command(type='desktop_result', task=command['task'], summary='Opened Files.')
+        self.assertFalse(self.service.busy)
+        self.assertEqual(self.service.store.messages()[-1]['text'], 'Opened Files.')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.events = []

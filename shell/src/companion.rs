@@ -2,7 +2,7 @@
 use eframe::egui::{self, RichText};
 use serde_json::{Value, json};
 use std::{io::{BufRead, BufReader, Read, Write}, path::PathBuf, process::{Child, Command, Stdio}, sync::{mpsc::{self, Receiver, SyncSender}, Arc, atomic::{AtomicBool, Ordering}}};
-use crate::{theme::Theme, ui};
+use crate::{companion_actions::Task, desktop::Desktop, theme::Theme, ui};
 use base64::Engine as _;
 /// Finite thought lifetime with cubic easing; no movement when reduced motion is enabled.
 fn thought_motion(age: f32, animate: bool) -> Option<(f32,f32)> {
@@ -54,6 +54,10 @@ pub struct Companion {
     capture_requested: bool, capture_pending: Option<u64>, capture_sequence: u64, attachment: Option<ScreenAttachment>, voice_screen_pending: bool,
     error: String, focus: Option<egui::Id>, focus_input: bool, confirm: Option<&'static str>, identity_dirty: bool, social_at: Option<std::time::Instant>, bubble_anchor: Option<egui::Pos2>, bubble: Option<(String,std::time::Instant)>,
     social_probe_started: bool, social_probe: Option<Receiver<bool>>,
+    desktop_text_request: Option<u64>,
+    desktop_voice_request: Option<u64>,
+    desktop_task: Option<Task>,
+    terminal_draft: bool,
 }
 struct ScreenAttachment { jpeg: String, texture: egui::TextureHandle }
 
@@ -104,6 +108,7 @@ impl Companion {
         if remaining < 64 { self.open(ctx); self.error = "Draft is full; clear space before adding terminal output.".into(); return; }
         if !self.input.is_empty() { self.input.push_str("\n\n"); }
         self.input.push_str("Explain this terminal output:\n\n");
+        self.terminal_draft = true;
         let limit = remaining.saturating_sub(64);
         let mut chars = output.chars();
         self.input.extend(chars.by_ref().take(limit));
@@ -134,7 +139,17 @@ impl Companion {
         let mut remember=self.remember_key.unwrap_or_else(||self.snapshot["remember_key"].as_bool().unwrap_or(true));
         if ui.checkbox(&mut remember,"Remember API key securely").changed(){self.remember_key=Some(remember);}
                 let mut enabled=self.snapshot["enabled"].as_bool().unwrap_or(false);let mut social=self.snapshot["social"].as_bool().unwrap_or(false);
-                if ui.checkbox(&mut enabled,"Enable companion").changed(){self.send(json!({"type":"configure","enabled":enabled}));}
+                if ui.checkbox(&mut enabled,"Enable companion").changed() {
+                    if !enabled { self.stop_desktop(); }
+                    self.send(json!({"type":"configure","enabled":enabled}));
+                }
+                let mut desktop_enabled = self.snapshot["desktop_enabled"].as_bool().unwrap_or(false);
+                if ui.checkbox(&mut desktop_enabled, "Allow desktop actions")
+                    .on_hover_text("Open and move apps, inspect displays, and change output volume by voice or chat.").changed()
+                {
+                    if !desktop_enabled { self.stop_desktop(); }
+                    self.send(json!({"type":"configure","desktop_enabled":desktop_enabled}));
+                }
                 if ui.checkbox(&mut social,"Social text approaches").changed(){self.send(json!({"type":"configure","social":social}));}
                 if ui.button("Quiet now").clicked(){self.send(json!({"type":"configure","social":false}));}
                 ui.separator();
@@ -183,7 +198,7 @@ impl Companion {
         for (label,id) in [("Text conversation","desktop.companion"),("Summon voice","desktop.voice_companion"),("Keep talking","desktop.companion_keep"),("Mute microphone","desktop.companion_mute"),("Stop voice","desktop.companion_stop"),("Quiet mode","desktop.companion_quiet")] {
             ui.label(crate::shortcuts::hint(ui.ctx(),label,id));
         }
-        ui.label("Change these mappings in Keyboard → Shortcuts. Voice always closes at five minutes.");
+        ui.label("Change these mappings in Keyboard → Shortcuts.");
     }
 
     fn reset_connection_state(&mut self) {
@@ -194,6 +209,9 @@ impl Companion {
         self.snapshot["configured"]=json!(false);
         self.snapshot["voice_active"]=json!(false);
         self.snapshot["busy"]=json!(false);
+        self.desktop_task = None;
+        self.desktop_text_request = None;
+        self.desktop_voice_request = None;
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
@@ -211,7 +229,11 @@ impl Companion {
         match action {
             CompanionAction::Keep=>{if self.pending_voice || self.voice_requested {self.keep_requested=true;}else if self.bridge.is_some(){self.send(json!({"type":"voice_keep"}));}},
             CompanionAction::Mute=>{if self.bridge.is_some(){let muted=self.voice["muted"].as_bool().unwrap_or(false);self.send(json!({"type":"voice_mute","muted":!muted}));}},
-            CompanionAction::Stop=>{self.pending_voice=false;self.voice_requested=false;self.keep_requested=false;if self.bridge.is_some(){self.send(json!({"type":"voice_stop"}));}},
+            CompanionAction::Stop=>{
+                self.pending_voice=false;self.voice_requested=false;self.keep_requested=false;
+                self.stop_desktop();
+                if self.bridge.is_some(){self.send(json!({"type":"voice_stop"}));}
+            },
             CompanionAction::Quiet=>{self.bubble=None;if self.bridge.is_some(){self.send(json!({"type":"configure","social":false}));}},
         }
     }
@@ -232,7 +254,8 @@ impl Companion {
         self.send(json!({"type":"status"}));
     }
     pub fn close(&mut self) {
-        let active=self.open || self.voice_active();
+        let active=self.open || self.voice_active() || self.desktop_text_request.is_some();
+        self.stop_desktop();
         self.pending_voice=false;self.voice_requested=false;self.keep_requested=false;
         self.capture_requested=false;self.capture_pending=None;self.attachment=None;self.voice_screen_pending=false;
         if active && self.bridge.is_some(){self.send(json!({"type":"voice_stop"}));self.send(json!({"type":"cancel"}));}
@@ -242,6 +265,54 @@ impl Companion {
         self.next_id=self.next_id.wrapping_add(1); value["id"]=json!(self.next_id);
         if self.bridge.as_ref().is_none_or(|b|b.tx.try_send(value).is_err()) { self.bridge=None;self.reset_connection_state();self.error="Companion is busy or disconnected. Close and reopen to retry.".into(); }
     }
+
+    fn receive_desktop(&mut self, event: &Value) {
+        let Some(id) = event["task"].as_u64() else { return; };
+        let client_id = event["client_id"].as_u64();
+        let eligible = client_id.is_some() && self.snapshot["desktop_enabled"].as_bool() == Some(true)
+            && match event["source"].as_str() {
+                Some("text") => client_id == self.desktop_text_request,
+                Some("voice") => client_id == self.desktop_voice_request && self.voice_active(),
+                _ => false,
+            };
+        if self.desktop_task.as_ref().is_some_and(|task| task.id == id) {
+            return;
+        }
+        let task = if eligible && self.desktop_task.is_none() {
+            if event["source"] == "text" { self.desktop_text_request = None; }
+            Task::new(id, &event["actions"])
+        } else {
+            Err("The desktop request has stopped or is unavailable.")
+        };
+        match task {
+            Ok(task) => {
+                if task.will_focus_app() { self.blur_text(); }
+                self.desktop_task = Some(task);
+            }
+            Err(summary) => self.send(json!({"type":"desktop_result","task":id,"summary":summary})),
+        }
+    }
+
+    fn stop_desktop(&mut self) {
+        self.desktop_text_request = None;
+        self.desktop_voice_request = None;
+        if let Some(task) = self.desktop_task.take() {
+            let id = task.id;
+            let summary = task.stopped();
+            if self.bridge.is_some() {
+                self.send(json!({"type":"desktop_result","task":id,"summary":summary,"stopped":true}));
+            }
+        }
+    }
+
+    pub fn desktop_tick(&mut self, ctx: &egui::Context, desktop: Option<&mut Desktop>) {
+        let result = self.desktop_task.as_mut().and_then(|task| task.tick(ctx, desktop).map(|summary| (task.id, summary)));
+        if let Some((id, summary)) = result {
+            self.desktop_task = None;
+            self.send(json!({"type":"desktop_result","task":id,"summary":summary}));
+        }
+    }
+
     pub fn pump(&mut self, ctx: &egui::Context) {
         let events:Vec<_>=self.bridge.as_ref().map(|b|b.rx.try_iter().collect()).unwrap_or_default();
         for event in events { match event["type"].as_str().or(event["event"].as_str()) {
@@ -254,12 +325,34 @@ impl Companion {
                     else if event["reason"].as_str()==Some("deadline") {self.voice_notice=Some(("Voice session or daily limit reached. Check your voice allowance to continue.".into(),std::time::Instant::now()));}
                 }
                 let ready=matches!(event["state"].as_str(),Some("listening"|"speaking"));
+                if matches!(event["state"].as_str(),Some("stopping"|"stopped"|"expired"|"closed"|"error"|"idle")) {
+                    self.desktop_voice_request = None;
+                    if self.desktop_task.is_some() { self.stop_desktop(); }
+                }
                 self.voice=event;
                 if ready && self.keep_requested {self.keep_requested=false;self.send(json!({"type":"voice_keep"}));}
             },
-            Some("voice_screen_queued")=>{ self.voice_screen_pending=false;self.attachment=None;self.voice_notice=Some(("Screen queued for the voice backend.".into(),std::time::Instant::now())); },
+            Some("voice_screen_queued")=>{
+                self.voice_screen_pending=false;self.attachment=None;
+                let message = if self.desktop_voice_request.take().is_some() {
+                    "Screen queued. Restart voice to use desktop actions again."
+                } else { "Screen queued for the voice backend." };
+                self.voice_notice=Some((message.into(),std::time::Instant::now()));
+            },
+            Some("desktop_request") => self.receive_desktop(&event),
+            Some("desktop_cancel") => {
+                if self.desktop_task.as_ref().is_some_and(|task| Some(task.id) == event["task"].as_u64()) {
+                    self.desktop_task = None;
+                }
+            },
+            Some("desktop_voice_result") => {
+                if let Some(summary) = event["summary"].as_str() {
+                    self.voice_notice = Some((summary.chars().take(360).collect(), std::time::Instant::now()));
+                }
+            },
             Some("transcript")=>{if event["role"].as_str()==Some("assistant"){if event["is_new"].as_bool()==Some(true){self.voice_caption.clear();}self.voice_caption.push_str(event["text"].as_str().unwrap_or(""));self.voice_caption=self.voice_caption.chars().rev().take(1000).collect::<String>().chars().rev().collect();}let role=event["role"].as_str().unwrap_or("assistant");let delta=event["text"].as_str().unwrap_or("");if let Some(messages)=self.snapshot["messages"].as_array_mut(){if event["is_new"].as_bool()==Some(false) && messages.last().is_some_and(|m|m["role"]==role){let last=messages.last_mut().unwrap();let text=last["text"].as_str().unwrap_or("").to_owned()+delta;last["text"]=json!(text.chars().take(16000).collect::<String>());}else if messages.len()<200{messages.push(json!({"role":role,"text":delta}));}}},
             Some("reply") if event["proactive"].as_bool()==Some(true) && !self.open => {self.bubble_anchor=Some(ctx.input(|i|i.pointer.hover_pos()).unwrap_or(ctx.screen_rect().center()));self.bubble=Some((event["text"].as_str().unwrap_or("").chars().take(240).collect(),std::time::Instant::now()));},
+            Some("reply") => self.desktop_text_request = None,
             Some("error")=>{
                 self.memory_edit_saving=None;self.voice_screen_pending=false;
                 let voice_error=self.voice_requested || self.pending_voice;
@@ -272,6 +365,9 @@ impl Companion {
         if self.pending_voice && self.worker_ready && self.snapshot.is_object() && !self.snapshot["credential_loading"].as_bool().unwrap_or(false) {
             self.pending_voice=false;
             self.send(json!({"type":"voice_start"}));
+            if self.bridge.is_some() && self.snapshot["desktop_enabled"].as_bool() == Some(true) {
+                self.desktop_voice_request = Some(self.next_id);
+            }
         }
         if !self.open { if let Some(id)=self.focus.take(){ctx.memory_mut(|m|m.request_focus(id));} }
     }
@@ -460,9 +556,14 @@ impl Companion {
                                 painter.circle_filled(at,3.2,theme.main.gamma_multiply(strength));
                             }
                             let seconds=self.thinking_since.map_or(0,|since|since.elapsed().as_secs());
-                            let said=if seconds<2 {"Thinking".to_string()} else {format!("Thinking · {seconds} s")};
+                            let said=self.desktop_task.as_ref().map_or_else(
+                                || if seconds<2 {"Thinking".to_string()} else {format!("Thinking · {seconds} s")},
+                                |task| task.progress.clone());
                             ui.label(RichText::new(said).font(ui::mono(11.5)).color(ui::SECONDARY));
-                            if ui::button(ui,theme,"STOP",None,false).on_hover_text("Stop this reply").clicked() { self.send(json!({"type":"cancel"})); }
+                            if ui::button(ui,theme,"STOP",None,false).on_hover_text("Stop the current request").clicked() {
+                                self.stop_desktop();
+                                if self.bridge.is_some() { self.send(json!({"type":"cancel"})); }
+                            }
                         });
                     });
                     if self.animate { ui.ctx().request_repaint(); } else { ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)); }
@@ -533,10 +634,15 @@ impl Companion {
         if enter {self.focus_input=true;}
         if ready && (send_clicked || enter) && !self.input.trim().is_empty() {
             let text=self.input.clone();
-            let mut command=json!({"type":"send","text":text});
+            let desktop = !self.terminal_draft && self.attachment.is_none() && self.snapshot["desktop_enabled"].as_bool() == Some(true);
+            let mut command=json!({"type":"send","text":text,"desktop":desktop});
             if let Some(attachment) = &self.attachment { command["image"] = json!(attachment.jpeg); }
             self.send(command);
-            if self.bridge.is_some(){self.input.clear();self.attachment=None;self.snapshot["busy"]=json!(true);}
+            self.desktop_text_request = (desktop && self.bridge.is_some()).then_some(self.next_id);
+            if self.bridge.is_some() {
+                self.terminal_draft = false;
+                self.input.clear();self.attachment=None;self.snapshot["busy"]=json!(true);
+            }
         }
         if !self.open { ui.memory_mut(|m|{if m.focused()==Some(egui::Id::new("companion-chat-input")){m.surrender_focus(egui::Id::new("companion-chat-input"));}}); }
     }
@@ -593,6 +699,8 @@ impl Companion {
                     ui.add_space(6.0);
                     if speaking && !caption.is_empty() {
                         ui.label(RichText::new(caption).font(ui::display(14.0)).color(ui::TEXT));
+                    } else if let Some(task) = &self.desktop_task {
+                        ui.label(RichText::new(&task.progress).font(ui::display(12.0)).color(ui::SECONDARY));
                     } else if !active {
                         if let Some((message,_))=&self.voice_notice { ui.label(RichText::new(message).font(ui::display(13.0)).color(ui::TEXT)); }
                     } else {
@@ -860,6 +968,27 @@ mod panel_flow_tests {
         let child=Command::new("python3").args(["-c","import time; time.sleep(30)"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let (tx,commands)=mpsc::sync_channel(16);let (events,rx)=mpsc::sync_channel(8);
         (Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(false))},commands,events)
+    }
+    #[test]
+    fn desktop_tasks_require_a_current_user_request() {
+        let (bridge, commands, events) = fake_bridge();
+        let mut companion = Companion {
+            bridge: Some(bridge), snapshot: json!({"desktop_enabled":true}),
+            desktop_text_request: Some(42), ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let request = json!({"type":"desktop_request", "task":1, "client_id":41, "source":"text",
+            "actions":[{"action":"set_volume","app":null,"value":30}]});
+        events.send(request.clone()).unwrap();
+        companion.pump(&ctx);
+        assert!(companion.desktop_task.is_none());
+        assert_eq!(commands.try_recv().unwrap()["type"], "desktop_result");
+        events.send(json!({ "client_id":42, "type":"desktop_request", "task":2, "source":"text",
+            "actions":request["actions"] })).unwrap();
+        companion.pump(&ctx);
+        assert_eq!(companion.desktop_task.as_ref().unwrap().id, 2);
+        companion.close();
+        assert!(companion.desktop_task.is_none());
     }
     #[test]
     fn explicit_voice_waits_for_saved_key_load_then_starts_once_without_opening_chat() {

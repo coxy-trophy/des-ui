@@ -721,11 +721,14 @@ fn watch_volume() -> Arc<AtomicU8> {
 
 /// Reads `wpctl get-volume` output such as `Volume: 0.55` or `Volume: 0.40 [MUTED]`.
 fn parse_volume(output: &str) -> Option<u8> {
-    if output.contains("MUTED") {
-        return Some(0);
-    }
-    let level: f32 = output.split_whitespace().nth(1)?.parse().ok()?;
-    Some((level * 100.0).round().clamp(0.0, 200.0) as u8)
+    output_volume(output).map(|(level, muted)| if muted { 0 } else { level })
+}
+
+pub(crate) fn output_volume(output: &str) -> Option<(u8, bool)> {
+    let mut words = output.split_whitespace();
+    if words.next()? != "Volume:" { return None; }
+    let level: f32 = words.next()?.parse().ok()?;
+    level.is_finite().then(|| ((level * 100.0).round().clamp(0.0, 200.0) as u8, words.any(|word| word == "[MUTED]")))
 }
 
 fn read_brightness() -> Option<u8> {

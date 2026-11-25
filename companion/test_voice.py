@@ -47,6 +47,33 @@ class Audio:
 
 
 class VoiceTests(unittest.TestCase):
+    def test_desktop_voice_call_requires_fresh_speech_and_returns_the_verified_result(self):
+        calls = []
+        self.voice.start([], 'Use eligible controls', 'secret', desktop=calls.append)
+        until(lambda: self.socket.sent)
+        tools = self.socket.sent[0]['session']['delegation']['responses']['tools']
+        self.assertEqual(tools[0]['name'], 'desktop_actions')
+        self.socket.event('session.started', session={'id':'test'})
+        until(lambda: self.audio and self.audio[0].started)
+        item = {'type':'function_call', 'name':'desktop_actions', 'call_id':'spoken',
+                'arguments':'{"actions":[{"action":"set_volume","app":null,"value":30}]}'}
+        event = {'type':'response.output_item.done', 'item':item}
+        self.socket.event('response.event', event={**event, 'item':{**item,'call_id':'unsolicited'}})
+        until(lambda: any(e.get('item',{}).get('call_id') == 'unsolicited' for e in self.socket.sent))
+        self.assertFalse(calls)
+        self.audio[0].capture(b'\x10\x10' * 240)
+        self.socket.event('session.input_transcript.delta', delta='Set volume to 30.')
+        self.socket.event('response.event', event=event)
+        until(lambda: len(calls) == 1)
+        self.voice.desktop_result('spoken', 'Set output volume to 30%.')
+        until(lambda: any(e.get('item',{}).get('call_id') == 'spoken' for e in self.socket.sent))
+        result = next(e['item'] for e in self.socket.sent if e.get('item',{}).get('call_id') == 'spoken')
+        self.assertEqual(json.loads(result['output'])['summary'], 'Set output volume to 30%.')
+        self.socket.event('response.event', event=event)
+        self.socket.event('session.input_transcript.delta', delta='Pause here.')
+        until(lambda: self.words[-1][1] == 'Pause here.')
+        self.assertEqual(len(calls), 1)
+
     def setUp(self):
         self.now = 100.
         self.events, self.words, self.audio = [], [], []
