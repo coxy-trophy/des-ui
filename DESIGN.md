@@ -21,7 +21,7 @@ omitted:
     reason: 'Existing native egui geometry and shared UI primitives remain authoritative.'
 ---
 ## Overview
-DEs-UI is a modern, futuristic desktop for people who work in terminals and value visual craft. Every feature must belong to the same coherent desktop: deliberate hierarchy, restrained accent, precise spacing, usable keyboard flows and shared materials. Preserve the instrument layout, globe and telemetry while making their presentation feel integrated rather than assembled from unrelated panels. A feature is not visually accepted on build/test results alone; inspect its native rendered states before calling its UI finished.
+DEs-UI is a modern, futuristic desktop for people who work in terminals and value visual craft. Every feature must belong to the same coherent desktop: deliberate hierarchy, restrained accent, precise spacing, usable keyboard flows and shared materials. Preserve the instrument layout and telemetry while making their presentation feel integrated rather than assembled from unrelated panels. A feature is not visually accepted on build/test results alone; inspect its native rendered states before calling its UI finished.
 
 ## Colors
 Runtime palette is defined by shell/src/ui.rs. Theme accent belongs to Theme.main in shell/src/theme.rs; do not hardcode an accent in the dock or launcher. Caution remains the shared caution color. Settings → Appearance uses egui’s opaque sRGB picker for a draft accent; Apply color persists it and Reset to theme removes the override. Config::resolved_theme is the canonical adapter for preset plus custom accent; terminal ANSI colours and interface greys retain their existing owners.
@@ -59,15 +59,12 @@ Notification preferences reuse the existing Settings → Sound & Screen switch r
 
 Settings → Session distinguishes LIVE TERMINALS (automatic process reconnection) from SAVED SESSION (explicit folder/application layout snapshots). Reuse switch_row, existing text styles and notification center for recovery results. Reconnected scratchpad remains hidden and terminal output is not persisted in the layout file.
 
-World View keeps the dotted land, wire sphere and accent connection arcs. The
-compact panel and expanded workspace share globe::Explorer camera/selection state.
-The compact panel is canvas-only and resumes ambient rotation after interaction.
-Double-click opens the expanded view, which uses the canonical workspace replacement
-pattern and retains explicit exploration controls, not a floating modal. Keep search visible
-above scrolling content; use two columns on wide workspaces and stack at narrow
-widths. Shared ui::button, native egui TextEdit/selection/ScrollArea and theme fonts
-own control behavior. Selected destination arcs and rings use existing TEXT ink.
-
+Des occupies a card in the right System panel. A depth-sorted particle shell
+uses mint, ice and violet on a dark field. Microphone and playback levels move
+the particles during the corresponding voice states. The heading displays a
+short status beside Des, and the control row gives Talk, Mute and Stop equal
+space. Small panels can omit the visual while fitting the controls. The sphere
+is still at rest and respects Reduce motion.
 
 ## Wallpaper and frosted materials
 
@@ -140,7 +137,7 @@ The login default is System in the right panel. Apps remains an explicit tab and
 
 Workspace overview owns an opaque screen-sized presentation above desktop frame outlines. Preserve the shared wallpaper material while covering the underlying side cards, rails and center rim. Pack native previews into a 16px-padded content rectangle below each workspace heading; include labels and selection strokes in the fitting budget. Built-in screenshots and recordings must include the same native preview layer as the visible overview. Switcher and window chooser backgrounds remain bounded to their strips.
 
-Desktop experience refinements: keep the instrument theme and shared Chakra/JetBrains typography. Music Home uses real library artwork and collection cards, with responsive navigation and a persistent playback transport; the compact playing card reserves 136px. Side panels never scroll: reserve the crab/animal footer and playback/local readings before optional instruments, reduce dense telemetry at short heights, and page application/window rows. The compact globe has no control strip; drag/touch pauses while interacting and rotation resumes on leaving. Double-click opens the existing workspace explorer. Respect disabled animation and reduced motion.
+Desktop experience refinements: keep the instrument theme and shared Chakra/JetBrains typography. Music Home uses real library artwork and collection cards, with responsive navigation and a persistent playback transport; the compact playing card reserves 136px. Side panels never scroll: reserve the crab/animal footer and playback/local readings before optional instruments, reduce dense telemetry at short heights, and page application/window rows. Respect disabled animation and reduced motion.
 
 Artwork ownership: app_icons::IconCache shares one bounded cache per egui context across launcher, Apps and tray. Ready textures survive reopening and refresh. Background source/theme checks retain ready artwork while validating; decoded PNG thumbnails live under XDG_CACHE_HOME (HOME fallback), bounded to 512 entries. Source metadata invalidates stale artwork. Launcher application discovery runs off the UI thread and empty-query browsing includes every installed application.
 
@@ -150,7 +147,7 @@ Settings navigation follows a shared catalog: Desktop, Hardware, Connections, Pe
 
 Pointer artwork uses the configured solid fill without a heavy opaque keyline, with a small translucent offset shadow for definition. Settings, named compositor cursors and exported legacy theme use the same silhouette/preferences. Forward only cursor lookup variables to Xwayland and keep standard aliases; app-provided custom cursor artwork remains app-owned. Mirrored scanouts never own a window's preferred client scale; independent outputs use greatest overlap and stable primary tie-breaking.
 
-System panel spacing: Network and World View use only their painted height. Displays and local Controls follow immediately with an 8px section gap; unused height must not stretch the globe reservation into a blank middle band. Playback retains its protected bottom allocation, and the same height budget still prevents clipping on short panels.
+System panel spacing keeps the Network and Des cards compact. Displays follow with the standard section gap, and playback retains its protected bottom allocation.
 
 Cursor smear is limited to the terminal text cursor, with a switch in Terminal.
 Respect reduced motion and desktop animation preferences. Use a single deforming

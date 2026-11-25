@@ -15,6 +15,7 @@ mod extended;
 mod capture;
 mod companion;
 mod companion_actions;
+mod companion_panel;
 mod config;
 mod control;
 mod desktop;
@@ -23,7 +24,6 @@ mod desos_view;
 mod devices;
 mod geo;
 mod health;
-mod globe;
 mod glass;
 mod greeter;
 mod launcher;
@@ -117,7 +117,7 @@ Options:
   --music              Start with the music player open
   --power              Start with the power menu open
                        (appearance, terminal, frame, displays, network, bluetooth,
-                       keyboard, mouse, globe, sound, date, users, session)
+                       keyboard, mouse, location, sound, date, users, session)
   --list-apps          Print the applications the launcher would offer, and exit
   --greeter            Run as the login screen (under greetd; alone, as a preview)
   --files [FOLDER|FILE|URI...]
@@ -128,10 +128,9 @@ Options:
                        Write the boot splash's pictures, in your theme's colours
                        (install-boot-splash.sh uses this)
   --set-location <LAT,LON[,NAME]>
-                       Mark this place as yours on the globe, instead of the one
+                       Set your location manually, overriding the one
                        guessed from your address; 'auto' goes back to guessing
-  --geo <on|off>       Whether to look up where addresses are, which tells an online
-                       service the public addresses this machine connects to
+  --geo <on|off>       Estimate this machine’s location using its public address
   --screenshot <FILE>  Save a PPM screenshot after 3 seconds and exit (for testing)
   -h, --help           Show this help";
 
@@ -236,9 +235,8 @@ struct App {
     frame_synced: bool,
     keyboard_reserved: Option<u16>,
     shortcuts_synced: bool,
-    /// Places for the globe, kept current in the background.
+    /// Location information for Settings.
     geo: geo::Geo,
-    world: globe::Explorer,
     /// Which panels are open when there is no compositor to say.
     local_panels: Panels,
     screenshot: Option<PathBuf>,
@@ -281,8 +279,6 @@ struct App {
     island_lifted: Option<Option<(i32, i32, i32, i32, i32)>>,
     /// The rounded surfaces last told to the compositor (material::rounded_shapes).
     rounded_sent: Option<Vec<(i32, i32, i32, i32, i32)>>,
-    /// Where the companion's speech bubble was last said to be lifted.
-    bubble_area: Option<(i32, i32, i32, i32)>,
     /// Applications' status icons, for the status strip.
     tray: tray::Tray,
 }
@@ -462,7 +458,6 @@ impl App {
             idle_saver: Default::default(),
             saver_preview: None,
             geo: geo::Geo::start(config.lookups, config.location.clone()),
-            world: globe::Explorer::default(),
             local_panels: config.panels,
             config,
             wallpaper: Default::default(), login_share: Default::default(),            input: des_common::input::InputSettings::load(),
@@ -489,7 +484,6 @@ impl App {
             island_room: egui::Rect::NOTHING,
             island_lifted: None,
             rounded_sent: None,
-            bubble_area: None,
             tray,
             scratchpad,
             overlay_area: None,
@@ -601,7 +595,6 @@ impl App {
     /// Brings a tab into view: in the pane it is already in, or else the pane in use.
     fn show_tab(&mut self, index: usize) {
         self.files_browser = None;
-        self.world.expanded = false;
         self.connect.expanded = false;
         if self.side == Some(index) {
             self.side_focused = true;
@@ -646,7 +639,6 @@ impl App {
     /// Opens or closes the settings, which like the launcher take the terminal's place.
     fn toggle_settings(&mut self) {
         self.companion.blur_text();
-        self.world.expanded = false;
         self.connect.expanded = false;
         if self.settings.open {
             self.settings.appearance_editor.reset(&self.config.appearance);
@@ -667,7 +659,6 @@ impl App {
     /// Opens or closes the music player, which also takes the terminal's place.
     fn toggle_music(&mut self) {
         self.companion.blur_text();
-        self.world.expanded = false;
         self.connect.expanded = false;
         self.launcher.open = false;
         self.settings.open = false; self.files_browser = None;
@@ -682,7 +673,6 @@ impl App {
     /// Opens or closes the list of notifications, which also takes the terminal's place.
     fn toggle_notices(&mut self) {
         self.companion.blur_text();
-        self.world.expanded = false;
         self.connect.expanded = false;
         self.launcher.open = false;
         self.settings.open = false; self.files_browser = None;
@@ -703,7 +693,6 @@ impl App {
     /// Opens or closes the power menu, which also takes the terminal's place.
     fn toggle_power(&mut self) {
         self.companion.blur_text();
-        self.world.expanded = false;
         self.connect.expanded = false;
         self.launcher.open = false;
         self.settings.open = false; self.files_browser = None;
@@ -719,7 +708,6 @@ impl App {
     /// Opens or closes the calculator, which takes the terminal's place like the power menu.
     fn toggle_calculator(&mut self) {
         self.companion.blur_text();
-        self.world.expanded = false;
         self.connect.expanded = false;
         self.launcher.open = false;
         self.settings.open = false; self.files_browser = None;
@@ -877,10 +865,6 @@ impl App {
                 self.config.font_size = size;
                 save("font_size", Some(&size.to_string()));
             }
-            Change::GlobeRotation(on) => {
-                self.config.globe_rotation = on;
-                save("globe_rotation", (!on).then_some("off"));
-            }
             Change::Lookups(on) => {
                 self.config.lookups = on;
                 save("geo", (!on).then_some("off"));
@@ -1032,7 +1016,6 @@ impl App {
     /// covering that must make way.
     fn toggle_launcher(&mut self) {
         self.companion.blur_text();
-        self.world.expanded = false;
         self.connect.expanded = false;
         self.settings.open = false; self.files_browser = None;
         self.music.open = false;
@@ -1141,8 +1124,7 @@ impl App {
                     ctx.input_mut(|input| { input.consume_key(egui::Modifiers::NONE, Key::Escape); });
                     continue;
                 }
-                if (self.world.expanded || self.connect.expanded) && *key == Key::Escape && !self.scratchpad.visible() {
-                    self.world.expanded = false;
+                if self.connect.expanded && *key == Key::Escape && !self.scratchpad.visible() {
                     self.connect.expanded = false;
                     ctx.input_mut(|input| { input.consume_key(egui::Modifiers::NONE, Key::Escape); });
                     continue;

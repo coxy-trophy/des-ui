@@ -48,7 +48,7 @@ protocols and settings.
 ┌─ des-comp ── drives the displays and input ───────────────┐
 │ ┌─ des-ui ── drawn fullscreen ──────────────────────────┐ │
 │ │ clock    │  terminal                      │ network   │ │
-│ │ system   │  and your applications,        │ globe     │ │      ┌─ des-music ─┐
+│ │ system   │  and your applications,        │ Des       │ │      ┌─ des-music ─┐
 │ │ cpu, mem │  Wayland or X11                │ keys      │ │◄────►│ no window   │
 │ │ procs    ├────────────────────────────────┤           │ │socket│ PipeWire    │
 │ │          │  files (follow the terminal)   │           │ │      └─────────────┘
@@ -411,7 +411,7 @@ Settings → Terminal. Fish, remote prompts, multiline input and unrecognized
 commands continue to use the shell's own completion behavior.
 
 When the terminal in use is running `ssh`, the side panels follow it: the processor,
-memory, processes, network, disks and the globe's connections are that machine's,
+memory, processes, network and disks are that machine's,
 under a REMOTE heading with its name. The clock, battery, volume and brightness stay
 yours (marked LOCAL). It asks the host every two seconds with one short `ssh` call of
 its own, reusing a private control connection, and never with a password: a host you
@@ -692,13 +692,14 @@ next to click, and the keyboard's media keys work there too.
 </details>
 
 <details>
-<summary><b>The globe</b> — where this machine is connected to, and what that tells whom</summary>
+<summary><b>Des</b> — voice in the right System panel</summary>
 
-The globe marks this machine and the places it has connections open to. Positions
-come from looking addresses up at get.geojs.io, which tells that service the public
-addresses this machine talks to; each is asked about once and kept in
-`~/.cache/des-ui/places.tsv`. Your own position is guessed from your address
-unless you set it.
+Use **Talk**, **Mute** and **Stop** in the Des card. The particle shell reacts
+to listening and speaking, and the conversation stays in the bottom **Chat**
+tab. Configure Des in **Settings → Companion**.
+
+**Settings → Location** can estimate your location from your own public IP using
+get.geojs.io. You can disable the lookup or set a location manually.
 
 </details>
 
@@ -780,7 +781,8 @@ run `sudo systemctl disable greetd && sudo systemctl enable gdm3 && sudo reboot`
 - `shell/src/sysmon.rs` — CPU, memory, process and network sampling
 - `shell/src/ui.rs` — the interface language: colours, typefaces, shared parts
 - `shell/src/panels.rs` — side columns, file browser, status strip
-- `shell/src/globe.rs`, `geo.rs` — the rotating globe and the places on it
+- `shell/src/companion_panel.rs` — the Des voice visual
+- `shell/src/geo.rs` — manual and estimated location
 - `shell/src/settings.rs`, `config.rs` — the settings screen and the file behind it
 - `shell/src/radio.rs` — Wi-Fi, wired and VPN connections, Bluetooth
 - `shell/src/sound.rs` — output and input devices, levels, per-application volume

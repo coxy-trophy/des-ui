@@ -153,15 +153,13 @@ pub struct Config {
     pub copy_on_select: bool,
     /// Lines kept above the screen, for new tabs.
     pub scrollback: usize,
-    /// Whether the globe turns. Still, it shows this machine's side of the world.
-    pub globe_rotation: bool,
     /// The centre of the status strip as a dynamic island (island.rs): it shows
     /// music, recordings, levels and notifications in place of toasts.
     pub status_island: bool,
     /// The island shows who a notification is from, not what it says (always so
     /// while the screen is being recorded).
     pub island_private: bool,
-    /// Whether addresses are looked up online to place them on the globe.
+    /// Whether addresses are looked up online for location information.
     pub lookups: bool,
     /// This machine's position, when set by hand.
     pub location: Option<Place>,
@@ -222,7 +220,6 @@ impl Default for Config {
             bold_bright: true,
             copy_on_select: false,
             scrollback: 5000,
-            globe_rotation: true,
             status_island: true,
             island_private: false,
             lookups: true,
@@ -313,7 +310,6 @@ impl Config {
                         config.scrollback = lines.clamp(100, 1_000_000);
                     }
                 }
-                "globe_rotation" => config.globe_rotation = value != "off",
                 "status_island" => config.status_island = value != "off",
                 "island_private" => config.island_private = value == "on",
                 "do_not_disturb" => config.do_not_disturb = value == "on",
@@ -771,7 +767,6 @@ mod tests {
         assert!(config.twelve_hour);
         assert_eq!(config.theme, "matrix");
         assert_eq!(config.font_size, 16.0);
-        assert!(!config.globe_rotation);
         assert!(!config.lookups);
         assert_eq!(config.location.unwrap().label, "Paris");
         assert_eq!(config.panels, Panels { left: true, right: false, bottom: true });

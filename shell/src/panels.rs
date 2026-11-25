@@ -1,9 +1,9 @@
 //! The frame around the workspace: the two monitoring columns, the file browser, the
 //! status strip, and what a further display shows while it is idle.
 
-use crate::geo::Snapshot;
+use crate::companion::Companion;
+use crate::companion_panel::CONTROLS_HEIGHT as VOICE_CONTROLS_HEIGHT;
 use crate::powerup::{self, Part};
-use crate::globe;
 use crate::sysmon::SysMon;
 use crate::theme::Theme;
 use crate::ui::{self, Icon};
@@ -487,12 +487,13 @@ pub fn tabs(ui: &mut Ui, theme: &Theme, labels: &[&str], chosen: usize) -> Optio
 
 /// The network: on line or not, the interface and address, traffic both ways, and
 /// on a tall panel how it went lately. Offline, a way to choose a network.
-fn network_card(ui: &mut Ui, theme: &Theme, mon: &SysMon, chart: bool) -> bool {
+fn network_card(ui: &mut Ui, theme: &Theme, mon: &SysMon, details: bool, chart: bool) -> bool {
     let stage = powerup::stage(ui.ctx());
     let online = !mon.ip.is_empty();
     let mut choose = false;
     card(ui, |ui| {
         card_head(ui, "NETWORK", |ui| { pill(ui, if online { "ONLINE" } else { "OFFLINE" }, if online { theme.main } else { ui::CAUTION }); });
+        if !details { return; }
         reading_row(ui, if mon.iface.is_empty() { "no interface" } else { &mon.iface }, if online { &mon.ip } else { "—" }, ui::TEXT);
         if !online {
             let link = ui.add(eframe::egui::Label::new(eframe::egui::RichText::new("Choose a network").font(ui::display(12.5)).color(theme.main)).sense(Sense::click()));
@@ -521,7 +522,7 @@ fn display_rows(screens: usize) -> usize { screens.div_ceil(2) }
 const DISPLAY_ROW: f32 = 54.0 + 7.0;
 
 /// The right column on the System tab: the quick settings `quick` draws, the
-/// network, the world, the displays, and playback anchored to the floor. Optional
+/// network, Des, the displays, and playback anchored to the floor. Optional
 /// cards appear only where they fit whole, so none can push playback off the panel.
 /// True when "Choose a network" was clicked.
 pub fn right(
@@ -529,9 +530,9 @@ pub fn right(
     theme: &Theme,
     mon: &SysMon,
     desktop: Option<&DesktopState>,
-    world: &mut globe::Explorer,
-    rotating: bool,
-    geo: &Snapshot,
+    companion: &mut Companion,
+    animate: bool,
+    voice_allowed: bool,
     widgets: &crate::widgets::Widgets,
     music_height: f32,
     quick: impl FnOnce(&mut Ui, f32),
@@ -554,39 +555,34 @@ pub fn right(
     ui.spacing_mut().item_spacing.y = 7.0;
     let left = |ui: &Ui| top.bottom() - ui.cursor().top();
 
-    let room = left(ui);
-    quick(ui, room);
+    let voice_compact = CARD_CHROME + VOICE_CONTROLS_HEIGHT + 4.0;
+    let network_room = if left(ui) >= 320.0 { CARD_CHROME + CARD_GAP } else { 0.0 };
+    quick(ui, (left(ui) - voice_compact - network_room).max(0.0));
 
     let mut choose = false;
+    let network_room = left(ui) - voice_compact;
     let network_short = CARD_CHROME + 16.0 + 7.0 + 16.0;
-    if left(ui) >= network_short {
-        choose = network_card(ui, theme, mon, top.height() >= 640.0);
+    if network_room >= CARD_CHROME {
+        choose = network_card(ui, theme, mon, network_room >= network_short,
+            top.height() >= 640.0 && network_room >= network_short + 72.0);
     }
 
     let screens = desktop.map_or(0, |desktop| desktop.screens);
     let displays_height = if screens == 0 { 0.0 } else if screens <= 2 { CARD_CHROME + display_rows(screens) as f32 * DISPLAY_ROW } else { CARD_CHROME + 16.0 };
     let widget_count = widgets.on(des_common::Panel::Right).count();
     let widget_height = widget_count as f32 * 100.0;
-    let label = if geo.home.is_some() { 22.0 } else { 0.0 };
-    let globe_room = left(ui) - displays_height - CARD_CHROME - label;
-    if widget_count > 0 && globe_room - widget_height >= 96.0 {
+    if widget_count > 0 && left(ui) >= displays_height + voice_compact + 96.0 + widget_height + CARD_GAP {
         let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), widget_height));
         let mut child = ui.new_child(eframe::egui::UiBuilder::new().id_salt("right-optional-widgets").max_rect(rect).layout(Layout::top_down(Align::Min)));
         child.set_clip_rect(rect.intersect(ui.clip_rect()));
         crate::widgets::show(&mut child, theme, widgets, des_common::Panel::Right);
         ui.add_space(widget_height + CARD_GAP);
     }
-    let globe_room = left(ui) - displays_height - CARD_CHROME - label;
-    let size = globe_room.min(ui.available_width() - 2.0 * CARD_PAD).min(224.0);
-    if size >= 96.0 {
-        card(ui, |ui| {
-            card_head(ui, "WORLD VIEW", |ui| { if !geo.links.is_empty() { ui::meta(ui, &format!("{} LINKS", geo.links.len()), ui::LABEL); } });
-            ui.vertical_centered(|ui| world.panel(ui, theme, size, geo, rotating));
-            if let Some(home) = &geo.home {
-                let place = format!("{} · {}", home.label.to_uppercase(), if geo.home_is_set { "SET BY YOU" } else { "BY IP" });
-                ui::text(ui, &truncate(&place, ((ui.available_width() / 7.0) as usize).max(8)), ui::mono(10.5), ui::SECONDARY).on_hover_text(&home.label);
-            }
-        });
+    if left(ui) >= voice_compact {
+        let field = (left(ui) - voice_compact - displays_height - 7.0)
+            .min(ui.available_width() - 2.0 * CARD_PAD).min(158.0);
+        let height = if field >= 84.0 { field } else { 0.0 };
+        card(ui, |ui| companion.voice_panel(ui, theme, height, animate, voice_allowed));
     }
     if let Some(desktop) = desktop.filter(|_| screens > 0 && left(ui) >= displays_height) {
         card(ui, |ui| {
@@ -692,13 +688,12 @@ mod right_column_tests {
         let theme = Theme::load("signal");
         let mon = SysMon::new();
         let widgets = crate::widgets::Widgets::new(ctx.clone());
-        let mut world = globe::Explorer::default();
-        let geo = Snapshot { home: Some(crate::geo::Place { lat: 5.6, lon: -0.2, label: "Accra".into() }), ..Default::default() };
+        let mut companion = Companion::default();
         let output = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), area.max.to_vec2() + vec2(20.0, 20.0))), ..Default::default() }, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut column = ui.new_child(egui::UiBuilder::new().max_rect(area));
                 column.set_clip_rect(area);
-                right(&mut column, &theme, &mon, Some(&DesktopState { screens, ..Default::default() }), &mut world, false, &geo, &widgets, music,
+                right(&mut column, &theme, &mon, Some(&DesktopState { screens, ..Default::default() }), &mut companion, false, true, &widgets, music,
                     |ui, room| { card(ui, |ui| { ui.allocate_exact_size(vec2(10.0, quick.min(room - 60.0).max(0.0)), Sense::hover()); ui::text(ui, "QUICK", ui::mono(10.0), ui::TEXT); }); },
                     |ui| { ui::text(ui, "PLAYBACK", ui::mono(10.0), ui::TEXT); });
             });
@@ -725,8 +720,11 @@ mod right_column_tests {
                         }
                         let has = |needle: &str| texts.iter().any(|(text, _)| text == needle);
                         assert!(has("QUICK"));
-                        if height >= 480.0 { assert!(has("NETWORK"), "network missing at {width}x{height}"); }
-                        if height >= 1000.0 { assert!(has("DISPLAYS"), "displays missing at {width}x{height}"); assert!(has("WORLD VIEW")); }
+                        if height >= 480.0 {
+                            assert!(has("NETWORK"), "network missing at {width}x{height}");
+                            assert!(has("DES"));
+                        }
+                        if height >= 1000.0 { assert!(has("DISPLAYS"), "displays missing at {width}x{height}"); assert!(has("DES")); }
                         if music > 0.0 { assert!(has("PLAYBACK")); }
                     }
                 }

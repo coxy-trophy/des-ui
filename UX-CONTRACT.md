@@ -49,22 +49,12 @@ Live terminal reconnect: common::terminal::Runtime owns a private mode0700 tmux 
 
 Terminal persistence visibility: tab hover states whether it is live or temporary; Settings → Session shows counts. Missing/older compositor backend raises an explicit temporary-terminal notice. Partial recovery preserves the previous layout file. The backend is a foreground compositor child with parent-death SIGKILL; clients cannot start replacement daemons.
 
-World View: globe::Explorer owns one ephemeral camera, zoom and pinned Place shared
-by panel and workspace. Drag rotates, hovered scroll zooms between 1× and 2.5×,
-and marker hover reveals location with its arc highlighted. Picking a visible
-marker or destination row focuses that place and pauses automatic rotation. HOME
-resets orientation/zoom and clears selection. RESUME clears the pin. Hovering the
-globe or expanded workspace pauses ambient movement; automatic rotation requires
-both animation and globe rotation settings. Controls provide non-drag alternatives.
-Double-clicking the compact globe brings the terminal workspace forward, closes sibling workflows, and focuses
-the labelled local destination search. CLEAR immediately resets search and returns
-focus to it. CLOSE/Escape return to the existing terminal; switching workflows closes
-the explorer. Lock prevents rendering/input. Selection survives disappearing links
-and is explicitly marked no longer current; IP locations remain approximate.
-Lookup-off, unavailable and no-match states give inline directions. No extra network
-requests, packet simulation, traffic attribution, saved camera state or configuration
-writes are introduced. Motion uses the existing approximately 15 Hz idle globe cadence,
-with no animation repaint loop while paused or reduced motion is selected.
+The right System panel gives Des a fixed place for voice status, the particle shell
+and Talk, Mute and Stop. A short column may show only the controls and state.
+The sphere reacts to input while Des listens and to output while Des speaks.
+Idle and reduced-motion states are still. Transcript and diagnostic text live
+in Chat or Companion Settings. The Location settings retain manual entry and
+the optional estimate from this machine’s own public IP.
 
 Terminal creation resilience: a failed managed New Tab falls back to a fresh direct
 interactive shell in the requested working directory, with a Temporary terminal
@@ -95,7 +85,7 @@ backend history at a normal prompt. The private copy-mode table scrolls one line
 per wheel tick; Escape cancels, and other keys cancel then re-inject the original
 key so typing is not swallowed. Configure this before a new pane and during
 reattachment in the existing bounded dimension-query queue. Direct PTY wheel
-routing and the globe's hovered-only zoom remain unchanged.
+routing remains unchanged.
 
 Lifted-region delivery: Desktop retains the latest Toast/Overlay rectangles,
 including explicit clears, in coalesced state slots outside the bounded window
@@ -157,7 +147,7 @@ Cursor preference ownership: InputSettings persists bounded cursor_size and six-
 
 Configured legacy theme updates are coalesced off the render thread into private user cache generations. A complete theme becomes visible through atomic publication; failure retains the last usable generation. Configured theme density variants account for the inherited legacy nominal request and output buffer scale so logical size stays consistent. Package/installer defaults remain separate. Startup prepares the configured theme before shell/Xwayland clients load it; session/dev launchers include its private cache path for DEs-UI. Older applications may cache cursor images until reopened; app-supplied custom artwork remains outside these controls.
 
-Cursor companion: Settings → Companion opens an anchored native conversation modal. Super+J / Ctrl+Shift+J open text; Super+Shift+J / Ctrl+Shift+U summon voice, all configurable. Only an enabled companion with a runtime/environment API key can request OpenAI. Keys never enter ordinary configuration or SQLite, and changing models preserves an untouched entered key. Opening a surface alone never requests social text before an explicit voice start. The Python worker uses owned pipes and bounded queues; queue failure tears it down so closing cannot leave recording active. Audio children have Linux parent-death protection.
+Companion: Settings → Companion owns setup. Super+J / Ctrl+Shift+J open text and Super+Ctrl+J / Ctrl+Shift+U summon voice, all configurable. Only an enabled companion with a runtime/environment API key can request OpenAI. Keys never enter ordinary configuration or SQLite, and changing models preserves an untouched entered key. Opening a surface alone never requests social text before an explicit voice start. The Python worker uses owned pipes and bounded queues; queue failure tears it down so closing cannot leave recording active. Audio children have Linux parent-death protection.
 
 Voice starts after the provider startup acknowledgement and uses visible mute, keep and stop controls. Explicit stop closes the microphone independently of UI and network progress. Provider closure, connection loss and quick-mode silence also end a voice session. Quick mode uses PCM inactivity and estimated playback duration. A new session starts on explicit resume or a new name detection while the listener is enabled and the desktop is unlocked. Daily request counts apply to text Chat and proactive text. Typed Send is disabled while voice is active. Accepted transcript fragments retain spacing and turn boundaries and persist into the shared history.
 
@@ -165,11 +155,11 @@ The private0700/0600 SQLite store separates conversation, approved facts, versio
 
 Companion setup revision: Settings → Companion is the sole configuration owner, with visible key-presence status (distinct from verified provider access), safe actionable text/voice diagnostics, and explicit worker reconnect. Worker teardown/reconnect clears stale listening/busy/key-available state, preserving stored conversation while allowing setup again. The voice transport allows10seconds for TLS/WebSocket handshake, then polls established reads at1second beneath the independent15second startup watchdog. Connection failures retain provider diagnostics. The local listener can resume after a call ends, and a new voice session requires another summon.
 
-Thought bubbles use a once-captured pointer anchor, bounded15second lifetime, cubic fade and subtle trail rise. Their hit rectangle is stationary throughout the animation; reduced motion has no animation. Shortcut defaults: Super+Ctrl+J Keep, Super+Alt+J Mute, Super+Ctrl+Shift+J Stop, Super+Alt+Shift+J Quiet. They share typed IPC controls and the existing shortcut editor/conflict checks. Quiet disables social; re-enable it explicitly in Settings.
+Quiet disables social initiative until it is enabled again in Settings.
 
 Companion panel revision2026-10-24: Super+J reveals the bottom panel and selects/focuses Chat; Files/Chat are peer tabs. No floating chat modal is drawn. Enter submits and retains editor focus; Escape releases keyboard with draft/tab preserved. Chat keyboard capture lifts only its bottom rectangle. CompanionChat marker scopes outside native-app click dismissal, emitting CompanionBlur before app focus routing; other overlays retain their existing policy. Changing tabs/apps does not stop explicit voice; lock, capture/authentication and Stop still do.
 
-Voice default is now Super+Ctrl+J; Keep uses Super+Shift+J (all registry configurable). Voice startup waits for initial saved-key restoration, starts once, and Stop revokes a pending request before autoload completes. Voice errors have a brief pointer-transparent thought notice. Speaking state derives from queued output PCM and ends when playback drains, independently of microphone mute. Shell sends bounded500ms visual heartbeats only while indicators are present; compositor expires them after2seconds and clears on lock/capture/IPC loss. Caption crops are excluded from all pointer/keyboard input regions. Pointer anchors come only from explicit voice invocation or active-indicator heartbeats; no idle pointer tracking is added.
+Voice default is now Super+Ctrl+J; Keep uses Super+Shift+J (all registry configurable). Voice startup waits for initial saved-key restoration, starts once, and Stop revokes a pending request before autoload completes. Speaking state derives from queued output PCM and ends when playback drains, independently of microphone mute.
 
 Remember API key securely defaults on. libsecret operations run on one bounded background worker with cancellation/timeouts; state exposes storage status without key contents. Apply saves to Secret Service; new workers restore without paid requests or microphone activity. Environment key retains precedence. Remove clears saved/runtime key (explicit environment fallback remains), disables autoload and ignores stale queued results. Keys never enter ordinary config, conversation, SQLite or logs. Missing/locked keyrings surface safe errors, never a plaintext fallback.
 
@@ -186,7 +176,7 @@ Collapsed side cards keep a 44px-wide click target, an 8px channel beside the ce
 
 Overview presentation: the compositor owns preview geometry, window activation and drag input; shell paint has no independent hit targets or fade/sizing delay. The full-screen ground sits above frame chrome. Captures render native overview elements before the shell background, including hidden-workspace apps; ordinary Space rendering alone is insufficient. Thumbnail content is inset 16px where space permits, with labels and selection borders remaining inside workspace cells.
 
-Music Home is a presentation of actual library playlists; collection artwork, loading, unavailable and sign-in states reflect the existing service. Full music content has a bounded body and reserved transport; compact playback has a 136px allocation. Side-panel playback and local readings cannot be displaced by the globe, display tiles or custom widgets. Left telemetry yields to the selected pet's fixed footer. Optional instruments/custom widgets appear only where they fit; there is no side-panel scrolling.
+Music Home is a presentation of actual library playlists; collection artwork, loading, unavailable and sign-in states reflect the existing service. Full music content has a bounded body and reserved transport; compact playback has a 136px allocation. Side-panel playback and local readings cannot be displaced by the Des card, display tiles or custom widgets. Left telemetry yields to the selected pet's fixed footer. Optional instruments/custom widgets appear only where they fit; there is no side-panel scrolling.
 
 Applications: empty launcher search includes every installed app; typed palette results remain bounded. The launcher, shelf and tray share cached textures and background source invalidation; opening a surface does not clear artwork. Right-panel paging includes expanded window rows. Page buttons and keyboard selection move together so Enter always targets a visible row. Installed-app scans, icon resolution and decoding stay off the UI thread.
 
@@ -196,7 +186,7 @@ Settings uses five category groups and one search catalog for names, description
 
 Display reconnect revalidates advertised modes and physical dimensions before reusing outputs, while keeping valid current configurations. Mirrored outputs preserve primary client scale ownership instead of arbitrary output iteration; independent-output movement follows overlap. Cursor export forwards a strict theme/size/path/HOME/XDG allowlist into Xwayland, honors explicit alternate themes and custom cursor surfaces, and includes standard legacy aliases. No live monitor reconfiguration or application restart is implied by source verification.
 
-System panel spacing: Network and World View use only their painted height. Displays and local Controls follow immediately with an 8px section gap; unused height must not stretch the globe reservation into a blank middle band. Playback retains its protected bottom allocation, and the same height budget still prevents clipping on short panels.
+System panel spacing: Network and Des use only their painted height. Displays follow with the standard section gap. Playback retains its protected bottom allocation.
 
 
 ## Spotify library extensions

@@ -4,17 +4,33 @@ use serde_json::{Value, json};
 use std::{io::{BufRead, BufReader, Read, Write}, path::PathBuf, process::{Child, Command, Stdio}, sync::{mpsc::{self, Receiver, SyncSender}, Arc, atomic::{AtomicBool, Ordering}}};
 use crate::{companion_actions::Task, desktop::Desktop, theme::Theme, ui};
 use base64::Engine as _;
-/// Finite thought lifetime with cubic easing; no movement when reduced motion is enabled.
-fn thought_motion(age: f32, animate: bool) -> Option<(f32,f32)> {
-    if !age.is_finite() || age>=15.0 {return None;}
-    if !animate {return Some((1.0,0.0));}
-    let enter=crate::powerup::ease(age/0.28);
-    let leave=crate::powerup::ease((15.0-age)/0.4);
-    Some((enter*leave,(1.0-enter)*6.0))
+use std::sync::Mutex;
+use std::time::Instant;
+use crate::companion_panel::{self, VoiceState};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioSource { Input, Output }
+
+struct VoiceLevel {
+    source: AudioSource,
+    amount: f32,
+    received: Instant,
+}
+
+impl VoiceLevel {
+    fn from_event(event: &Value) -> Option<Self> {
+        let source = match event["source"].as_str()? {
+            "input" => AudioSource::Input,
+            "output" => AudioSource::Output,
+            _ => return None,
+        };
+        let percent = event["level"].as_u64().filter(|value| *value <= 100)?;
+        Some(Self { source, amount: percent as f32 / 100.0, received: Instant::now() })
+    }
 }
 
 const MAX_EVENT: usize = 2 * 1024 * 1024;
-struct Bridge { child: Child, tx: SyncSender<Value>, rx: Receiver<Value>, failed: Arc<AtomicBool> }
+struct Bridge { child: Child, tx: SyncSender<Value>, rx: Receiver<Value>, failed: Arc<AtomicBool>, level: Arc<Mutex<Option<VoiceLevel>>> }
 impl Bridge {
     fn start(ctx: egui::Context) -> Result<Self, String> {
         let path = worker_path().ok_or("Companion helper missing. Rebuild/install the companion assets.")?;
@@ -24,13 +40,29 @@ impl Bridge {
         let (tx, commands) = mpsc::sync_channel::<Value>(16);
         let (events, rx) = mpsc::sync_channel(8);
         let failed=Arc::new(AtomicBool::new(false));let writer_failed=failed.clone();let reader_failed=failed.clone();
+        let level = Arc::new(Mutex::new(None));
+        let audio_level = level.clone();
         std::thread::spawn(move || { while let Ok(value) = commands.recv() { if serde_json::to_writer(&mut stdin, &value).is_err() || stdin.write_all(b"\n").is_err() || stdin.flush().is_err() { writer_failed.store(true,Ordering::Release);break; } } });
         std::thread::spawn(move || {
             let mut reader=BufReader::new(stdout);
-            loop { let mut line=Vec::new(); let read=std::io::Read::take(&mut reader, (MAX_EVENT+1) as u64).read_until(b'\n', &mut line); if !matches!(read, Ok(n) if n>0) || line.len()>MAX_EVENT { break; } if let Ok(value)=serde_json::from_slice(&line) { if events.try_send(value).is_err() { break; } ctx.request_repaint(); } }
+            loop {
+                let mut line = Vec::new();
+                let read = std::io::Read::take(&mut reader, (MAX_EVENT + 1) as u64).read_until(b'\n', &mut line);
+                if !matches!(read, Ok(n) if n > 0) || line.len() > MAX_EVENT { break; }
+                let Ok(value) = serde_json::from_slice::<Value>(&line) else { continue };
+                if value["type"] == "voice_level" {
+                    // A slow or hidden shell only needs the most recent audio level.
+                    if let Some(sample) = VoiceLevel::from_event(&value) {
+                        *audio_level.lock().unwrap() = Some(sample);
+                    }
+                    continue;
+                }
+                if events.try_send(value).is_err() { break; }
+                ctx.request_repaint();
+            }
             reader_failed.store(true,Ordering::Release);ctx.request_repaint();
         });
-        Ok(Self { child, tx, rx, failed })
+        Ok(Self { child, tx, rx, failed, level })
     }
 }
 impl Drop for Bridge { fn drop(&mut self) {
@@ -50,9 +82,9 @@ pub struct Companion {
     thinking_since: Option<std::time::Instant>,
     pub open: bool, pub chat_selected: bool, pub panel_requested: bool, pub settings_requested: bool, bridge: Option<Bridge>, next_id: u64, snapshot: Value, voice: Value,
     input: String, key: String, show_key: bool, model: String, identity: String, memory: String, memory_edit: Option<(i64, String)>, memory_edit_saving: Option<(i64, String)>,
-    worker_ready: bool, pending_voice: bool, keep_requested: bool, voice_requested: bool, voice_notice: Option<(String,std::time::Instant)>, voice_screen: usize, cursor_signal: Option<(bool,Option<(i32,i32,i32,i32)>,std::time::Instant)>, voice_anchor: Option<egui::Pos2>, voice_caption: String, remember_key: Option<bool>,
+    worker_ready: bool, pending_voice: bool, keep_requested: bool, voice_requested: bool, voice_notice: Option<String>, voice_level: Option<VoiceLevel>, remember_key: Option<bool>,
     capture_requested: bool, capture_pending: Option<u64>, capture_sequence: u64, attachment: Option<ScreenAttachment>, voice_screen_pending: bool,
-    error: String, focus: Option<egui::Id>, focus_input: bool, confirm: Option<&'static str>, identity_dirty: bool, social_at: Option<std::time::Instant>, bubble_anchor: Option<egui::Pos2>, bubble: Option<(String,std::time::Instant)>,
+    error: String, focus: Option<egui::Id>, focus_input: bool, confirm: Option<&'static str>, identity_dirty: bool, social_at: Option<std::time::Instant>,
     social_probe_started: bool, social_probe: Option<Receiver<bool>>,
     desktop_text_request: Option<u64>,
     desktop_voice_request: Option<u64>,
@@ -217,7 +249,7 @@ impl Companion {
     fn reset_connection_state(&mut self) {
         self.memory_edit_saving=None;self.voice_screen_pending=false;
         self.voice=json!({"state":"off","muted":false});
-        self.worker_ready=false;self.keep_requested=false;self.voice_requested=false;self.pending_voice=false;self.voice_caption.clear();
+        self.worker_ready=false;self.keep_requested=false;self.voice_requested=false;self.pending_voice=false;self.voice_level = None;
         if !self.snapshot.is_object() {self.snapshot=json!({});}
         self.snapshot["configured"]=json!(false);
         self.snapshot["voice_active"]=json!(false);
@@ -251,7 +283,7 @@ impl Companion {
                 self.stop_desktop();
                 if self.bridge.is_some(){self.send(json!({"type":"voice_stop"}));}
             },
-            CompanionAction::Quiet=>{self.bubble=None;if self.bridge.is_some(){self.send(json!({"type":"configure","social":false}));}},
+            CompanionAction::Quiet=>{if self.bridge.is_some(){self.send(json!({"type":"configure","social":false}));}},
         }
     }
 
@@ -266,8 +298,7 @@ impl Companion {
         if self.voice_active(){return;}
         self.pending_wake = None;
         self.connect(ctx);
-        self.voice_screen=0;self.voice_anchor=ctx.input(|i|i.pointer.hover_pos());
-        self.voice_caption.clear();
+        self.voice_level = None;
         self.pending_voice=true;self.keep_requested=false;self.voice_requested=true;self.voice_notice=None;
         self.send(json!({"type":"status"}));
     }
@@ -298,15 +329,13 @@ impl Companion {
         }
     }
 
-    pub fn sync_wake(&mut self, ctx: &egui::Context, desktop_allowed: bool) {
+    pub fn sync_wake(&mut self, desktop_allowed: bool) {
         let allowed = desktop_allowed && self.worker_ready
             && self.snapshot["wake_enabled"].as_bool() == Some(true)
             && self.snapshot["enabled"].as_bool() == Some(true);
         self.set_wake_gate(allowed);
         if let Some(id) = self.pending_wake.take().filter(|_| self.wake_allowed && !self.voice_active()) {
-            self.voice_screen = 0;
-            self.voice_anchor = ctx.input(|input| input.pointer.hover_pos());
-            self.voice_caption.clear();
+            self.voice_level = None;
             self.voice_notice = None;
             self.voice_requested = true;
             self.send_voice_start(Some(id));
@@ -379,14 +408,18 @@ impl Companion {
                 self.pending_voice=false;self.voice_requested=false;
                 if event["state"].as_str()==Some("stopped") {
                     self.voice_screen_pending=false;
-                    if let Some(message)=event["message"].as_str().filter(|m|!m.is_empty()) {self.voice_notice=Some((message.into(),std::time::Instant::now()));}
+                    if let Some(message)=event["message"].as_str().filter(|m|!m.is_empty()) {self.voice_notice=Some(message.into());}
                 }
                 let ready=matches!(event["state"].as_str(),Some("listening"|"speaking"));
                 if matches!(event["state"].as_str(),Some("stopping"|"stopped"|"expired"|"closed"|"error"|"idle")) {
                     self.desktop_voice_request = None;
                     if self.desktop_task.is_some() { self.stop_desktop(); }
                 }
+                let previous_source = self.audio_source();
                 self.voice=event;
+                if self.audio_source() != previous_source {
+                    self.voice_level = None;
+                }
                 if ready && self.keep_requested {self.keep_requested=false;self.send(json!({"type":"voice_keep"}));}
             },
             Some("voice_screen_queued")=>{
@@ -394,7 +427,7 @@ impl Companion {
                 let message = if self.desktop_voice_request.take().is_some() {
                     "Screen queued. Restart voice to use desktop actions again."
                 } else { "Screen queued for the voice backend." };
-                self.voice_notice=Some((message.into(),std::time::Instant::now()));
+                self.voice_notice=Some(message.into());
             },
             Some("desktop_request") => self.receive_desktop(&event),
             Some("wake_state") => {
@@ -412,18 +445,17 @@ impl Companion {
             },
             Some("desktop_voice_result") => {
                 if let Some(summary) = event["summary"].as_str() {
-                    self.voice_notice = Some((summary.chars().take(360).collect(), std::time::Instant::now()));
+                    self.voice_notice = Some(summary.chars().take(360).collect());
                 }
             },
-            Some("transcript")=>{if event["role"].as_str()==Some("assistant"){if event["is_new"].as_bool()==Some(true){self.voice_caption.clear();}self.voice_caption.push_str(event["text"].as_str().unwrap_or(""));self.voice_caption=self.voice_caption.chars().rev().take(1000).collect::<String>().chars().rev().collect();}let role=event["role"].as_str().unwrap_or("assistant");let delta=event["text"].as_str().unwrap_or("");if let Some(messages)=self.snapshot["messages"].as_array_mut(){if event["is_new"].as_bool()==Some(false) && messages.last().is_some_and(|m|m["role"]==role){let last=messages.last_mut().unwrap();let text=last["text"].as_str().unwrap_or("").to_owned()+delta;last["text"]=json!(text.chars().take(16000).collect::<String>());}else if messages.len()<200{messages.push(json!({"role":role,"text":delta}));}}},
-            Some("reply") if event["proactive"].as_bool()==Some(true) && !self.open => {self.bubble_anchor=Some(ctx.input(|i|i.pointer.hover_pos()).unwrap_or(ctx.screen_rect().center()));self.bubble=Some((event["text"].as_str().unwrap_or("").chars().take(240).collect(),std::time::Instant::now()));},
-            Some("reply") => self.desktop_text_request = None,
+            Some("transcript")=>{let role=event["role"].as_str().unwrap_or("assistant");let delta=event["text"].as_str().unwrap_or("");if let Some(messages)=self.snapshot["messages"].as_array_mut(){if event["is_new"].as_bool()==Some(false) && messages.last().is_some_and(|m|m["role"]==role){let last=messages.last_mut().unwrap();let text=last["text"].as_str().unwrap_or("").to_owned()+delta;last["text"]=json!(text.chars().take(16000).collect::<String>());}else if messages.len()<200{messages.push(json!({"role":role,"text":delta}));}}},
+            Some("reply") if event["proactive"] != true => self.desktop_text_request = None,
             Some("error")=>{
                 self.memory_edit_saving=None;self.voice_screen_pending=false;
                 let voice_error=self.voice_requested || self.pending_voice;
                 self.pending_voice=false;self.voice_requested=false;self.snapshot["busy"]=json!(false);
                 self.error=event["message"].as_str().unwrap_or("Companion request failed.").into();
-                if voice_error {self.voice_notice=Some((self.error.clone(),std::time::Instant::now()));}
+                if voice_error {self.voice_notice=Some(self.error.clone());}
             }, _=>{}
         } }
         if self.bridge.as_mut().is_some_and(|b|b.failed.load(Ordering::Acquire) || b.child.try_wait().ok().flatten().is_some()) { self.bridge=None;self.reset_connection_state();self.error="Companion stopped. Close and reopen to reconnect.".into(); }
@@ -431,9 +463,15 @@ impl Companion {
             self.pending_voice=false;
             self.send_voice_start(None);
         }
+        if let Some(sample) = self.bridge.as_ref().and_then(|bridge| bridge.level.lock().unwrap().take()) {
+            if Some(sample.source) == self.audio_source() {
+                self.voice_level = Some(sample);
+            }
+        }
         if !self.open { if let Some(id)=self.focus.take(){ctx.memory_mut(|m|m.request_focus(id));} }
     }
-    pub fn social_tick(&mut self, ctx: &egui::Context, suppressed: bool, theme: &Theme, animate: bool) -> Option<egui::Rect> {
+
+    pub fn background_tick(&mut self, ctx: &egui::Context, suppressed: bool) {
         if !self.social_probe_started && self.bridge.is_none() && self.error.is_empty() {
             self.social_probe_started = true;
             let (sender, receiver) = mpsc::channel();
@@ -455,7 +493,7 @@ impl Companion {
                 self.send(json!({"type":"status"}));
             }
         }
-        if suppressed || self.open { self.bubble=None; return None; }
+        if suppressed || self.open { return; }
         let now=std::time::Instant::now();
         if !ctx.input(|i|i.pointer.any_down()) && self.snapshot["enabled"].as_bool()==Some(true)
             && self.snapshot["social"].as_bool()==Some(true)
@@ -463,60 +501,95 @@ impl Companion {
             self.social_at=Some(now);
             self.send(json!({"type":"social","suppressed":false}));
         }
-        let (text,at)=self.bubble.as_ref()?;
-        let age=now.duration_since(*at).as_secs_f32();
-        let Some((alpha,rise))=thought_motion(age,animate) else {self.bubble=None;return None};
-        let text=text.clone();
-        let screen=ctx.screen_rect();
-        let width=(screen.width()-72.0).clamp(1.0,300.0);
-        let anchor=*self.bubble_anchor.get_or_insert_with(||ctx.input(|i|i.pointer.hover_pos()).unwrap_or(screen.center()));
-        let pos=egui::pos2((anchor.x+28.0).clamp(screen.left()+24.0,(screen.right()-width-48.0).max(screen.left()+24.0)),
-            (anchor.y+24.0).clamp(screen.top()+20.0,(screen.bottom()-190.0).max(screen.top()+20.0)));
-        // Keep the hit rectangle fixed; only the thought trail rises. There is no moving target to chase.
-        let mut talk=false;
-        let mut quiet=false;
-        let response=egui::Area::new(egui::Id::new("companion-social"))
-            .order(egui::Order::Foreground).fixed_pos(pos).show(ctx,|ui|{
-                ui.set_opacity(alpha);
-                let surface=crate::material::surface(ui,
-                    egui::Frame::NONE.inner_margin(16).corner_radius(ui::SURFACE_RADIUS)
-                        .stroke(egui::Stroke::new(1.0_f32,ui::LINE_STRONG)),
-                    crate::material::Role::Floating,|ui|{
-                        ui.set_width(width);
-                        ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Wrap);
-                        ui.horizontal(|ui|{
-                            ui.painter().circle_filled(ui.cursor().min+egui::vec2(3.0,7.0),2.5,theme.main);
-                            ui.add_space(12.0);
-                            ui.label(RichText::new("COMPANION").font(ui::display_bold(11.0)).color(ui::SECONDARY));
-                        });
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(text).font(ui::display(15.0)).color(ui::TEXT));
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui|{
-                            talk=ui::button(ui,theme,"TALK",None,false).clicked();
-                            quiet=ui::button(ui,theme,"QUIET",None,false).clicked();
-                        });
-                    });
-                let rect=surface.response.rect;
-                ui.painter().rect_stroke(rect,ui::SURFACE_RADIUS,egui::Stroke::new(1.0_f32,theme.main.gamma_multiply(0.18)),egui::StrokeKind::Inside);
-                for (distance,radius) in [(7.0,4.0),(16.0,2.5)] {
-                    let center=egui::pos2(rect.left()-distance,rect.top()+12.0-distance*0.5+rise);
-                    ui.painter().circle_filled(center,radius,ui::PANEL);
-                    ui.painter().circle_stroke(center,radius,egui::Stroke::new(0.8_f32,theme.main.gamma_multiply(0.25)));
-                }
-            });
-        if animate { ctx.request_repaint_after(std::time::Duration::from_millis(if age<0.28 || age>14.6 {16}else{100})); }
-        else { ctx.request_repaint_after(std::time::Duration::from_secs_f32((15.0-age).max(0.01))); }
-        if quiet {self.bubble=None;self.send(json!({"type":"configure","social":false}));}
-        if talk {self.bubble=None;self.open(ctx);}
-        Some(response.response.rect)
     }
+
     pub fn voice_active(&self) -> bool {
         self.pending_voice || self.voice_requested || self.snapshot["voice_active"].as_bool().unwrap_or(false)
             || matches!(self.voice["state"].as_str(),Some("connecting"|"listening"|"speaking"|"stopping"))
     }
 
-    pub fn speaking(&self) -> bool { self.voice["state"].as_str()==Some("speaking") }
+    fn audio_source(&self) -> Option<AudioSource> {
+        match self.voice["state"].as_str() {
+            Some("speaking") => Some(AudioSource::Output),
+            Some("listening") if self.voice["muted"] != true && self.voice["replaying"] != true => Some(AudioSource::Input),
+            _ => None,
+        }
+    }
+
+    fn panel_voice_state(&self) -> VoiceState {
+        match self.voice["state"].as_str() {
+            Some("stopping") => return VoiceState::Stopping,
+            Some("speaking") => return VoiceState::Speaking,
+            _ => {}
+        }
+        if self.pending_voice || self.voice_requested || self.voice["state"] == "connecting" {
+            VoiceState::Connecting
+        } else if self.voice_active() {
+            if self.voice["muted"] == true {
+                VoiceState::Muted
+            } else if self.desktop_task.is_some() || self.voice["working"] == true || self.voice["replaying"] == true {
+                VoiceState::Working
+            } else {
+                VoiceState::Listening
+            }
+        } else if self.wake_allowed && self.snapshot["wake_state"] == "heard" {
+            VoiceState::Heard
+        } else if self.worker_ready && self.snapshot["credential_loading"] != true
+            && (self.snapshot["enabled"] != true || self.snapshot["configured"] != true)
+        {
+            VoiceState::Setup
+        } else if !self.error.is_empty() || self.voice["reason"].as_str().is_some_and(|reason| {
+            !matches!(reason, "" | "stopped" | "cancelled" | "followup_complete" | "idle" | "expired" | "remote_hangup" | "remote_closed")
+        }) {
+            VoiceState::Unavailable
+        } else {
+            VoiceState::Ready
+        }
+    }
+
+    pub fn voice_panel(&mut self, ui: &mut egui::Ui, theme: &Theme, height: f32, animate: bool, allowed: bool) {
+        use crate::panels::card_head;
+        use des_common::ipc::CompanionAction;
+
+        let state = self.panel_voice_state();
+        let muted = self.voice["muted"] == true;
+        let active = self.voice_active();
+        let live = matches!(self.voice["state"].as_str(), Some("listening" | "speaking"));
+        let needs_setup = state == VoiceState::Setup;
+        card_head(ui, "DES", |ui| {
+            ui::meta(ui, state.label(), state.color(theme));
+        });
+        if height > 0.0 {
+            let level = self.voice_level.as_ref().map_or(0.0, |sample| {
+                sample.amount * (1.0 - sample.received.elapsed().as_secs_f32() / 0.24).max(0.0)
+            });
+            companion_panel::particles(ui, theme, height, state, level, animate);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().interact_size.y = companion_panel::CONTROLS_HEIGHT;
+            ui.spacing_mut().button_padding.x = 4.0;
+            let width = ((ui.available_width() - 8.0) / 3.0).floor();
+            let button = |ui: &mut egui::Ui, label, enabled, selected| {
+                ui.add_enabled(enabled, egui::Button::new(RichText::new(label).font(ui::display_bold(11.0)))
+                    .selected(selected).min_size(egui::vec2(width, companion_panel::CONTROLS_HEIGHT)))
+            };
+            let talk_hint = if needs_setup { "Open Companion Settings" } else { "Start a voice conversation" };
+            if button(ui, "Talk", allowed && !active, false).on_hover_text(talk_hint).clicked() {
+                if needs_setup { self.settings_requested = true; } else { self.start_voice(ui.ctx()); }
+            }
+            if button(ui, if muted { "Unmute" } else { "Mute" }, allowed && live, muted)
+                .on_hover_text(if muted { "Resume microphone" } else { "Mute microphone" }).clicked()
+            {
+                self.control(CompanionAction::Mute);
+            }
+            if button(ui, "Stop", allowed && (active || state == VoiceState::Heard), false)
+                .on_hover_text("End the voice conversation").clicked()
+            {
+                self.control(CompanionAction::Stop);
+            }
+        });
+    }
 
     /// Text chat occupies the shared bottom panel; it never opens a floating modal.
     pub fn panel_ui(&mut self, ui: &mut egui::Ui, theme: &Theme) {
@@ -549,6 +622,9 @@ impl Companion {
             .auto_shrink([false,false]).stick_to_bottom(true).show(ui,|ui|{
                 ui.spacing_mut().item_spacing.y=8.0;
                 if !self.error.is_empty() { ui.label(RichText::new(&self.error).font(ui::display(12.5)).color(ui::CAUTION)); }
+                if let Some(message) = self.voice_notice.as_ref().filter(|message| **message != self.error) {
+                    ui.label(RichText::new(message).font(ui::display(12.5)).color(ui::SECONDARY));
+                }
                 if loading {
                     ui.label(RichText::new("Restoring saved key…").font(ui::mono(11.5)).color(ui::SECONDARY));
                 } else if !enabled || !configured {
@@ -711,72 +787,7 @@ impl Companion {
 
     pub fn select_files(&mut self) {self.chat_selected=false;self.blur_text();}
 
-    pub fn set_voice_pointer(&mut self, pointer:(i32,i32,usize)) {
-        self.voice_anchor=Some(egui::pos2(pointer.0 as f32,pointer.1 as f32));self.voice_screen=pointer.2;
-    }
-
-    pub fn cursor_commands(&mut self, caption:Option<egui::Rect>, allowed:bool, now:std::time::Instant) -> Vec<des_common::ipc::Command> {
-        let speaking=allowed && self.speaking();
-        let area=if allowed {caption.map(crate::scratchpad::area)}else{None};
-        let changed=self.cursor_signal.is_none_or(|(old,rect,at)|old!=speaking || rect!=area || ((speaking || area.is_some()) && now.duration_since(at)>=std::time::Duration::from_millis(500)));
-        if !changed {return Vec::new();}
-        self.cursor_signal=Some((speaking,area,now));
-        vec![des_common::ipc::Command::CompanionSpeaking(speaking),des_common::ipc::Command::CompanionBubble(area)]
-    }
-
     pub fn blur_text(&mut self) {self.open=false;self.focus_input=false;}
-
-    /// Voice status/caption is pointer-transparent and never captures app keyboard input.
-    pub fn voice_bubble(&mut self, ctx:&egui::Context, theme:&Theme, animate:bool) -> Option<egui::Rect> {
-        let active=self.voice_active();
-        let hearing_name = !active && self.wake_allowed && self.snapshot["wake_state"] == "heard";
-        if self.voice_notice.as_ref().is_some_and(|(_,at)|at.elapsed().as_secs_f32()>=6.0){self.voice_notice=None;}
-        if (!active && !hearing_name && self.voice_notice.is_none()) || self.voice_screen!=0{return None;}
-        let screen=ctx.screen_rect();
-        let width=(screen.width()-64.0).clamp(1.0,310.0);
-        let anchor=self.voice_anchor.get_or_insert_with(||ctx.input(|i|i.pointer.hover_pos()).unwrap_or(screen.center()));
-        let pos=egui::pos2((anchor.x+24.0).clamp(screen.left()+16.0,(screen.right()-width-48.0).max(screen.left()+16.0)),
-            (anchor.y+24.0).clamp(screen.top()+16.0,(screen.bottom()-190.0).max(screen.top()+16.0)));
-        let speaking=self.speaking();
-        let muted=self.voice["muted"].as_bool()==Some(true);
-        let replaying=self.voice["replaying"].as_bool()==Some(true);
-        let phase=ctx.input(|i|i.time) as f32;
-        let pulse=if speaking && animate {0.5+0.5*(phase*std::f32::consts::TAU*0.9).sin()}else{0.0};
-        let caption=self.voice_caption.chars().rev().take(180).collect::<String>().chars().rev().collect::<String>();
-        let status=if hearing_name {"DES HEARD YOU"} else if !active {"VOICE ENDED"} else if speaking {"SPEAKING"} else if self.pending_voice || self.voice_requested {"CONNECTING"} else if muted {"MICROPHONE MUTED"} else if replaying {"SENDING REQUEST"} else {"LISTENING"};
-        let response=egui::Area::new(egui::Id::new("companion-voice-thought"))
-            .order(egui::Order::Tooltip).fixed_pos(pos).interactable(false).show(ctx,|ui|{
-                crate::material::surface(ui,egui::Frame::NONE.inner_margin(16).corner_radius(ui::SURFACE_RADIUS)
-                    .stroke(egui::Stroke::new(1.0_f32,ui::LINE_STRONG)),crate::material::Role::Floating,|ui|{
-                    ui.set_width(width);ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Wrap);
-                    ui.horizontal(|ui|{
-                        let (rect,_)=ui.allocate_exact_size(egui::vec2(12.0,12.0),egui::Sense::hover());
-                        ui.painter().circle_filled(rect.center(),3.0+1.4*pulse,if muted {ui::CAUTION}else{theme.main});
-                        ui.label(RichText::new(status).font(ui::display_bold(11.0)).color(if muted {ui::CAUTION}else{theme.main}));
-                    });
-                    ui.add_space(6.0);
-                    if speaking && !caption.is_empty() {
-                        ui.label(RichText::new(caption).font(ui::display(14.0)).color(ui::TEXT));
-                    } else if let Some(task) = &self.desktop_task {
-                        ui.label(RichText::new(&task.progress).font(ui::display(12.0)).color(ui::SECONDARY));
-                    } else if hearing_name {
-                        ui.label(RichText::new("Capturing the rest of your request.").font(ui::display(12.0)).color(ui::SECONDARY));
-                    } else if !active {
-                        if let Some((message,_))=&self.voice_notice { ui.label(RichText::new(message).font(ui::display(13.0)).color(ui::TEXT)); }
-                    } else {
-                        let hint=if muted {"Resume the microphone from Chat."} else if self.pending_voice || self.voice_requested {"Starting your voice conversation…"} else {"Speak naturally. Voice controls are in Chat."};
-                        ui.label(RichText::new(hint).font(ui::display(12.0)).color(ui::SECONDARY));
-                    }
-                    if active { if let Some((message,_))=&self.voice_notice {
-                        ui.label(RichText::new(message).font(ui::display(11.0)).color(ui::SECONDARY));
-                    } }
-                });
-            });
-        if speaking && animate {ctx.request_repaint_after(std::time::Duration::from_millis(33));}
-        if self.voice_notice.is_some(){ctx.request_repaint_after(std::time::Duration::from_millis(100));}
-        Some(response.response.rect)
-    }
-
 }
 
 #[cfg(test)]
@@ -787,7 +798,7 @@ mod tests {
         let child = Command::new("python3").args(["-c", "import time; time.sleep(10)"]).spawn().unwrap();
         let (tx, commands) = mpsc::sync_channel(8);
         let (_events, rx) = mpsc::sync_channel(8);
-        let bridge = Bridge { child, tx, rx, failed: Arc::new(AtomicBool::new(false)) };
+        let bridge = Bridge { child, tx, rx, failed: Arc::new(AtomicBool::new(false)), level: Default::default() };
         let mut companion = Companion { bridge: Some(bridge), input: "Existing draft".into(), ..Default::default() };
         companion.prepare_terminal_explanation(&egui::Context::default(), &"x".repeat(9000));
         assert!(companion.open && companion.input.starts_with("Existing draft\n\nExplain this terminal output:"));
@@ -800,7 +811,7 @@ mod tests {
         send.send(false).unwrap();
         let mut companion = Companion { social_probe_started:true, social_probe:Some(receive), ..Default::default() };
         let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |ctx| { companion.social_tick(ctx, false, &Theme::load("signal"), false); });
+        let _ = ctx.run(Default::default(), |ctx| { companion.background_tick(ctx, false); });
         assert!(companion.bridge.is_none());
         assert!(companion.social_probe.is_none());
     }
@@ -817,28 +828,6 @@ mod tests {
         }); }
         let rect=input_rect.expect("chat input");
         assert!(rect.bottom() <= screen.bottom(), "composer below short panel: {rect:?}");
-    }
-
-    #[test]
-    fn voice_card_stays_on_screen_and_does_not_take_keyboard_focus() {
-        let ctx=egui::Context::default(); ui::install_fonts(&ctx,None,None);
-        let focus=egui::Id::new("unrelated-input");
-        let mut companion=Companion::default();
-        companion.voice=json!({"state":"speaking","muted":false});
-        companion.voice_caption="A short spoken explanation".into();
-        companion.voice_anchor=Some(egui::pos2(1270.0,790.0));
-        let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1280.0,800.0));
-        let mut rect=None; let mut text=String::new();
-        for frame in 0..2 {
-            if frame == 1 { ctx.memory_mut(|memory|memory.request_focus(focus)); }
-            let _=ctx.run(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ctx|{
-                egui::CentralPanel::default().show(ctx,|ui|{ui.add(egui::TextEdit::singleline(&mut text).margin(eframe::egui::vec2(10.0, 4.0)).vertical_align(eframe::egui::Align::Center).id(focus));});
-                rect=companion.voice_bubble(ctx,&Theme::load("signal"),false);
-            });
-        }
-        let rect=rect.expect("active voice card");
-        assert!(screen.contains_rect(rect), "card must fit the screen: {rect:?}");
-        assert_eq!(ctx.memory(|memory|memory.focused()),Some(focus));
     }
 
     #[test]
@@ -883,7 +872,7 @@ mod tests {
     fn explicit_voice_summon_does_not_queue_a_social_request() {
         let child=Command::new("python3").args(["-c","import time; time.sleep(30)"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let (tx,commands)=mpsc::sync_channel(16);let (_events,rx)=mpsc::sync_channel(1);
-        let bridge=Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(false))};
+        let bridge=Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(false)),level:Default::default()};
         let mut companion=Companion {bridge:Some(bridge),..Default::default()};
         companion.open(&egui::Context::default());companion.snapshot=json!({"credential_loading":false});companion.worker_ready=true;companion.start_voice(&egui::Context::default());companion.pump(&egui::Context::default());
         let commands:Vec<_>=commands.try_iter().map(|c|c["type"].as_str().unwrap().to_owned()).collect();
@@ -893,52 +882,17 @@ mod tests {
     fn saturated_control_queue_destroys_worker_instead_of_leaving_voice_active() {
         let child=Command::new("python3").args(["-c","import time; time.sleep(30)"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let pid=child.id();let (tx,_commands)=mpsc::sync_channel(1);tx.try_send(json!({"type":"status"})).unwrap();let (_events,rx)=mpsc::sync_channel(1);
-        let bridge=Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(false))};
+        let bridge=Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(false)),level:Default::default()};
         let mut companion=Companion {open:true,bridge:Some(bridge),..Default::default()};
         companion.close();
         assert!(companion.bridge.is_none());assert!(!companion.open);
         assert!(!PathBuf::from(format!("/proc/{pid}")).exists(),"worker survived failed stop delivery");
     }
     #[test]
-    fn social_bubble_survives_pointer_press_and_release_without_focus() {
-        let ctx=egui::Context::default();
-        ui::install_fonts(&ctx,None,None);
-        let mut companion=Companion::default();
-        companion.error="No worker needed in UI test".into();
-        companion.bubble=Some(("Would you like to talk?".into(),std::time::Instant::now()));
-        let input=egui::RawInput {screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.0,600.0))),..Default::default()};
-        let mut rect=None;
-        let _=ctx.run(input.clone(),|ctx|{rect=companion.social_tick(ctx,false,&Theme::load("signal"),true);});
-        let rect=rect.unwrap();
-        for pressed in [true,false] {
-            let mut frame=input.clone();
-            frame.events=vec![egui::Event::PointerMoved(rect.center()),egui::Event::PointerButton {pos:rect.center(),button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
-            let _=ctx.run(frame,|ctx|{companion.social_tick(ctx,false,&Theme::load("signal"),true);});
-            assert!(companion.bubble.is_some());
-            assert!(!companion.open);
-            assert!(ctx.memory(|m|m.focused()).is_none());
-        }
-    }
-}
-
-#[cfg(test)]
-mod revision_tests {
-    use super::*;
-    #[test]
-    fn thought_motion_has_bounded_entrance_exit_and_reduced_motion() {
-        let start=thought_motion(0.0,true).unwrap();
-        let shown=thought_motion(1.0,true).unwrap();
-        let leaving=thought_motion(14.9,true).unwrap();
-        assert!(start.0<shown.0 && start.1>shown.1);
-        assert!(leaving.0<shown.0);
-        assert_eq!(thought_motion(0.0,false),Some((1.0,0.0)));
-        assert_eq!(thought_motion(15.0,true),None);
-    }
-    #[test]
     fn disconnected_worker_clears_stale_voice_and_key_availability() {
         let child=Command::new("python3").args(["-c","pass"]).spawn().unwrap();
         let (tx,_commands)=mpsc::sync_channel(1);let (_events,rx)=mpsc::sync_channel(1);
-        let bridge=Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(true))};
+        let bridge=Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(true)),level:Default::default()};
         let mut companion=Companion {bridge:Some(bridge),voice:json!({"state":"listening","muted":true}),snapshot:json!({"voice_active":true,"configured":true,"busy":true}),..Default::default()};
         companion.pump(&egui::Context::default());
         assert!(companion.bridge.is_none());
@@ -1027,7 +981,7 @@ mod panel_flow_tests {
     fn fake_bridge() -> (Bridge,Receiver<Value>,SyncSender<Value>) {
         let child=Command::new("python3").args(["-c","import time; time.sleep(30)"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let (tx,commands)=mpsc::sync_channel(16);let (events,rx)=mpsc::sync_channel(8);
-        (Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(false))},commands,events)
+        (Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(false)),level:Default::default()},commands,events)
     }
     #[test]
     fn name_detection_requires_current_desktop_permission_before_starting_voice() {
@@ -1038,21 +992,21 @@ mod panel_flow_tests {
             ..Default::default()
         };
         let ctx = egui::Context::default();
-        companion.sync_wake(&ctx, true);
+        companion.sync_wake(true);
         assert_eq!(commands.try_recv().unwrap()["allowed"], true);
         events.send(json!({"type":"wake_trigger","wake_id":11})).unwrap();
         companion.pump(&ctx);
-        companion.sync_wake(&ctx, false);
+        companion.sync_wake(false);
         assert_eq!(commands.try_recv().unwrap()["allowed"], false);
         assert!(commands.try_recv().is_err());
         assert!(!companion.voice_active());
 
-        companion.sync_wake(&ctx, true);
+        companion.sync_wake(true);
         assert_eq!(commands.try_recv().unwrap()["allowed"], true);
         events.send(json!({"type":"wake_trigger","wake_id":12})).unwrap();
         companion.pump(&ctx);
         assert!(commands.try_recv().is_err());
-        companion.sync_wake(&ctx, true);
+        companion.sync_wake(true);
         assert_eq!(commands.try_recv().unwrap()["wake_id"], 12);
         assert!(companion.voice_active());
         assert!(!companion.open);

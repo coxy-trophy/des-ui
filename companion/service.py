@@ -447,7 +447,7 @@ class Service:
             self.results.put_nowait((kind,(generation,value)))
         except queue.Full:
             # Stop at source on overflow rather than accumulate audio/transcripts indefinitely.
-            if self.voice is not None:
+            if self.voice is not None and (kind != 'voice' or value.get('type') != 'voice_level'):
                 self.voice.stop('overflow')
 
     def start_voice(self, client_id=None, wake_audio=None):
