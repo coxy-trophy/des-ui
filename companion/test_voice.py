@@ -186,15 +186,18 @@ class VoiceTests(unittest.TestCase):
         until(lambda: self.events and self.events[-1]['state'] == 'stopped')
         self.assertTrue(self.events[-1]['finalized'])
         self.assertEqual(self.events[-1]['usage_seconds'], 15)
-    def test_independent_watchdog_enforces_hard_cap_even_when_kept(self):
+    def test_manual_voice_remains_open_past_the_old_one_hour_cutoff(self):
         self.ready()
         self.voice.keep()
-        self.now += 300
+        self.now += 3601
         time.sleep(.15)
         self.assertFalse(self.audio[0].stopped)
-        self.now += 3300
-        until(lambda: self.audio[0].stopped)
-        until(lambda: self.events and self.events[-1]['reason'] == 'deadline')
+        self.assertNotIn('remaining', self.events[-1])
+        self.audio[0].capture(b'ab')
+        until(lambda: any(e['type'] == 'session.input_audio.append' for e in self.socket.sent))
+        self.voice.stop()
+        self.assertTrue(self.audio[0].stopped)
+
     def test_voice_stays_open_through_silence_by_default(self):
         self.ready()
         self.now += 120
@@ -207,14 +210,15 @@ class VoiceTests(unittest.TestCase):
         until(lambda: self.events and self.events[-1]['state'] == 'stopped')
         self.assertEqual(self.events[-1]['reason'], 'expired')
         self.assertIn('Start voice again', self.events[-1]['message'])
-    def test_session_respects_a_short_remaining_daily_allowance(self):
-        self.voice.start([], 'Be kind', 'secret', 'gpt-5.6-luna', 60)
-        until(lambda: self.socket.sent)
-        self.socket.event('session.started', session={'id':'test'})
-        until(lambda: self.audio and self.audio[0].started)
-        self.now += 60
-        until(lambda: self.audio[0].stopped)
-        until(lambda: self.events and self.events[-1]['reason'] == 'deadline')
+    def test_missing_start_acknowledgement_times_out_without_opening_microphone(self):
+        self.start()
+        self.now += 15
+        until(lambda: self.voice.session.closing)
+        self.now += self.voice.FINALIZE_TIMEOUT
+        until(lambda: self.events and self.events[-1]['state'] == 'stopped')
+        self.assertEqual(self.events[-1]['reason'], 'startup_timeout')
+        self.assertFalse(self.audio)
+
     def test_followup_waits_for_playback_duration_and_keep_disables_idle(self):
         self.ready()
         self.voice.session.kept = False
@@ -312,7 +316,7 @@ class VoiceTests(unittest.TestCase):
         time.sleep(.1)
         self.assertFalse(self.audio)
 
-    def test_blocked_ui_callback_cannot_prevent_deadline_cleanup(self):
+    def test_blocked_ui_callback_cannot_prevent_explicit_stop(self):
         gate = threading.Event()
         entered = threading.Event()
         def emit(event):
@@ -324,8 +328,10 @@ class VoiceTests(unittest.TestCase):
         self.ready()
         until(entered.is_set)
         try:
-            self.now += 3600
-            until(lambda: self.audio[0].stopped)
+            self.voice.stop()
+            self.assertTrue(self.audio[0].stopped)
+            self.now += self.voice.FINALIZE_TIMEOUT
+            until(lambda: self.voice.session.done.is_set())
         finally:
             gate.set()
 
@@ -352,7 +358,7 @@ class VoiceTests(unittest.TestCase):
             try: os.kill(pid, 9)
             except ProcessLookupError: pass
 
-    def test_stalled_audio_sender_cannot_prevent_deadline_cleanup(self):
+    def test_stalled_audio_sender_cannot_prevent_explicit_stop(self):
         self.ready()
         gate = threading.Event()
         entered = threading.Event()
@@ -367,8 +373,10 @@ class VoiceTests(unittest.TestCase):
         until(entered.is_set)
         try:
             self.voice.keep()
-            self.now += 3600
-            until(lambda: self.audio[0].stopped)
+            self.voice.stop()
+            self.assertTrue(self.audio[0].stopped)
+            self.now += self.voice.FINALIZE_TIMEOUT
+            until(lambda: self.voice.session.done.is_set())
         finally:
             gate.set()
 
@@ -491,7 +499,7 @@ class ConnectionDiagnosticTests(unittest.TestCase):
             with self.subTest(error=type(error).__name__):
                 self.assertIn(action, self.failed_connection(error)['message'])
 
-    def test_uncertain_start_send_failure_keeps_reservation_unconfirmed(self):
+    def test_uncertain_start_send_failure_leaves_provider_usage_unconfirmed(self):
         events = []
         class FailingSend(Socket):
             def send(self, raw):
@@ -502,7 +510,7 @@ class ConnectionDiagnosticTests(unittest.TestCase):
         self.assertFalse(events[-1]['finalized'])
         self.assertNotIn('private-api-key', json.dumps(events))
 
-    def test_connection_drop_after_start_keeps_reservation_unconfirmed(self):
+    def test_connection_drop_after_start_leaves_provider_usage_unconfirmed(self):
         events = []
         class DropAfterStart(Socket):
             def recv(self):
@@ -513,8 +521,8 @@ class ConnectionDiagnosticTests(unittest.TestCase):
         self.assertFalse(events[-1]['finalized'])
         self.assertNotIn('private-api-key', json.dumps(events))
 
-class ConnectionAllowanceTests(unittest.TestCase):
-    def test_prestart_failure_releases_allowance_through_service(self):
+class ServiceConnectionTests(unittest.TestCase):
+    def test_prestart_failure_preserves_diagnostic_without_counting_a_text_request(self):
         import tempfile
         from service import Service, Store
         with tempfile.TemporaryDirectory() as temp:
@@ -532,7 +540,7 @@ class ConnectionAllowanceTests(unittest.TestCase):
                     service.pump()
                     return not service.voice_active
                 until(stopped)
-                self.assertEqual(service.store.usage(), (1, 0))
+                self.assertEqual(service.store.request_count(), 0)
                 terminal = [event for event in events if event.get('state') == 'stopped'][-1]
                 self.assertTrue(terminal['finalized'])
                 self.assertIn('timed out', terminal['message'])

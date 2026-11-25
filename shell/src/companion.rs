@@ -160,7 +160,6 @@ impl Companion {
                 if wake_enabled {
                     ui.label(match self.snapshot["wake_state"].as_str() {
                         Some("unavailable") => "Name detection could not start. Check PipeWire, the PocketSphinx library and its English model.",
-                        Some("limit") => "Name detection is paused until voice allowance is available.",
                         Some("listening") => "Listening locally. Say Des at the start, middle or end of a request.",
                         Some("heard") => "Des heard you. Capturing the complete request.",
                         _ => "Des listens locally when the desktop is unlocked and voice is available.",
@@ -174,10 +173,8 @@ impl Companion {
                     ui.label("Responses model");ui.add(egui::TextEdit::singleline(&mut self.model).margin(eframe::egui::vec2(10.0, 4.0)).vertical_align(eframe::egui::Align::Center).desired_width(ui.available_width()));
                     if ui.button("Apply setup").clicked(){let mut setup=json!({"type":"configure","model":self.model,"persist_key":remember});if !self.key.is_empty(){setup["api_key"]=json!(self.key);}self.error.clear();self.send(setup);if self.bridge.is_some(){self.key.clear();}}
                     let mut requests=self.snapshot["daily_requests"].as_u64().unwrap_or(100) as u32;
-                    let mut minutes=self.snapshot["daily_voice_minutes"].as_u64().unwrap_or(15) as u32;
-                    ui.label("Daily request limit");if ui.add(egui::DragValue::new(&mut requests).range(1..=10000)).changed(){self.send(json!({"type":"configure","daily_requests":requests}));}
-                    ui.label("Daily voice minutes");if ui.add(egui::DragValue::new(&mut minutes).range(5..=1440)).changed(){self.send(json!({"type":"configure","daily_voice_minutes":minutes}));}
-                    ui.label(format!("Today: {} requests · {} voice seconds used/reserved",self.snapshot["used_requests"],self.snapshot["voice_seconds"]));
+                    ui.label("Daily text request limit");if ui.add(egui::DragValue::new(&mut requests).range(1..=10000)).changed(){self.send(json!({"type":"configure","daily_requests":requests}));}
+                    ui.label(format!("Text requests today: {}",self.snapshot["used_requests"]));
                     ui.label("Identity journal");if ui.add(egui::TextEdit::multiline(&mut self.identity).desired_rows(3).desired_width(ui.available_width())).changed(){self.identity_dirty=true;}if ui.button("Save identity").clicked(){self.send(json!({"type":"identity","text":self.identity}));self.identity_dirty=false;}
                     let identities=self.snapshot["identities"].as_array().cloned().unwrap_or_default();
                     ui.collapsing("Previous identity versions",|ui|{for identity in identities {ui.horizontal_wrapped(|ui|{ui.label(identity["text"].as_str().unwrap_or(""));if ui.button("Restore version").clicked(){self.send(json!({"type":"restore_identity","version":identity["id"]}));self.identity=identity["text"].as_str().unwrap_or("").into();}});}});
@@ -383,7 +380,6 @@ impl Companion {
                 if event["state"].as_str()==Some("stopped") {
                     self.voice_screen_pending=false;
                     if let Some(message)=event["message"].as_str().filter(|m|!m.is_empty()) {self.voice_notice=Some((message.into(),std::time::Instant::now()));}
-                    else if event["reason"].as_str()==Some("deadline") {self.voice_notice=Some(("Voice session or daily limit reached. Check your voice allowance to continue.".into(),std::time::Instant::now()));}
                 }
                 let ready=matches!(event["state"].as_str(),Some("listening"|"speaking"));
                 if matches!(event["state"].as_str(),Some("stopping"|"stopped"|"expired"|"closed"|"error"|"idle")) {
@@ -757,12 +753,6 @@ impl Companion {
                         let (rect,_)=ui.allocate_exact_size(egui::vec2(12.0,12.0),egui::Sense::hover());
                         ui.painter().circle_filled(rect.center(),3.0+1.4*pulse,if muted {ui::CAUTION}else{theme.main});
                         ui.label(RichText::new(status).font(ui::display_bold(11.0)).color(if muted {ui::CAUTION}else{theme.main}));
-                        if active {
-                            let remaining=self.voice["remaining"].as_u64().unwrap_or(300);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                                ui.label(RichText::new(format!("{}:{:02}",remaining/60,remaining%60)).font(ui::mono(11.0)).color(ui::SECONDARY));
-                            });
-                        }
                     });
                     ui.add_space(6.0);
                     if speaking && !caption.is_empty() {
@@ -834,7 +824,7 @@ mod tests {
         let ctx=egui::Context::default(); ui::install_fonts(&ctx,None,None);
         let focus=egui::Id::new("unrelated-input");
         let mut companion=Companion::default();
-        companion.voice=json!({"state":"speaking","remaining":125,"muted":false});
+        companion.voice=json!({"state":"speaking","muted":false});
         companion.voice_caption="A short spoken explanation".into();
         companion.voice_anchor=Some(egui::pos2(1270.0,790.0));
         let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1280.0,800.0));

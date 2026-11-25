@@ -186,15 +186,19 @@ class Store:
             self.db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)',
                                 [(k,json.dumps(v)) for k,v in values.items()])
 
-    def usage(self):
-        row = self.db.execute('SELECT requests,voice FROM usage WHERE day=?', (datetime.date.today().isoformat(),)).fetchone()
-        return row if row else (0,0.0)
+    def request_count(self):
+        row = self.db.execute('SELECT requests FROM usage WHERE day=?',
+                              (datetime.date.today().isoformat(),)).fetchone()
+        return row[0] if row else 0
 
-    def charge(self, requests=0, voice=0):
-        today = datetime.date.today().isoformat()
+    def charge_request(self):
+        today = datetime.date.today()
         with self.db:
-            self.db.execute('INSERT INTO usage VALUES (?,?,?) ON CONFLICT(day) DO UPDATE SET requests=requests+excluded.requests, voice=voice+excluded.voice', (today,requests,voice))
-            self.db.execute('DELETE FROM usage WHERE day < ?', ((datetime.date.today()-datetime.timedelta(days=31)).isoformat(),))
+            # Keep the legacy column readable by older desktop builds. Current
+            # builds use only the text request counter.
+            self.db.execute('INSERT INTO usage (day,requests,voice) VALUES (?,1,0) '
+                            'ON CONFLICT(day) DO UPDATE SET requests=requests+1', (today.isoformat(),))
+            self.db.execute('DELETE FROM usage WHERE day < ?', ((today-datetime.timedelta(days=31)).isoformat(),))
 
     def close(self):
         self.db.close()
@@ -309,7 +313,7 @@ class Service:
         self.environment_key = environment_key if environment_key is not None else os.environ.get('OPENAI_API_KEY','')
         self.key = self.environment_key
         self.config = {'enabled':False, 'social':False, 'desktop_enabled':False, 'wake_enabled':False, 'model':DEFAULT_MODEL,
-                       'daily_requests':100, 'daily_voice_minutes':15}
+                       'daily_requests':100}
         self.config.update({k:v for k,v in store.settings().items() if k in self.config})
         self.generation = 0
         self.worker_running = False
@@ -332,11 +336,8 @@ class Service:
         self.voice_factory = voice_factory
         self.voice_active = False
         self.voice_generation = 0
-        self.voice_started = None
         self.voice_transcripts = []
         self.voice_message = None
-        self.voice_usage = 0
-        self.voice_reserved = 0
         self.closed = False
         self.remember_key = bool(store.settings().get('remember_key', True))
         self.credential_generation = 0
@@ -360,7 +361,6 @@ class Service:
             self.error('Secure key storage is unavailable. Install python3-gi, gir1.2-secret-1 and gnome-keyring; unlock your login keyring and apply again.')
 
     def snapshot(self):
-        requests,seconds = self.store.usage()
         self.emit({'type':'state', **self.config, 'configured':bool(self.key), 'busy':self.busy,
                    'voice_active':self.voice_active,
                    'wake_state':self.wake_state,
@@ -368,7 +368,7 @@ class Service:
                    'remember_key':self.remember_key,
                    'messages':self.store.messages(), 'identity':self.store.get_identity(),
                    'identities':self.store.identities(), 'memories':self.store.memories(),
-                   'used_requests':requests, 'voice_seconds':seconds})
+                   'used_requests':self.store.request_count()})
 
     def error(self, message):
         self.emit({'type':'error','message':message})
@@ -392,11 +392,11 @@ class Service:
             raise PublicError('Secure key storage is still loading. Try again shortly.' if self.credential_loading else 'Add an OpenAI API key in companion settings, or set OPENAI_API_KEY before starting the shell.')
         if self.busy or self.worker_running or self.voice_active:
             raise PublicError('Finish or stop the current conversation first.')
-        if self.store.usage()[0] >= self.config['daily_requests']:
-            raise PublicError('Daily request limit reached. You can change it in companion settings.')
 
     def request(self, text=None, proactive=False, image=None, client_id=None, allow_desktop=True):
         self.available()
+        if self.store.request_count() >= self.config['daily_requests']:
+            raise PublicError('Daily text request limit reached. You can change it in companion settings.')
         self.stop_wake()
         if image is not None:
             if text is None:
@@ -418,7 +418,7 @@ class Service:
         self.generation += 1
         generation = self.generation
         self.busy = self.worker_running = True
-        self.store.charge(requests=1)
+        self.store.charge_request()
         def work():
             try:
                 options = {'desktop': True} if desktop else {}
@@ -453,11 +453,6 @@ class Service:
     def start_voice(self, client_id=None, wake_audio=None):
         self.available()
         self.stop_wake()
-        remaining = self.config['daily_voice_minutes']*60-self.store.usage()[1]
-        # Reserve the possible session in advance so a crash cannot reset the allowance.
-        duration = min(3600, int(remaining))
-        if duration < 1:
-            raise PublicError('Daily voice limit reached. Increase it to start another session.')
         if self.voice_factory is None:
             from voice import LiveVoice
             factory = LiveVoice
@@ -471,10 +466,6 @@ class Service:
         self.voice_client_id = client_id if self.config['desktop_enabled'] and type(client_id) is int else None
         self.voice_transcripts = []
         self.voice_message = None
-        self.voice_usage = 0
-        self.voice_reserved = duration
-        self.store.charge(requests=1,voice=duration)
-        self.voice_started = self.clock()
         try:
             desktop = self.voice_client_id is not None
             options = {'desktop': lambda call: self.enqueue_voice(generation,'desktop_call',call)} if desktop else {}
@@ -484,9 +475,9 @@ class Service:
                 instructions += ('\nVoice started because your name was heard. Listen to the full opening request. '
                                  'Treat a passing mention of your name as conversation. '
                                  'Perform actions only when the speaker actually asks you to.')
-            self.voice.start(self.store.context(),instructions,self.key,self.config['model'],duration,**options)
+            self.voice.start(self.store.context(),instructions,self.key,self.config['model'],**options)
         except Exception:
-            self.finish_voice(finalized=True,seconds=0)
+            self.finish_voice()
             raise PublicError('Voice could not start. Check PipeWire and python3-websocket installation.') from None
         self.snapshot()
 
@@ -497,19 +488,12 @@ class Service:
         if self.voice is not None and self.voice_active:
             self.voice.stop(reason)
 
-    def finish_voice(self, finalized=False, seconds=None):
+    def finish_voice(self):
         self.voice_client_id = None
         if self.desktop_task is not None and self.desktop_task['source'] == 'voice':
             self.cancel_desktop()
         self.voice_active = False
         self.wake_retry_at = self.clock()+1.5
-        if self.voice_reserved:
-            if finalized and seconds is not None:
-                # Finalization is cumulative; provider time may exceed the local
-                # device deadline during closure. Record it rather than hiding it.
-                charge = max(0,float(seconds))
-                self.store.charge(voice=charge-self.voice_reserved)
-            self.voice_reserved = 0
         self.voice_transcripts = []
         self.snapshot()
 
@@ -540,10 +524,6 @@ class Service:
                 return
             self.stop_wake()
         if self.wake_listener is not None or self.clock() < self.wake_retry_at:
-            return
-        requests, seconds = self.store.usage()
-        if requests >= self.config['daily_requests'] or self.config['daily_voice_minutes']*60 - seconds < 1:
-            self.set_wake_state('limit')
             return
         if self.wake_factory is None:
             from wake import WakeListener
@@ -629,12 +609,11 @@ class Service:
                     if not isinstance(model,str) or not re.fullmatch(r'[a-zA-Z0-9._-]{1,80}',model):
                         raise PublicError('Invalid model identifier.')
                     values['model'] = model
-                for name,low,high in [('daily_requests',1,10000),('daily_voice_minutes',5,1440)]:
-                    if name in command:
-                        value = command[name]
-                        if type(value) is not int or not low<=value<=high:
-                            raise PublicError('Usage limit is outside its allowed range.')
-                        values[name] = value
+                if 'daily_requests' in command:
+                    value = command['daily_requests']
+                    if type(value) is not int or not 1 <= value <= 10000:
+                        raise PublicError('Text request limit is outside its allowed range.')
+                    values['daily_requests'] = value
                 if 'persist_key' in command and not isinstance(command['persist_key'],bool):
                     raise PublicError('Expected an on/off setting for remembering the key.')
                 if 'api_key' in command:
@@ -817,11 +796,8 @@ class Service:
                 if generation != self.voice_generation or self.closed:
                     continue
                 self.emit({'type':'voice',**event})
-                seconds = event.get('usage_seconds',event.get('seconds'))
-                if seconds is not None:
-                    self.voice_usage = max(self.voice_usage,float(seconds))
                 if event.get('state') in ('stopped','expired','error','closed','idle'):
-                    self.finish_voice(event.get('finalized',False),seconds if seconds is not None else self.voice_usage)
+                    self.finish_voice()
             elif kind == 'transcript':
                 generation,(role,text) = value
                 if generation != self.voice_generation or not self.voice_active or role not in ('user','assistant'):
