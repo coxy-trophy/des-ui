@@ -278,6 +278,7 @@ pub struct Feed {
     pub song: Option<Song>,
     /// How long the screen has been recorded.
     pub recording: Option<Duration>,
+    pub hands: des_common::ipc::Hands,
     pub level: Option<(osd::Kind, u8)>,
     /// The notification coming in, and how far through its time it is (0 to 1).
     pub arriving: Option<(notify::Notice, f32)>,
@@ -341,6 +342,7 @@ pub enum Deed {
     Music(&'static str),
     OpenMusic,
     StopRecording,
+    ToggleHands,
     Note(u32, NoteDeed),
     /// The notification list.
     OpenNotes,
@@ -462,12 +464,22 @@ impl Island {
             self.close();
             self.hover_blocked = true;
         }
-        let mode = mode(facts, self.open);
+        let mode = if facts.recording && room.width() < 2.0 * REST_HEIGHT + CHIP_GAP {
+            if self.open == Some(Card::Recording) { Mode::RecordingOpen } else {
+                if self.open.is_some() { self.close(); }
+                Mode::Recording
+            }
+        } else {
+            mode(facts, self.open)
+        };
         let note = feed.note(mode);
         let card = Card::for_mode(mode, note);
         let secondary = secondary(facts, mode, room.width());
         let reserve = secondary.map_or(0.0, |(_, width)| width + CHIP_GAP);
-        let available = room.width() - reserve;
+        let hand_width = REST_HEIGHT + CHIP_GAP;
+        let hands = feed.hands != des_common::ipc::Hands::Off && room.width() - reserve >= REST_HEIGHT + hand_width;
+        let left_reserve = if hands { hand_width } else { 0.0 };
+        let available = room.width() - reserve - left_reserve;
         let compact = self.compact_width(ctx, mode, feed).max(REST_HEIGHT);
         let target = size_of(mode, compact).min(vec2(available, f32::INFINITY));
         let size = match (self.size, animate) {
@@ -493,11 +505,16 @@ impl Island {
             self.mode = Some(mode);
             ctx.request_repaint();
         }
-        let rect = Rect::from_min_size(pos2(room.center().x - (size.x + reserve) / 2.0, room.bottom() - size.y), size);
+        let left = room.center().x + (left_reserve - size.x - reserve) / 2.0;
+        let rect = Rect::from_min_size(pos2(left, room.bottom() - size.y), size);
         let chip = secondary.map(|(card, width)| {
             let at = pos2(rect.right() + CHIP_GAP, room.bottom() - REST_HEIGHT);
             (card, Rect::from_min_size(at, vec2(width, REST_HEIGHT)))
         });
+        let hand_chip = hands.then(|| Rect::from_min_size(
+            pos2(rect.left() - hand_width, room.bottom() - REST_HEIGHT),
+            Vec2::splat(REST_HEIGHT),
+        ));
         // How far the shape has arrived: content fades in as it does.
         let settled = (1.0 - (size - target).length() / 60.0).clamp(0.0, 1.0);
 
@@ -577,7 +594,12 @@ impl Island {
             self.open_now(activity, false);
             ctx.request_repaint();
         }
-        let in_island = |at| rect.contains(at) || chip.is_some_and(|(_, rect)| rect.contains(at));
+        if let Some(chip) = hand_chip && draw_hands(ctx, theme, feed.hands, chip) {
+            deed = Deed::ToggleHands;
+        }
+        let in_island = |at| rect.contains(at)
+            || chip.is_some_and(|(_, rect)| rect.contains(at))
+            || hand_chip.is_some_and(|rect| rect.contains(at));
         let pointer = ctx.input(|input| input.pointer.hover_pos());
         let on_main = pointer.is_some_and(|at| rect.contains(at));
         let on_it = pointer.is_some_and(in_island);
@@ -643,7 +665,7 @@ impl Island {
         // island, at the strip's height, whatever the island shows.
         let (camera, microphone) = feed.watching;
         if camera || microphone {
-            let at = pos2(rect.left() - 10.0, room.bottom() - REST_HEIGHT / 2.0);
+            let at = pos2(hand_chip.map_or(rect, |chip| chip).left() - 10.0, room.bottom() - REST_HEIGHT / 2.0);
             if at.x - 4.0 >= room.left() {
                 let painter = ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("status-island-watching")));
                 painter.circle_filled(at, 4.0, if camera { GREEN } else { ORANGE });
@@ -687,6 +709,28 @@ impl Island {
             }),
         }
     }
+}
+
+fn draw_hands(ctx: &egui::Context, theme: &Theme, state: des_common::ipc::Hands, rect: Rect) -> bool {
+    use des_common::ipc::Hands;
+    let (text, label, colour) = match state {
+        Hands::Off => return false,
+        Hands::Watching => ("CAM", "Camera on for hand control. Turn off hand control", GREEN),
+        Hands::Following => ("HAND", "Hand control is tracking. Turn off hand control", GREEN),
+        Hands::Failed => ("HAND", "Hand control stopped. Retry", ui::CAUTION),
+    };
+    egui::Area::new(Id::new("status-island-hands"))
+        .order(Order::Foreground)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let response = ui.allocate_rect(rect, Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+            let fill = if response.hovered() { theme.tint() } else { ui::GROUND };
+            ui.painter().rect(rect, REST_HEIGHT / 2.0, fill, Stroke::new(1.0_f32, colour.gamma_multiply(0.65)), StrokeKind::Inside);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, ui::mono(10.0), colour);
+            response.on_hover_text(label).clicked()
+        }).inner
 }
 
 fn apps_text(count: usize) -> String {
@@ -1135,6 +1179,7 @@ mod tests {
             apps: Some(1),
             song: None,
             recording: None,
+            hands: des_common::ipc::Hands::Off,
             level: None,
             arriving: None,
             waiting: 0,
@@ -1239,7 +1284,7 @@ mod tests {
             let mut notice = notify::Notice::sample("Mail", "New message", "");
             notice.urgent = urgent;
             Feed {
-                holder: "TEST".into(), apps: None, song: None, recording: None, level: None,
+                holder: "TEST".into(), apps: None, song: None, recording: None, hands: des_common::ipc::Hands::Off, level: None,
                 arriving: Some((notice, 0.0)), waiting: 1, newest: None, selected_notice: None, private: false,
                 blip: None, task: None, watching: (false, false),
             }
@@ -1272,6 +1317,28 @@ mod tests {
         assert_eq!(secondary(facts, Mode::MusicOpen, 90.0), None);
         assert_eq!(secondary(facts, Mode::RecordingOpen, 500.0), Some((Card::Music, REST_HEIGHT)));
         assert_eq!(secondary(facts, Mode::RecordingOpen, 150.0), None);
+    }
+
+    #[test]
+    fn hand_control_has_an_action_in_the_island_and_recording_stays_reachable() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx, None, None);
+        let mut island = Island::default();
+        let mut feed = example_feed();
+        feed.hands = des_common::ipc::Hands::Following;
+        feed.song = Some(example_song());
+        feed.recording = Some(Duration::from_secs(65));
+        frame(&mut island, &ctx, &feed, 500.0, vec![]);
+        let (main, _, output) = frame(&mut island, &ctx, &feed, 500.0, vec![]);
+        let hand = painted_text(&output).find(|(text, _)| *text == "HAND").unwrap().1;
+        assert!(hand.x < main.left());
+        assert!(painted_text(&output).any(|(text, at)| text == "REC 01:05" && at.x > main.right()));
+        frame(&mut island, &ctx, &feed, 500.0, vec![egui::Event::PointerMoved(hand)]);
+        frame(&mut island, &ctx, &feed, 500.0, vec![pointer_button(hand, true)]);
+        let (_, action, _) = frame(&mut island, &ctx, &feed, 500.0, vec![pointer_button(hand, false)]);
+        assert_eq!(action, Deed::ToggleHands);
+        frame(&mut island, &ctx, &feed, 80.0, vec![]);
+        assert_eq!(island.mode, Some(Mode::Recording));
     }
 
     #[test]

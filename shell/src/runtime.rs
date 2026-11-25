@@ -1195,6 +1195,7 @@ impl App {
             apps: state.map(|state| state.app_count()),
             song,
             recording: self.capture.recording.map(|since| since.elapsed()),
+            hands: self.desktop.as_ref().map_or(des_common::ipc::Hands::Off, |desktop| desktop.hands),
             level,
             arriving,
             waiting,
@@ -1220,6 +1221,7 @@ impl App {
             island::Deed::Music(word) => { self.music.command(word); None }
             island::Deed::OpenMusic => { self.island.close(); if !self.music.open { self.toggle_music(); } None }
             island::Deed::StopRecording => { self.toggle_recording(); None }
+            island::Deed::ToggleHands => { self.send(Command::ToggleHands); None }
             island::Deed::OpenNotes => { self.island.close(); if !self.notices.open { self.toggle_notices(); } None }
             island::Deed::Holding(id) => {
                 let frame = std::time::Duration::from_secs_f32(ctx.input(|input| input.unstable_dt).clamp(0.0, 0.25));

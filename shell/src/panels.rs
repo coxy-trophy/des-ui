@@ -897,11 +897,11 @@ pub fn status(
             des_common::ipc::Hands::Following => Some(("CAMERA ON · HAND", theme.main, "The camera is on, and your hand moves the pointer. Click to turn it off.")),
             des_common::ipc::Hands::Failed => Some(("HAND CONTROL STOPPED", ui::CAUTION, "Hand control could not go on: is the camera there, and free? Click to try again.")),
         };
-        if let Some((text, ink, hint)) = hand {
+        if !status_island && let Some((text, ink, hint)) = hand {
             let label = crate::shortcuts::hint(ui.ctx(), hint, "desktop.hands");
             clicks.hands = strip_pill(ui, &[Piece::Text(format!("● {text}"), ink)], ink, ui::PANEL, &label).clicked();
         }
-        if let Some(running) = recording {
+        if !status_island && let Some(running) = recording {
             // The one thing here that is happening to the user, so it is the one in colour.
             let seconds = running.as_secs();
             let pieces = [Piece::Text(format!("● REC {:02}:{:02}", seconds / 60, seconds % 60), ui::CAUTION), Piece::Text("· STOP".into(), ui::CAUTION.gamma_multiply(0.75))];
