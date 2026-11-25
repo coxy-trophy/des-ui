@@ -227,6 +227,7 @@ class _Session:
     transcript_at: float = float('-inf')
     desktop_call_id: str = ''
     desktop_seen: set = field(default_factory=set)
+    level_at: float = float('-inf')
 
 
 class LiveVoice:
@@ -249,6 +250,7 @@ class LiveVoice:
                          'speaking' if session.speaking else
                          'listening' if session.ready else 'connecting'),
                          muted=session.muted, kept=session.kept, finalized=session.finalized, replaying=session.replaying,
+                         working=bool(session.pending_responses),
                          reason=session.reason, message=session.message, usage_seconds=session.usage,
                          backend_usage=dict(session.backend_usage))
         try: self.notifications.put_nowait(('event', session, event))
@@ -474,6 +476,20 @@ class LiveVoice:
                 session.speaking = False
                 self._event(session)
 
+    def _level(self, session, samples, source):
+        now = self.clock()
+        if now - session.level_at < .065:
+            return
+        session.level_at = now
+        # A coarsely sampled RMS meter is enough for the local panel. No audio
+        # or transcript data travels through this event.
+        power = sum(value * value for value in samples[::4]) / max(1, (len(samples) + 3) // 4)
+        level = min(100, round(math.sqrt(power) * 100 / 10000))
+        try:
+            self.notifications.put_nowait(('event', session, dict(type='voice_level', source=source, level=level)))
+        except queue.Full:
+            pass
+
     def _capture(self, session, chunk):
         try:
             with session.lock:
@@ -486,6 +502,8 @@ class LiveVoice:
                 if len(chunk) > 4800: raise ValueError('oversized capture')
                 samples = array.array('h', chunk)
                 if sys.byteorder != 'little': samples.byteswap()
+                if not session.speaking:
+                    self._level(session, samples, 'input')
                 if any(abs(sample) > 600 for sample in samples):
                     session.last_activity = self.clock()
                     session.speech_at = session.last_activity
@@ -604,6 +622,7 @@ class LiveVoice:
                 self._finish(session)
                 return
             if kind == 'response.event':
+                was_working = bool(session.pending_responses)
                 nested = event.get('event', {})
                 response = nested.get('response', {})
                 response_id = response.get('id')
@@ -624,6 +643,8 @@ class LiveVoice:
                             value = usage.get(key)
                             if isinstance(value, int) and value >= 0:
                                 session.backend_usage[key] = session.backend_usage.get(key, 0) + value
+                if session.ready and not session.closing and bool(session.pending_responses) != was_working:
+                    self._event(session)
             if session.closing: return
             if kind == 'response.event' and nested.get('type') == 'response.output_item.done':
                 self._desktop_tool_call(session, nested.get('item'))
@@ -667,7 +688,12 @@ class LiveVoice:
                 session.audio.play(pcm)
                 if not session.speaking:
                     session.speaking = True
+                    session.level_at = float('-inf')
                     self._event(session)
+                if now - session.level_at >= .065:
+                    samples = array.array('h', pcm)
+                    if sys.byteorder != 'little': samples.byteswap()
+                    self._level(session, samples, 'output')
             elif kind in ('session.input_transcript.delta', 'session.output_transcript.delta') and session.ready:
                 delta = event.get('delta')
                 if not isinstance(delta, str) or len(delta)>16000:

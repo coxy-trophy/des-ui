@@ -98,10 +98,30 @@ class VoiceTests(unittest.TestCase):
     def test_speaking_tracks_output_playback_and_drains_without_session_stop(self):
         self.ready()
         self.socket.event('session.output_audio.delta', delta=base64.b64encode(b'\x00\x00'*24000).decode())
-        until(lambda: any(e['state'] == 'speaking' for e in self.events))
+        until(lambda: any(e.get('state') == 'speaking' for e in self.events))
         self.now += 1.1
-        until(lambda: self.events and self.events[-1]['state'] == 'listening')
+        until(lambda: next((e.get('state') for e in reversed(self.events) if e['type'] == 'voice'), None) == 'listening')
         self.assertFalse(self.audio[0].stopped)
+
+    def test_meter_emits_bounded_levels_for_the_current_audio_source(self):
+        self.ready()
+        self.audio[0].capture(b'\x88\x13' * 240)
+        self.audio[0].capture(b'\xff\x7f' * 240)
+        until(lambda: any(e['type'] == 'voice_level' for e in self.events))
+        self.assertEqual([e for e in self.events if e['type'] == 'voice_level'], [
+            {'type': 'voice_level', 'source': 'input', 'level': 50},
+        ])
+
+        self.voice.mute(True)
+        self.now += .1
+        self.audio[0].capture(b'\xff\x7f' * 240)
+        self.socket.event('session.output_audio.delta', delta=base64.b64encode(b'\xff\x7f' * 2400).decode())
+        until(lambda: any(e.get('source') == 'output' for e in self.events))
+        self.assertEqual([e for e in self.events if e['type'] == 'voice_level'], [
+            {'type': 'voice_level', 'source': 'input', 'level': 50},
+            {'type': 'voice_level', 'source': 'output', 'level': 100},
+        ])
+        self.assertTrue(self.audio[0].muted)
 
     def test_explicit_screen_shares_only_with_responses_backend(self):
         self.ready()
@@ -134,7 +154,7 @@ class VoiceTests(unittest.TestCase):
         self.ready()
         self.socket.event('session.output_audio.delta', delta='')
         time.sleep(.1)
-        self.assertFalse(any(e['state'] == 'speaking' for e in self.events))
+        self.assertFalse(any(e.get('state') == 'speaking' for e in self.events))
 
     def test_waits_for_ack_and_sends_documented_configuration(self):
         self.start()

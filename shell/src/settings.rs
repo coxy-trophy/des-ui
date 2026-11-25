@@ -30,7 +30,6 @@ pub enum Change {
     Theme(String),
     Accent(Option<[u8; 3]>),
     FontSize(f32),
-    GlobeRotation(bool),
     Lookups(bool),
     /// `None` goes back to guessing from the machine's address.
     Location(Option<Place>),
@@ -103,7 +102,7 @@ enum Section {
     Shortcuts,
     Companion,
     Pointer,
-    Globe,
+    Location,
     Sound,
     Notifications,
     Screensaver,
@@ -127,7 +126,7 @@ const SECTIONS: [(Section, &str); 20] = [
     (Section::Shortcuts, "SHORTCUTS"),
     (Section::Companion, "COMPANION"),
     (Section::Pointer, "MOUSE & TOUCHPAD"),
-    (Section::Globe, "GLOBE"),
+    (Section::Location, "LOCATION"),
     (Section::Sound, "SOUND & SCREEN"),
     (Section::Notifications, "NOTIFICATIONS"),
     (Section::Screensaver, "SCREENSAVER"),
@@ -159,7 +158,7 @@ const SETTINGS_CATALOG: [SectionInfo; 20] = [
     SectionInfo { section: Section::Frame, group: SettingsGroup::Desktop, title: "Desktop & panels", summary: "Panel visibility, application shelf and pet", keywords: "frame dock sidebar sidebars taskbar apps minimized collapsed animal companion pet" },
     SectionInfo { section: Section::Terminal, group: SettingsGroup::Desktop, title: "Terminal", summary: "Font, text size, cursor and scrollback", keywords: "console shell typeface line height copy select clipboard blink" },
     SectionInfo { section: Section::Screensaver, group: SettingsGroup::Desktop, title: "Screensaver", summary: "The scene shown after the desktop locks itself", keywords: "screensaver screen saver idle scene preview animation" },
-    SectionInfo { section: Section::Globe, group: SettingsGroup::Desktop, title: "World view", summary: "Globe rotation and your location", keywords: "globe map earth latitude longitude geolocation lookup" },
+    SectionInfo { section: Section::Location, group: SettingsGroup::Desktop, title: "Location", summary: "Manual location and online lookup", keywords: "globe map earth latitude longitude geolocation lookup" },
     SectionInfo { section: Section::Companion, group: SettingsGroup::Desktop, title: "AI companion", summary: "Chat, voice, connection and private memory", keywords: "cursor companion assistant api key model identity social quiet microphone speech" },
     SectionInfo { section: Section::Displays, group: SettingsGroup::Hardware, title: "Displays", summary: "Brightness, resolution, scaling and monitor arrangement", keywords: "screen monitor display resolution scaling scale refresh rate rotation orientation brightness backlight dim" },
     SectionInfo { section: Section::Sound, group: SettingsGroup::Hardware, title: "Sound", summary: "Speakers, microphones and what is playing", keywords: "audio volume speaker headphones microphone mute output input applications" },
@@ -243,8 +242,7 @@ const SETTING_INDEX: &[SettingEntry] = &[
     entry(Section::Frame, "Panels", "Which parts of the frame are open"),
     entry(Section::Screensaver, "Screensaver scene", "Which scene shows after the session locks"),
     entry(Section::Screensaver, "Preview screensaver", "See the chosen scene now"),
-    entry(Section::Globe, "Globe rotation", "The globe turns by itself"),
-    entry(Section::Globe, "Location", "Where you are on the globe"),
+    entry(Section::Location, "Location", "Your current location"),
     entry(Section::Displays, "Brightness", "The built-in screen; the brightness keys do the same"),
     entry(Section::Displays, "Resolution", "Size and refresh rate of each monitor"),
     entry(Section::Displays, "Scale", "How large everything is drawn"),
@@ -571,7 +569,7 @@ impl Settings {
                                     };
                                 }
                             },
-                            Section::Globe => settings.globe(ui, theme, config, geo, &mut changes),
+                            Section::Location => settings.location(ui, theme, config, geo, &mut changes),
                             Section::Sound => settings.sound(ui, theme),
                             Section::Notifications => settings.notifications(ui, theme, config, &mut changes),
                             Section::Screensaver => settings.screensaver(ui, theme, config, input, &mut changes),
@@ -1214,7 +1212,7 @@ impl Settings {
         heading(ui, "PANELS", "Which parts of the frame are open. The choice is kept for next time.");
         for (panel, open, name, what) in [
             (Panel::Left, panels.left, "Left column", "Clock, system, processor, memory, processes"),
-            (Panel::Right, panels.right, "Right column", "Network, globe, displays, controls, keys"),
+            (Panel::Right, panels.right, "Right column", "Network, Des, displays, controls, keys"),
             (Panel::Bottom, panels.bottom, "File browser", "The folder the terminal is in"),
         ] {
             if switch_row(ui, theme, name, what, open) {
@@ -1474,16 +1472,13 @@ impl Settings {
         });
     }
 
-    fn globe(&mut self, ui: &mut Ui, theme: &Theme, config: &Config, geo: &Snapshot, changes: &mut Vec<Change>) {
-        heading(ui, "GLOBE", "");
-        if switch_row(ui, theme, "Rotation", "Off holds the globe still on your side of the world, and saves power", config.globe_rotation) {
-            changes.push(Change::GlobeRotation(!config.globe_rotation));
-        }
+    fn location(&mut self, ui: &mut Ui, theme: &Theme, config: &Config, geo: &Snapshot, changes: &mut Vec<Change>) {
+        heading(ui, "LOCATION", "");
         if switch_row(
             ui,
             theme,
             "Look up places online",
-            "Asks get.geojs.io where addresses are. It learns which public addresses this machine connects to",
+            "Uses get.geojs.io to estimate your location from this machine's public address",
             config.lookups,
         ) {
             changes.push(Change::Lookups(!config.lookups));
@@ -1524,10 +1519,10 @@ impl Settings {
             ui::text(ui, "That is not a position: latitude is -90 to 90, longitude -180 to 180.", ui::mono(12.0), ui::CAUTION);
         } else {
             let now = match (&geo.home, geo.home_is_set) {
-                (Some(home), true) => format!("Shown at {}, as you set it.", home.label),
-                (Some(home), false) => format!("Shown at {}, guessed from your address.", home.label),
-                (None, _) if !config.lookups => "Not shown: lookups are off and no position is set.".to_string(),
-                (None, _) => "Not known yet.".to_string(),
+                (Some(home), true) => format!("Manual location: {}.", home.label),
+                (Some(home), false) => format!("Estimated location: {}.", home.label),
+                (None, _) if !config.lookups => "Online lookup is off. You can set a location above.".to_string(),
+                (None, _) => "Waiting for a location estimate.".to_string(),
             };
             note(ui, &now);
         }

@@ -51,7 +51,6 @@ impl eframe::App for App {
         }).or_else(|| (self.remote.state() == Some(remote::State::Unsupported)).then(|| sysmon::Following {
             name: "SSH".into(), live: false, word: remote::State::Unsupported.word(),
         }));
-        self.geo.set_remote_connections(view.as_ref().map(|view| view.connections.clone()));
         self.mon.set_remote(following, view.as_ref());
         // Threshold crossings the sampler noticed: heat, a full disk, memory, a failed unit.
         for alert in self.mon.take_alerts() {
@@ -99,7 +98,6 @@ impl eframe::App for App {
             }
             if std::mem::take(&mut desktop.dock_requested) { apps_requested=Some(0); }
             if std::mem::take(&mut desktop.launcher_requested) && !self.launcher.open {
-                self.world.expanded = false;
                 self.connect.expanded = false;
                 self.settings.open = false; self.files_browser = None;
                 self.music.open = false;
@@ -402,7 +400,6 @@ impl eframe::App for App {
         let events = self.take_shortcuts(ctx);
         let mut reference_input = shortcuts::take_modal_input(ctx, self.shortcut_reference.open || self.companion.open);
         if self.launcher.open || self.settings.open || self.music.open || self.notices.open || self.power_menu.open || self.calculator.open {
-            self.world.expanded = false;
             self.connect.expanded = false;
             self.files_browser = None;
         }
@@ -412,8 +409,7 @@ impl eframe::App for App {
         // The compositor decides which panels are open; alone, the shell does.
         let open = state.as_ref().map_or(self.local_panels, |state| state.panels);
         let places = self.geo.snapshot();
-        let rotating = self.config.globe_rotation && animate;
-        self.world.tick(self.started.elapsed().as_secs_f64(), rotating, places.home.as_ref());
+        let voice_allowed = !self.lock.locked && !self.lock.preparing() && !self.polkit.active() && !self.capture.marking();
         let overlay = if self.launcher.open {
             Some("LAUNCHER")
         } else if self.settings.open {
@@ -430,8 +426,6 @@ impl eframe::App for App {
             Some("FILES")
         } else if self.connect.expanded {
             Some("DEVICE MIRROR")
-        } else if self.world.expanded {
-            Some("WORLD VIEW")
         } else {
             None
         };
@@ -532,7 +526,7 @@ impl eframe::App for App {
                             scratch_keys |= self.connect.has_keyboard();
                             if !expanded && self.connect.expanded {
                                 self.files_browser=None;self.settings.open=false;self.launcher.open=false;
-                                self.music.open=false;self.notices.open=false;self.power_menu.open=false;self.calculator.open=false;self.world.expanded=false;
+                                self.music.open=false;self.notices.open=false;self.power_menu.open=false;self.calculator.open=false;
                                 self.send(Command::Terminal);
                             }
                             return false;
@@ -540,7 +534,6 @@ impl eframe::App for App {
                         // The status island shows what plays: the panel's player only when it is off.
                         let music_height = if self.config.status_island { 0.0 } else { self.music.preferred_panel_height() };
                         let music = &mut self.music;
-                        let world_was_open = self.world.expanded;
                         let mut wanted = false;
                         let readings = quick::Readings {
                             volume: self.mon.volume(),
@@ -553,20 +546,11 @@ impl eframe::App for App {
                         };
                         let quick_card = &mut self.quick;
                         let mut asked = Vec::new();
-                        let choose_network = panels::right(ui, &theme, &self.mon, state.as_ref(), &mut self.world, rotating, &places, &self.widgets, music_height,
+                        let choose_network = panels::right(ui, &theme, &self.mon, state.as_ref(), &mut self.companion, animate, voice_allowed, &self.widgets, music_height,
                             |ui, room| { asked = quick_card.panel_card(ui, &theme, &readings, room); },
                             |ui| { wanted = music.panel(ui, &theme); });
                         panel_actions = asked;
                         if choose_network { panel_actions.push(quick::Action::Settings); open_network = true; }
-                        if !world_was_open && self.world.expanded {
-                            self.files_browser = None;
-                            self.settings.open = false; self.files_browser = None;
-                            self.launcher.open = false;
-                            self.music.open = false;
-                            self.notices.open = false;
-                            self.power_menu.open = false; self.calculator.open = false;
-                            self.send(Command::Terminal);
-                        }
                         wanted
                     })
                     .then(|| self.toggle_music());
@@ -758,13 +742,6 @@ impl eframe::App for App {
 
                 if self.connect.expanded {
                     region(ui, mine, vec2(24.0, 18.0), Layout::top_down(Align::Min), |ui| self.connect.expanded_view(ui, &theme));
-                    return;
-                }
-
-                if self.world.expanded {
-                    region(ui, mine, vec2(24.0, 18.0), Layout::top_down(Align::Min), |ui| {
-                        self.world.workspace(ui, &theme, &places, rotating, self.config.lookups);
-                    });
                     return;
                 }
 
@@ -1002,19 +979,12 @@ impl eframe::App for App {
         // A reference modal owns the entire display, including pointer input,
         // while applications beneath it retain their workspace/process state.
         let companion_suppressed=self.lock.locked || self.polkit.active() || self.capture.marking() || self.capture.recording.is_some() || self.notices.quiet || self.shortcut_reference.open || self.quick.open || self.scratchpad.visible() || self.launcher.open || self.settings.open || self.music.open || self.notices.open || self.power_menu.open || (ctx.dragged_id().is_some() || ctx.input(|i|!i.focused)) || self.desktop.as_ref().is_some_and(|d|!d.connected() || d.state.focus.is_some() || d.state.covering().is_some() || d.overview.is_some());
-        let _companion_bubble=self.companion.social_tick(ctx,companion_suppressed,&theme,animate);
-        let voice_allowed=!self.lock.locked && !self.polkit.active() && !self.capture.marking();
-        let wake_allowed = voice_allowed && !self.lock.preparing()
+        self.companion.background_tick(ctx, companion_suppressed);
+        let wake_allowed = voice_allowed
             && self.capture.recording.is_none()
             && self.desktop.as_ref().is_some_and(|desktop| desktop.connected()
                 && !desktop.locked && !desktop.saver_active && !desktop.lock_requested && !desktop.idle_lock_requested);
-        self.companion.sync_wake(ctx, wake_allowed);
-        if let Some(pointer)=self.desktop.as_mut().and_then(|d|d.companion_pointer.take()) {self.companion.set_voice_pointer(pointer);}
-        let voice_caption=if voice_allowed {self.companion.voice_bubble(ctx,&theme,animate)}else{None};
-        for command in self.companion.cursor_commands(voice_caption,voice_allowed,Instant::now()) {
-            if let Command::CompanionBubble(area) = &command { self.bubble_area = *area; }
-            self.send(command);
-        }
+        self.companion.sync_wake(wake_allowed);
         if std::mem::take(&mut self.companion.settings_requested) {
             self.settings.open_at(&self.config, "companion");
             self.send(Command::Terminal);
@@ -1050,7 +1020,7 @@ impl eframe::App for App {
         }
         // The rounded surfaces among what is lifted above the applications: the
         // compositor shows applications past their corners (material::rounded_shapes).
-        let lifted: Vec<egui::Rect> = [self.toast_area.flatten(), self.overlay_area.flatten(), self.dock_area.flatten(), self.bubble_area]
+        let lifted: Vec<egui::Rect> = [self.toast_area.flatten(), self.overlay_area.flatten(), self.dock_area.flatten()]
             .into_iter().flatten()
             .map(|(x, y, w, h)| egui::Rect::from_min_size(egui::pos2(x as f32, y as f32), egui::vec2(w as f32, h as f32)))
             .collect();
@@ -1062,9 +1032,7 @@ impl eframe::App for App {
         // Last, so that it is above everything else.
         self.polkit.show(ctx, &theme, false);
 
-        // The globe turns continuously; without it, the clock sets the pace.
-        let pace = if self.world.turning(rotating) { 66 } else { 500 };
-        ctx.request_repaint_after(Duration::from_millis(pace));
+        ctx.request_repaint_after(Duration::from_millis(500));
         self.checkpoint_live_terminals();
         if self.desktop.as_ref().is_some_and(|desktop| desktop.connected()) { self.readiness.notify(); }
     }

@@ -530,23 +530,13 @@ this feature cannot be converted; save their work before the first desktop updat
       available for another restart, with a visible recovery warning.
 
 
-## Interactive World View
+## Des voice panel
 
-- [ ] Drag the compact globe horizontally and vertically; rotation follows the
-      pointer, stops on release, and HOME returns to the local marker.
-- [ ] Scroll over the sphere to zoom; scroll over a different panel without moving
-      the camera. Check trackpad and touch input on the actual desktop.
-- [ ] Hover/click near-side markers: names/coordinates and highlighted arcs; no
-      selection of markers behind the planet.
-- [ ] EXPAND brings the workspace forward with search focused. Type a destination,
-      clear search, select a row, and close with CLOSE/Escape. Existing terminals
-      and running commands remain available. Check switching to Settings/Launcher.
-- [ ] Test narrow workspace, split application layout, theme/accent changes and
-      long destination names; controls remain visible and results scroll.
-- [ ] Disable animation/rotation, lock/unlock, pause/resume, turn location lookup
-      off, and disconnect a selected destination. No idle animated repaint while
-      motion is disabled; disconnected selection is labelled no longer current.
-
+- [ ] With a real microphone and voice provider, open the right System panel and
+      start a call with Talk. Check the listening and speaking pulse.
+- [ ] Click Mute, Unmute and Stop. Verify that the microphone follows the controls,
+      especially when Des is still speaking. Check that the transcript is in Chat.
+- [ ] Enable Reduce motion and check that the visual stays still while status updates.
 
 ## Application launcher grid
 

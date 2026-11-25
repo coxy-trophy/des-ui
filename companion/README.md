@@ -1,4 +1,4 @@
-# Cursor companion
+# Des companion
 
 Configure the companion in **Settings → Companion**. Select the bottom panel’s Chat tab with **Super+J** (desktop) / **Ctrl+Shift+J** (shell), or switch between Files and Chat using its tabs. For direct voice summon use **Super+Ctrl+J** (desktop) / **Ctrl+Shift+U** (shell). All mappings are configurable in Keyboard settings. Enter your OpenAI API key in Settings, apply setup, and enable the companion. With Remember API key securely enabled, the key is stored in the system Secret Service and restored automatically after shell restart. It is never written into ordinary settings or the journal. A locked login keyring may need unlocking. Alternatively, inherit `OPENAI_API_KEY` when starting the shell. Do not paste credentials into the conversation.
 
@@ -10,11 +10,11 @@ Turn on **Allow desktop actions** in Companion Settings to open installed apps, 
 
 **Attach screen** captures the focused display for preview. The capture is resized and kept in memory. It is sent only when you send the Chat message or explicitly choose **Share with voice**. Attachments and terminal explanations are for conversation. After sharing a screen in voice, restart voice before asking for desktop actions again.
 
-Chat supports multiline messages (Shift+Enter inserts a line), copying replies, and stopping a pending reply. The cursor-side voice card shows connection, listening, mute and speaking while allowing pointer input to pass through.
+Chat supports multiline messages (Shift+Enter inserts a line), copying replies, and stopping a pending reply. The Des card on the right panel’s **System** tab shows voice status and a particle shell. Voice transcripts appear in the bottom Chat.
 
 At desktop startup a short-lived helper checks the name-listening and social opt-ins. The full companion worker starts for an active opt-in, or on demand for Settings, Chat, voice or the quiet shortcut.
 
-Use **Start / resume voice** to connect and listen. Manually opened voice stays open until you stop it or the provider or connection ends the session. Voice opened by name returns to local listening after silence. **Keep talking** keeps the current connection open. **Mute** stops capture for the current voice session and **Stop** closes that session. Conversation context survives a new connection.
+Use **Talk** on the Des card to connect and listen. Manually opened voice stays open until you stop it or the provider or connection ends the session. Voice opened by name returns to local listening after silence. **Keep talking** keeps the current connection open. **Mute** stops capture for the current voice session and **Stop** closes that session. Conversation context survives a new connection.
 
 Voice requires Python3, `websocket-client` (`python3-websocket` on Debian/Ubuntu), and PipeWire's `pw-record` / `pw-play`. Text uses Python's standard library. Audio uses the default PipeWire input and output at 24 kHz for manual voice and 16 kHz for voice opened by name. Choose devices in the desktop Sound controls. Raw audio stays in memory. Linux audio helpers exit with the worker.
 
@@ -34,4 +34,4 @@ Official references (checked 2026-10-23):
 
 Connection recovery: voice now reports safe authentication/access, handshake, timeout, dependency, DNS and TLS errors. Reconnect clears stale listening state. The handshake has a ten-second timeout. Account access and live voice still require a real test.
 
-Speaking indication: voice is independent of text Chat. Actual queued output PCM controls a restrained solid-cursor pulse and a pointer-transparent thought caption; reduced motion removes the pulse. Keep is Super+Shift+J; Stop, mute and Quiet retain configurable mappings in Settings. The caption currently uses the primary display; cursor pulsing supports all outputs.
+The particle shell reacts to the microphone while Des is listening and to playback while Des is speaking. It stays still when idle or when Reduce motion is enabled. The shortcuts for **Keep**, **Mute**, **Stop** and **Quiet** remain configurable in Settings.

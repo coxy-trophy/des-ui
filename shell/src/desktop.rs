@@ -44,7 +44,6 @@ pub struct Desktop {
     pub companion_blur_requested: bool,
     /// A click landed outside the status island, somewhere the shell cannot see.
     pub island_away: bool,
-    pub companion_pointer: Option<(i32, i32, usize)>,
     /// Pending fixed companion controls, drained by the runtime each frame.
     pub companion_controls: Vec<des_common::ipc::CompanionAction>,
     /// Likewise for the music shortcut.
@@ -114,7 +113,6 @@ impl Desktop {
             companion_voice_requested: false,
             companion_blur_requested: false,
             island_away: false,
-            companion_pointer: None,
             companion_controls: Vec::new(),
             music_requested: false,
             notifications_requested: false,
@@ -149,7 +147,6 @@ impl Desktop {
                     self.heard = false;
                     self.overview = None;
                     self.window_shelf = false;
-                    self.companion_pointer = None;
                     self.idle_lock_requested = false;
                     self.saver_active = false;
                     continue;
@@ -175,7 +172,7 @@ impl Desktop {
                 Event::VoiceCompanion => self.companion_voice_requested = true,
                 Event::CompanionBlur => self.companion_blur_requested = true,
                 Event::IslandAway => self.island_away = true,
-                Event::CompanionPointer { x, y, screen } => self.companion_pointer = Some((x, y, screen)),
+                Event::CompanionPointer { .. } => {},
                 Event::CompanionControl(action) => {
                     if self.companion_controls.len() < 16 { self.companion_controls.push(action); }
                 }
@@ -195,9 +192,7 @@ impl Desktop {
                 Event::Saver(active) => self.saver_active = active,
                 Event::Locked(locked) => {
                     self.locked = locked;
-                    if locked {
-                        self.companion_pointer = None;
-                    } else {
+                    if !locked {
                         self.saver_active = false;
                     }
                 }
