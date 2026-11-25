@@ -101,6 +101,18 @@ fn client_fullscreen(fullscreen: bool, slots: usize, area: Rectangle<i32, Logica
     fullscreen && slots <= 1 && area == display
 }
 
+/// Extended displays have only wallpaper around the workspace.
+fn extended_workspace(display: Rectangle<i32, Logical>, fullscreen: bool) -> Rectangle<i32, Logical> {
+    if fullscreen {
+        return display;
+    }
+    let gap = (des_common::frame::GAP as i32).min(display.size.w.min(display.size.h) / 8);
+    Rectangle::new(
+        (display.loc.x + gap, display.loc.y + gap).into(),
+        (display.size.w - 2 * gap, display.size.h - 2 * gap).into(),
+    )
+}
+
 fn is_toplevel(window: &Window, surface: &WlSurface) -> bool {
     window.wl_surface().as_deref() == Some(surface)
 }
@@ -460,18 +472,17 @@ impl DesComp {
         self.focus_screen = screen;
     }
 
-    /// The area applications occupy on a display: the workspace inside the frame on the
-    /// main display, everything on the others, and everything anywhere in full screen.
+    /// The area applications occupy inside the frame on the primary display or
+    /// inside the wallpaper margin on extended displays. Fullscreen uses the output.
     /// Bars and other layer surfaces that reserve an edge keep applications clear of it.
     pub(crate) fn workspace_of(&self, screen: usize) -> Rectangle<i32, Logical> {
         let rect = self.screens.get(screen).or(self.screens.first()).copied().unwrap_or_default();
-        if screen != 0 {
-            return rect;
-        }
         // The terminal lives inside the frame, so full screen needs an application in
         // the main slot: beside the terminal, an application stays in the workspace.
-        let covered = self.in_place(screen, Place::Main).is_some();
-        let area = if self.mode(screen).fullscreen && covered {
+        let fullscreen = self.mode(screen).fullscreen;
+        let area = if screen != 0 {
+            extended_workspace(rect, fullscreen)
+        } else if fullscreen && self.in_place(screen, Place::Main).is_some() {
             rect
         } else {
             to_rectangle(
@@ -490,21 +501,6 @@ impl DesComp {
         };
         // No holes between the windows in view, and the keyboard on a slot in use.
         for screen in 0..self.modes.len() {
-            if screen != 0 {
-                // Keep one visible application, including when restoring an old split.
-                let active = self.focused_on(screen).or_else(|| {
-                    self.apps.iter().position(|app| app.screen == screen
-                        && app.place.slot().is_some() && !app.pinned && app.dialog_of.is_none())
-                });
-                for (index, app) in self.apps.iter_mut().enumerate() {
-                    if app.screen == screen && app.place.slot().is_some() && !app.pinned && app.dialog_of.is_none() {
-                        app.place = if active == Some(index) { Place::Main } else { Place::Hidden };
-                    }
-                }
-                self.modes[screen].focus_slot = 0;
-                self.modes[screen].layout = LayoutKind::Single;
-                continue;
-            }
             self.close_gaps(screen);
             let slot = self.modes[screen].focus_slot;
             if slot > 0 && self.in_place(screen, Place::of_slot(slot)).is_none() {
@@ -572,7 +568,7 @@ impl DesComp {
             let area = place.slot().and_then(|slot| slots.get(slot)).or(slots.first()).copied().unwrap_or(whole);
             // An application alone on a display in full screen is told so, which lets
             // it drop its own toolbars; sharing it is merely as large as it can be.
-            let alone = client_fullscreen(screen != 0 || self.mode(screen).fullscreen, slots.len(), area, self.screens.get(screen).copied().unwrap_or_default());
+            let alone = client_fullscreen(self.mode(screen).fullscreen, slots.len(), area, self.screens.get(screen).copied().unwrap_or_default());
             if held != Some(screen) || place == Place::Hidden {
                 configure(&window, area, alone, focus_app == Some(i));
             }
@@ -1013,7 +1009,7 @@ impl DesComp {
 
     /// Shares a display's workspace another way; see `layout::plan`.
     pub fn set_layout(&mut self, screen: usize, kind: LayoutKind) {
-        if screen != 0 || screen >= self.modes.len() {
+        if screen >= self.modes.len() {
             return;
         }
         let focused = self.focused_on(screen);
@@ -2229,6 +2225,21 @@ mod pin_and_overlay_tests {
             let reserved_by_layer = Rectangle::new(area.loc, (area.size.w, area.size.h - 20).into());
             assert!(!client_fullscreen(true, 1, reserved_by_layer, display));
         }
+    }
+
+    #[test]
+    fn extended_windows_use_an_inset_workspace_until_fullscreen() {
+        let display = Rectangle::new((-1920, 100).into(), (1920, 1080).into());
+        let gap = des_common::frame::GAP as i32;
+        let windowed = extended_workspace(display, false);
+        assert_eq!(
+            windowed,
+            Rectangle::new((-1920 + gap, 100 + gap).into(), (1920 - 2 * gap, 1080 - 2 * gap).into()),
+        );
+        assert!(!client_fullscreen(false, 1, windowed, display));
+        let fullscreen = extended_workspace(display, true);
+        assert!(client_fullscreen(true, 1, fullscreen, display));
+        assert!(!client_fullscreen(true, 2, fullscreen, display));
     }
 
     #[test]
