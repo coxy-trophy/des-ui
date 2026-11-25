@@ -1667,10 +1667,12 @@ impl DesComp {
     }
 
     /// A press (click or tap; touch arrives as the pointer) outside the status island
-    /// while it reaches above the strip: an application never shows the shell that
-    /// click, so the compositor tells it.
-    pub(crate) fn dismiss_island_on_press(&mut self, pos: Point<f64, Logical>) {
-        if self.island_area().is_some_and(|area| !area.to_f64().contains(pos)) {
+    /// The primary shell handles its own presses, including other activity chips
+    /// in the strip. Tell it about presses routed elsewhere.
+    pub(crate) fn dismiss_island_on_press(&mut self, pos: Point<f64, Logical>, target: Option<&WlSurface>) {
+        if self.island_area().is_some_and(|area| !area.to_f64().contains(pos))
+            && !self.shell.as_ref().zip(target).is_some_and(|(shell, surface)| is_toplevel(shell, surface))
+        {
             self.tell(Event::ISLAND_AWAY.into());
         }
     }

@@ -1566,7 +1566,7 @@ impl Settings {
         if switch_row(ui, theme, "In the status island", "Notifications, music, recordings and volume show in the middle of the status strip, instead of in corner pop-ups and the side panel's player", config.status_island) {
             changes.push(Change::Set("status_island", config.status_island.then(|| "off".to_string())));
         }
-        if config.status_island && switch_row(ui, theme, "Hide what notifications say", "The island shows who a notification is from, not its text, until you open it. Always hidden while the screen is being recorded", config.island_private) {
+        if config.status_island && switch_row(ui, theme, "Hide what notifications say", "Show only the app name in the island. This also applies while the screen is being recorded", config.island_private) {
             changes.push(Change::Set("island_private", (!config.island_private).then(|| "on".to_string())));
         }
         if switch_row(ui, theme, "Notification sounds", "A notification that shows also makes a sound, unless it asks not to", config.notification_sounds) {

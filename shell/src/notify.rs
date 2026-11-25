@@ -193,9 +193,14 @@ fn play(path: &Path) {
     }
 }
 
+/// Replacements can reuse the notification ID. A card belongs to one revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NoticeKey(u32, u64);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notice {
     pub id: u32,
+    revision: u64,
     pub app: String,
     pub title: String,
     pub body: String,
@@ -218,6 +223,14 @@ pub struct Notice {
 }
 
 impl Notice {
+    pub fn key(&self) -> NoticeKey {
+        NoticeKey(self.id, self.revision)
+    }
+
+    pub fn shown_for(&self) -> Option<Duration> {
+        self.shown.map(|shown| shown.elapsed())
+    }
+
     /// Strength of the brief outline pulse for a fresh, non-urgent notice.
     /// The island starts `shown` when it first considers the notice for display;
     /// quiet-hour notices are not fresh and therefore never pulse.
@@ -232,7 +245,7 @@ impl Notice {
     /// A plain notification for tests elsewhere in the shell.
     #[cfg(test)]
     pub fn sample(app: &str, title: &str, body: &str) -> Notice {
-        Notice { id: 1, app: app.into(), title: title.into(), body: body.into(), actions: Vec::new(), urgent: false, icon: None,
+        Notice { id: 1, revision: 0, app: app.into(), title: title.into(), body: body.into(), actions: Vec::new(), urgent: false, icon: None,
             sound: None, clock: "12:00".into(), stay: Some(STAY), shown: None, fresh: true, foreign: false }
     }
 
@@ -335,6 +348,7 @@ impl Service {
         };
         let notice = Notice {
             id,
+            revision: 0,
             app: plain(&app_name),
             title: plain(&summary),
             body: plain(&body),
@@ -387,6 +401,7 @@ pub struct Center {
     bus: Option<zbus::blocking::Connection>,
     /// Ids for the desktop's own notices, kept apart from the ones D-Bus hands out.
     own_id: u32,
+    revision: u64,
     /// Quiet hours, as minutes after midnight: from, to. Urgent ones still show.
     pub schedule: Option<(u32, u32)>,
     /// Applications whose notifications are folded away in the list.
@@ -481,7 +496,7 @@ impl Center {
                 notification_bus(zbus::blocking::connection::Builder::session()?, inbox.clone(), ctx)
             })
             .and_then(|built| built.map_err(|e| eprintln!("des-ui: not taking applications' notifications: {e}")).ok());
-        Center { open: false, quiet, sounds: false, last_sound: None, notices: Vec::new(), inbox, bus, own_id: u32::MAX / 2, schedule: None, collapsed: HashSet::new(), replying: None, filter: None, quietly: 0 }
+        Center { open: false, quiet, sounds: false, last_sound: None, notices: Vec::new(), inbox, bus, own_id: u32::MAX / 2, revision: 0, schedule: None, collapsed: HashSet::new(), replying: None, filter: None, quietly: 0 }
     }
 
     /// Whether only what is urgent shows now: switched on, or within quiet hours.
@@ -512,6 +527,7 @@ impl Center {
         self.add(
             Notice {
                 id: self.own_id,
+                revision: 0,
                 app: "DEs-UI".to_string(),
                 title: title.to_string(),
                 body: body.to_string(),
@@ -530,6 +546,8 @@ impl Center {
     }
 
     fn add(&mut self, mut notice: Notice, replaces: u32) {
+        self.revision = self.revision.wrapping_add(1);
+        notice.revision = self.revision;
         // Quiet, only what is urgent interrupts; the rest goes straight to the list.
         notice.fresh = !self.quiet_now() || notice.urgent;
         let sound = self.sound_for(&notice);
@@ -621,11 +639,11 @@ impl Center {
     }
 
     /// For the status island, in place of the toasts: the notification coming in
-    /// (the first waiting, as a toast would be) and how far through its time it is,
+    /// (the first waiting except for the one already open) and its progress,
     /// how many are waiting, and the newest. One shows at a time, for
     /// `island::ARRIVING_FOR` or its own shorter time; an urgent one until it is
     /// dealt with. Then it settles into the count and stays in the list.
-    pub fn island(&mut self, arriving_for: Duration) -> (Option<(Notice, f32)>, usize, Option<Notice>) {
+    pub fn island(&mut self, arriving_for: Duration, selected: Option<NoticeKey>) -> (Option<(Notice, f32)>, usize, Option<Notice>) {
         let stay = |notice: &Notice| notice.stay.map(|stay| stay.min(arriving_for));
         for notice in &mut self.notices {
             if let (Some(shown), Some(stay)) = (notice.shown, stay(notice)) {
@@ -635,13 +653,19 @@ impl Center {
                 }
             }
         }
-        let arriving = waiting_order(&self.notices).first().copied().map(|index| {
+        let arriving = waiting_order(&self.notices).into_iter().find(|&index| {
+            Some(self.notices[index].key()) != selected
+        }).map(|index| {
             let notice = &mut self.notices[index];
             let shown = *notice.shown.get_or_insert_with(Instant::now);
             let through = stay(notice).map_or(0.0, |stay| shown.elapsed().as_secs_f32() / stay.as_secs_f32().max(0.001));
             (notice.clone(), through)
         });
         (arriving, self.notices.len(), self.notices.last().cloned())
+    }
+
+    pub fn island_notice(&self, key: NoticeKey) -> Option<Notice> {
+        self.notices.iter().find(|notice| notice.key() == key).cloned()
     }
 
     /// The pointer rests on the notification in the island: its time stands still.
@@ -1409,7 +1433,7 @@ mod tests {
     }
 
     fn center() -> Center {
-        Center { open: false, quiet: false, sounds: false, last_sound: None, notices: Vec::new(), inbox: Arc::default(), bus: None, own_id: u32::MAX / 2, schedule: None, collapsed: HashSet::new(), replying: None, filter: None, quietly: 0 }
+        Center { open: false, quiet: false, sounds: false, last_sound: None, notices: Vec::new(), inbox: Arc::default(), bus: None, own_id: u32::MAX / 2, revision: 0, schedule: None, collapsed: HashSet::new(), replying: None, filter: None, quietly: 0 }
     }
 
     #[test]
@@ -1447,23 +1471,25 @@ mod tests {
     fn a_replacement_takes_the_place_of_what_it_replaces() {
         let mut center = center();
         let notice = |id, title: &str| Notice {
-            id, app: "Brave".into(), title: title.into(), body: String::new(), actions: Vec::new(), urgent: false,
+            id, revision: 0, app: "Brave".into(), title: title.into(), body: String::new(), actions: Vec::new(), urgent: false,
             icon: None,
             sound: None,
             clock: "12:00".into(), stay: Some(STAY), shown: None, fresh: true, foreign: false,
         };
         center.add(notice(7, "1 new message"), 0);
+        let previous = center.notices[0].key();
         center.add(notice(8, "other"), 0);
         center.add(notice(7, "2 new messages"), 7);
         let titles: Vec<&str> = center.notices.iter().map(|n| n.title.as_str()).collect();
         assert_eq!(titles, ["2 new messages", "other"]);
+        assert!(center.island_notice(previous).is_none());
         center.dismiss(7);
         assert_eq!(center.count(), 1);
     }
 
     fn from(id: u32, app: &str, actions: &[(&str, &str)]) -> Notice {
         Notice {
-            id, app: app.into(), title: format!("n{id}"), body: String::new(),
+            id, revision: 0, app: app.into(), title: format!("n{id}"), body: String::new(),
             actions: actions.iter().map(|(k, l)| (k.to_string(), l.to_string())).collect(),
             urgent: false, icon: None, sound: None, clock: "12:00".into(), stay: Some(STAY),
             shown: None, fresh: true, foreign: true,
