@@ -593,8 +593,8 @@ impl Icon {
         use des_common::ipc::LayoutKind;
         match kind {
             LayoutKind::Single => Icon::LayoutSingle,
-            LayoutKind::Split => Icon::LayoutSplit,
-            LayoutKind::Columns => Icon::LayoutColumns,
+            LayoutKind::Split | LayoutKind::SnapSplit | LayoutKind::SnapRows => Icon::LayoutSplit,
+            LayoutKind::Columns | LayoutKind::SnapColumns => Icon::LayoutColumns,
             LayoutKind::Master => Icon::LayoutMaster,
         }
     }

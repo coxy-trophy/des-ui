@@ -4,10 +4,9 @@
 //! top, in the places it said, and takes every key and click while either is open, so
 //! nothing here is interactive.
 //!
-//! Only the main display's window can be drawn into; on the others the compositor
-//! shows the pictures on a plain ground without names.
+//! The desktop also paints the guided snapping view on an extended display while it is open.
 
-use des_common::ipc::{Area, DesktopState, OverviewKind, OverviewLayout};
+use des_common::ipc::{Area, DesktopState, OverviewKind, OverviewLayout, SnapPreset, SnapView};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Order, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
 use crate::{theme::Theme, ui};
@@ -49,6 +48,75 @@ pub fn heading(layout: &OverviewLayout) -> String {
     }
 }
 
+fn paint_snap(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    screen: Rect,
+    snap: &SnapView,
+    layout: &OverviewLayout,
+    title_of: impl Fn(usize) -> String,
+    accent: Color32,
+) {
+    crate::material::paint(ctx, painter, screen, 0.0, crate::material::Role::Floating);
+    let margin = (screen.width() / 16.0).clamp(12.0, 46.0);
+    let left = screen.left() + margin;
+    painter.text(pos2(left, 30.0), Align2::LEFT_CENTER, "Snap windows", ui::display(20.0), ui::TEXT);
+    let instruction = if !snap.templates.is_empty() {
+        "Choose where to place this window"
+    } else if snap.apply.is_none() {
+        "This window is too large for the layouts on this display"
+    } else if snap.skip.is_none() {
+        "Review the layout and apply"
+    } else if layout.thumbs.is_empty() {
+        "No other windows fit this zone"
+    } else {
+        "Choose a window for the highlighted zone"
+    };
+    let hint = ui::mono(11.0);
+    painter.text(pos2(left, 57.0), Align2::LEFT_CENTER,
+        fitted(painter, instruction, &hint, screen.width() - 2.0 * margin),
+        hint, ui::SECONDARY);
+    for (preset, area) in &snap.templates {
+        let card = rect(*area);
+        let label = match preset {
+            SnapPreset::Halves => "Equal halves",
+            SnapPreset::WideLeft => "Wide left",
+            SnapPreset::WideRight => "Wide right",
+            SnapPreset::Three => "Three columns",
+            SnapPreset::Stacked => "Top and bottom",
+        };
+        painter.rect_filled(card, 8, ui::TRACK);
+        painter.text(pos2(card.center().x, card.bottom() + 15.0), Align2::CENTER_CENTER,
+            label, ui::mono(11.0), ui::TEXT);
+    }
+    for zone in &snap.zones {
+        let area = rect(zone.area);
+        let border = if zone.selected { accent } else { ui::LINE };
+        let fill = if zone.selected { accent.gamma_multiply(0.25) }
+            else if zone.enabled { ui::PANEL } else { ui::TRACK };
+        painter.rect_filled(area, 6, fill);
+        painter.rect_stroke(area, 6, Stroke::new(if zone.selected { 2.0_f32 } else { 1.0 }, border), StrokeKind::Inside);
+        if let Some(app) = zone.app {
+            let font = ui::display(13.0);
+            painter.text(pos2(area.center().x, area.bottom() - 14.0), Align2::CENTER_CENTER,
+                fitted(painter, &title_of(app), &font, (area.width() - 14.0).max(0.0)), font, ui::TEXT);
+        }
+    }
+    for (area, label) in [(snap.cancel, "Cancel"), (snap.skip, "Leave empty"), (snap.apply, "Apply layout")] {
+        let Some(area) = area else { continue };
+        let bounds = rect(area);
+        let active = snap.focus == Some(area);
+        painter.rect_filled(bounds, 6, if active { accent.gamma_multiply(0.25) } else { ui::PANEL });
+        painter.rect_stroke(bounds, 6, Stroke::new(if active { 2.0_f32 } else { 1.0 },
+            if active { accent } else { ui::LINE }), StrokeKind::Inside);
+        painter.text(bounds.center(), Align2::CENTER_CENTER, label, ui::mono(11.0), ui::TEXT);
+    }
+    if snap.pages > 1 {
+        painter.text(pos2(left, screen.bottom() - 35.0), Align2::LEFT_CENTER,
+            format!("{}/{} · PgUp / PgDn", snap.page, snap.pages), ui::mono(11.0), ui::SECONDARY);
+    }
+}
+
 /// Draws around the pictures of whatever the compositor has open, on the main display.
 pub fn show(ctx: &egui::Context, theme: &Theme, layout: &OverviewLayout, state: Option<&DesktopState>) {
     show_on(ctx,theme,layout,state,0);
@@ -69,6 +137,11 @@ pub fn show_on(ctx:&egui::Context,theme:&Theme,layout:&OverviewLayout,state:Opti
     let painter = ctx.layer_painter(layer).with_clip_rect(screen);
     let accent = theme.main;
     match layout.kind {
+        OverviewKind::Snap => {
+            if let Some(snap) = &layout.snap {
+                paint_snap(ctx, &painter, screen, snap, layout, &title_of, accent);
+            }
+        }
         OverviewKind::Workspaces | OverviewKind::Drag => {
             crate::material::paint(ctx,&painter,screen,0.0,crate::material::Role::Floating);
             painter.text(pos2(screen.left() + 48.0, screen.top() + 36.0), Align2::LEFT_CENTER, if layout.kind==OverviewKind::Drag {"DROP INTO A WINDOW"}else{"OVERVIEW"}, ui::display(18.0), ui::TEXT);
@@ -148,6 +221,7 @@ mod tests {
             strip: None,
             workspaces: (0..4).map(|w| OverviewWorkspace { workspace: w, area: (48 + w as i32 * 300, 72, 280, 600), current: w == 0 }).collect(),
             thumbs: (0..thumbs).map(|i| OverviewThumb { app: i, area: (60, 120 + i as i32 * 100, 200, 80) }).collect(),
+            snap: None,
         }
     }
 

@@ -54,6 +54,7 @@ enum Action {
     /// Super with a key that is no shortcut: swallowed, so that it types nothing.
     Ignore,
     Split,
+    Snap,
     /// Super+Shift+S: the next layout round.
     CycleLayout,
     /// Super+Alt+Left (false) or Right (true): move the divider beside the window in use.
@@ -111,6 +112,7 @@ fn desktop_shortcut(bindings: &des_common::shortcuts::Bindings, chord: &des_comm
         "desktop.displays" => Action::DisplaySwitch,
         "desktop.power" => Action::Power,
         "desktop.split" => Action::Split,
+        "desktop.snap" => Action::Snap,
         "desktop.cycle_layout" => Action::CycleLayout,
         "desktop.nudge_left" => Action::NudgeRatio(false),
         "desktop.nudge_right" => Action::NudgeRatio(true),
@@ -357,12 +359,17 @@ impl DesComp {
 
         // A divider in hand follows the pointer; over one, the pointer says so.
         if self.resize.is_some() {
-            self.drag_resize(pos.x);
+            self.drag_resize(pos);
         }
-        self.resize_hover = self.resize.is_some() || self.divider_under(pos).is_some();
+        self.update_resize_cursor(pos);
 
         let serial = SERIAL_COUNTER.next_serial();
-        let under = self.surface_under(pos);
+        let under = if self.overview_open() == Some(OverviewKind::Snap) {
+            self.snap_pointer(pos);
+            None
+        } else {
+            self.surface_under(pos)
+        };
         pointer.motion(
             self,
             under,
@@ -400,7 +407,9 @@ impl DesComp {
         }
         // The overview and the switcher take their own clicks.
         if self.overview_open().is_some() {
-            self.overview_button(pointer.current_location(), button_state == ButtonState::Pressed);
+            if self.overview_open() != Some(OverviewKind::Snap) || button == BTN_LEFT {
+                self.overview_button(pointer.current_location(), button_state == ButtonState::Pressed);
+            }
             return;
         }
 
@@ -420,7 +429,7 @@ impl DesComp {
             }
             if ButtonState::Released == button_state && self.resize.is_some() {
                 self.end_resize();
-                self.resize_hover = self.divider_under(pointer.current_location()).is_some();
+                self.update_resize_cursor(pointer.current_location());
                 return;
             }
         }
@@ -534,9 +543,9 @@ impl DesComp {
     fn pointer_to(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>, time: u32) {
         if self.drag_view_open() { self.drag_motion(pos, time); return; }
         if self.resize.is_some() {
-            self.drag_resize(pos.x);
+            self.drag_resize(pos);
         }
-        self.resize_hover = self.resize.is_some() || self.divider_under(pos).is_some();
+        self.update_resize_cursor(pos);
 
         let serial = SERIAL_COUNTER.next_serial();
 
@@ -652,12 +661,14 @@ impl DesComp {
                             }
                             // The overview has every key but the shortcuts, so that
                             // locking, workspaces and the rest still work over it.
-                            if matches!(open,Some(OverviewKind::Workspaces | OverviewKind::Windows | OverviewKind::Drag)) && !held {
+                            if matches!(open,Some(OverviewKind::Workspaces | OverviewKind::Windows | OverviewKind::Drag | OverviewKind::Snap)) && !held {
                                 if open==Some(OverviewKind::Drag) {return FilterResult::Intercept(Action::Ignore);}
                                 use crate::overview::Direction;
                                 return FilterResult::Intercept(Action::Overview(match sym {
                                     Keysym::Escape => OverviewKey::Close,
                                     Keysym::Return | Keysym::KP_Enter => OverviewKey::Choose,
+                                    Keysym::Tab | Keysym::ISO_Left_Tab if open == Some(OverviewKind::Snap) =>
+                                        OverviewKey::Move(if modifiers.shift { Direction::Left } else { Direction::Right }),
                                     Keysym::Left => OverviewKey::Move(Direction::Left),
                                     Keysym::Right => OverviewKey::Move(Direction::Right),
                                     Keysym::Up => OverviewKey::Move(Direction::Up),
@@ -787,6 +798,7 @@ impl DesComp {
                     Some(Action::RestartShell) => self.restart_shell(),
                     Some(Action::ToggleHands) => self.toggle_hands(),
                     Some(Action::Split) => self.toggle_split(),
+                    Some(Action::Snap) => self.toggle_snap(),
                     Some(Action::CycleLayout) => self.cycle_layout(),
                     Some(Action::NudgeRatio(right)) => self.nudge_ratio(right),
                     Some(Action::SwapMaster) => self.swap_master(),
@@ -849,7 +861,7 @@ impl DesComp {
             }
             // Nothing behind the overview scrolls.
             InputEvent::PointerAxis { event, .. } if self.overview_open().is_some() => {
-                if self.overview_open()==Some(OverviewKind::Windows) {
+                if matches!(self.overview_open(), Some(OverviewKind::Windows | OverviewKind::Snap)) {
                     let amount=event.amount_v120(Axis::Vertical).unwrap_or_else(||event.amount(Axis::Vertical).unwrap_or(0.0));
                     if amount!=0.0 {self.overview_key(OverviewKey::Page(amount>0.0));}
                 }

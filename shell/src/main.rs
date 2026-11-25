@@ -1396,6 +1396,14 @@ impl App {
                 {
                     actions.command = Some(Command::Fullscreen);
                 }
+                if state.apps.iter().any(|app| app.workspace == state.workspace && app.screen == 0
+                    && app.place.slot().is_some() && !app.dialog && !app.pinned)
+                    && ui.small_button("Snap")
+                        .on_hover_text(shortcuts::hint(ui.ctx(), "Choose where to place windows", "desktop.snap"))
+                        .clicked()
+                {
+                    actions.command = Some(Command::Snap);
+                }
                 // How the main display shares the workspace in view; laid out right to
                 // left, so the last of the four comes first.
                 let shown = layout_in_view(state, layouts.as_deref().unwrap_or(&[]));
@@ -1403,8 +1411,8 @@ impl App {
                     for kind in des_common::ipc::LayoutKind::ALL.into_iter().rev() {
                         let hint = match kind {
                             des_common::ipc::LayoutKind::Single => "One application at a time",
-                            des_common::ipc::LayoutKind::Split => "Two side by side; drag the gap to resize",
-                            des_common::ipc::LayoutKind::Columns => "Three columns side by side",
+                            des_common::ipc::LayoutKind::Split | des_common::ipc::LayoutKind::SnapSplit | des_common::ipc::LayoutKind::SnapRows => "Two windows; drag the gap to resize",
+                            des_common::ipc::LayoutKind::Columns | des_common::ipc::LayoutKind::SnapColumns => "Three columns side by side",
                             des_common::ipc::LayoutKind::Master => "A master and up to four stacked beside it",
                         };
                         if ui::icon_button(ui, theme, Icon::of_layout(kind), 26.0, shown == kind).on_hover_text(hint).clicked() {

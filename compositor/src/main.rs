@@ -12,6 +12,7 @@ mod ipc;
 mod monitors;
 mod policy;
 mod layout;
+mod snap;
 mod rules;
 mod capture;
 mod virtual_display;

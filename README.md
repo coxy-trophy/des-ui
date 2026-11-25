@@ -155,6 +155,7 @@ window.
 | <kbd>Tab</kbd> | Switch between the terminal and the applications on this display |
 | <kbd>1</kbd> to <kbd>4</kbd> | Bring that workspace into view; with <kbd>Shift</kbd>, send the application in use there |
 | <kbd>S</kbd> | Split the workspace between two windows, or make it whole again |
+| <kbd>Z</kbd> | Preview a layout and choose which windows fill it |
 | <kbd>Shift</kbd>+<kbd>S</kbd> | Next layout: one window, two side by side, three columns, a master with up to four stacked beside it |
 | <kbd>←</kbd> <kbd>→</kbd> | Give the keyboard to the window on that side |
 | <kbd>Alt</kbd>+<kbd>←</kbd> <kbd>→</kbd> | Move the divider beside the window in use |
@@ -204,6 +205,13 @@ Super+Enter makes the window in use the master. Each workspace and display keeps
 own layout and dividers, and a saved session keeps them too. Where three columns would
 be narrower than 320 pixels, fewer are shown.
 
+Use **Super+Z** or **Snap** in the primary frame to place specific windows.
+Choose a zone for the current window, preview the other windows from that
+display and workspace, then select **Apply layout**. Choose **Leave empty** to
+skip a zone, or press Escape to cancel the preview. Snap offers equal halves,
+wider left or right tiles, three columns, and top/bottom where they fit.
+Drag the divider to resize the windows within their minimum sizes.
+
 There are four workspaces: sets of applications, one of which is in view at a time,
 each with its own split and full screen. The numbered squares at the top of the
 frame show which is in view and which hold something; a click goes to one, and
@@ -214,7 +222,7 @@ With several displays, modes and arrangement follow what you chose in the settin
 or else the layout saved in GNOME's display settings (`~/.config/monitors.xml`)
 when it covers the connected monitors.
 Otherwise the frame is on a laptop's own panel and the others extend to its right.
-Each further display shows its applications at full size, split or not.
+Extended displays show wallpaper when idle and can use the same Snap picker. Fullscreen is optional.
 Applications open on the display the pointer is on.
 
 Rules in `~/.config/des-ui/rules` send applications where you want them when they

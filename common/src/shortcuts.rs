@@ -17,6 +17,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition { id: "desktop.displays", label: "Switch display mode", group: "Desktop", scope: Scope::Desktop, default: "Super+P" },
     Definition { id: "desktop.power", label: "Power menu", group: "Desktop", scope: Scope::Desktop, default: "Super+Escape" },
     Definition { id: "desktop.split", label: "Toggle split", group: "Windows", scope: Scope::Desktop, default: "Super+S" },
+    Definition { id: "desktop.snap", label: "Snap windows", group: "Windows", scope: Scope::Desktop, default: "Super+Z" },
     Definition { id: "desktop.cycle_layout", label: "Next layout", group: "Windows", scope: Scope::Desktop, default: "Super+Shift+S" },
     Definition { id: "desktop.nudge_left", label: "Move divider left", group: "Windows", scope: Scope::Desktop, default: "Super+Alt+Left" },
     Definition { id: "desktop.nudge_right", label: "Move divider right", group: "Windows", scope: Scope::Desktop, default: "Super+Alt+Right" },

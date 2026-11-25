@@ -235,10 +235,12 @@ pub struct Layout {
     pub workspaces: Vec<(usize, Rectangle<i32, Logical>, bool)>,
     pub thumbs: Vec<(Window, usize, Rectangle<i32, Logical>)>,
     pub strip: Option<Rectangle<i32, Logical>>,
+    pub snap: Option<crate::snap::Frame>,
 }
 
 pub struct Overview {
     pub kind: OverviewKind,
+    pub snap: Option<crate::snap::Session>,
     pub screen: usize,
     pub filter: String,
     pub selected: usize,
@@ -262,6 +264,7 @@ impl Overview {
     fn new(kind: OverviewKind, screen: usize, order: Vec<Window>, selected: usize, animate: bool, now: Instant) -> Overview {
         Overview {
             kind,
+            snap: None,
             screen,
             filter: String::new(),
             selected,
@@ -312,7 +315,12 @@ impl Overview {
         OverviewLayout {
             kind: self.kind,
             screen: self.screen,
-            selected: (!self.layout.thumbs.is_empty() && (self.kind != OverviewKind::Drag || !self.filter.is_empty())).then_some(self.selected.min(self.layout.thumbs.len().saturating_sub(1))),
+            selected: if let Some(frame) = &self.layout.snap {
+                frame.selected_thumb
+            } else {
+                (!self.layout.thumbs.is_empty() && (self.kind != OverviewKind::Drag || !self.filter.is_empty()))
+                    .then_some(self.selected.min(self.layout.thumbs.len().saturating_sub(1)))
+            },
             filter: self.filter.clone(),
             strip: self.layout.strip.as_ref().map(local),
             workspaces: self
@@ -322,6 +330,7 @@ impl Overview {
                 .map(|(workspace, rect, current)| OverviewWorkspace { workspace: *workspace, area: local(rect), current: *current })
                 .collect(),
             thumbs: self.layout.thumbs.iter().map(|(_, app, rect)| OverviewThumb { app: *app, area: local(rect) }).collect(),
+            snap: self.layout.snap.as_ref().map(|frame| frame.view.clone()),
         }
     }
 }
@@ -414,13 +423,22 @@ where
         }
         picture(&mut elements, renderer, index, (0.0, 0.0).into());
     }
+    if let Some(snap) = &overview.layout.snap {
+        for (window, rect) in &snap.previews {
+            if window.alive() {
+                elements.extend(crate::motion::window_at::<C>(
+                    renderer, window, rect.to_f64(), 1.0, true, output_geo, scale,
+                ));
+            }
+        }
+    }
     let physical = |rect: Rectangle<i32, Logical>| Rectangle::new(rect.loc - output_geo.loc, rect.size).to_f64().to_physical(scale).to_i32_round();
     let alpha = |colour: [f32; 4], by: f64| {
         let a = colour[3] * by as f32;
         [colour[0] * a, colour[1] * a, colour[2] * a, a]
     };
     match overview.kind {
-        OverviewKind::Workspaces | OverviewKind::Drag => match shell {
+        OverviewKind::Workspaces | OverviewKind::Drag | OverviewKind::Snap => match shell {
             // The shell draws the overview's ground, names and selection in its window.
             Some(shell) => {
                 if let Some(loc) = space.element_location(shell) {
@@ -430,7 +448,7 @@ where
             }
             None => elements.push(C::from(SolidColorRenderElement::new(
                 overview.ground_id.clone(),
-                physical(output_geo),
+                physical(overview.layout.display),
                 overview.commit,
                 GROUND,
                 Kind::Unspecified,
@@ -466,7 +484,7 @@ impl DesComp {
     /// Whether the overview covers the whole of `output`, so that nothing else of the
     /// desktop is to be drawn there.
     pub fn overview_covers(&self, display: Rectangle<i32, Logical>) -> bool {
-        self.overview.as_ref().is_some_and(|overview| matches!(overview.kind, OverviewKind::Workspaces | OverviewKind::Drag) && overview.layout.display == display)
+        self.overview.as_ref().is_some_and(|overview| overview.kind.covers_display() && overview.layout.display == display)
     }
 
     fn may_open_overview(&self) -> bool {
@@ -477,7 +495,7 @@ impl DesComp {
     pub fn toggle_overview(&mut self) {
         match self.overview_open() {
             Some(OverviewKind::Workspaces) => self.close_overview(),
-            Some(OverviewKind::Windows) => self.close_overview(),
+            Some(OverviewKind::Windows | OverviewKind::Snap) => self.close_overview(),
             Some(OverviewKind::Switcher | OverviewKind::Drag) => {}
             None => {
                 if !self.may_open_overview() {
@@ -488,6 +506,25 @@ impl DesComp {
                 self.begin_overview(Overview::new(OverviewKind::Workspaces, screen, Vec::new(), 0, self.motions.enabled, Instant::now()));
             }
         }
+    }
+
+    pub fn toggle_snap(&mut self) {
+        if self.overview_open() == Some(OverviewKind::Snap) {
+            self.close_overview_now();
+            return;
+        }
+        if !self.may_open_overview() || self.drag_session.is_some() || self.resize.is_some() {
+            return;
+        }
+        let screen = self.focus_screen;
+        let eligible = |app: &&crate::policy::App| app.screen == screen && app.workspace == self.workspace
+            && app.place.slot().is_some() && !app.pinned && app.dialog_of.is_none();
+        let anchor = self.focused_on(screen).and_then(|index| self.apps.get(index))
+            .filter(eligible).or_else(|| self.apps.iter().filter(eligible).max_by_key(|app| app.used));
+        let Some(anchor) = anchor else { return };
+        let mut overview = Overview::new(OverviewKind::Snap, screen, Vec::new(), 0, false, Instant::now());
+        overview.snap = Some(crate::snap::Session::new(screen, self.workspace, anchor.window_id));
+        self.begin_overview(overview);
     }
 
     /// Opens the switcher on the display in use, with the window used before this one
@@ -577,6 +614,15 @@ impl DesComp {
         let index_of = |window: &Window| self.apps.iter().position(|app| &app.window == window);
         let mut layout = Layout { display, ..Layout::default() };
         match overview.kind {
+            OverviewKind::Snap => {
+                let Some(next) = overview.snap.as_ref()
+                    .and_then(|session| self.snap_layout(session, display, overview.page, overview.selected))
+                else {
+                    self.close_overview_now();
+                    return;
+                };
+                layout = next;
+            }
             OverviewKind::Workspaces | OverviewKind::Drag => {
                 for (workspace, cell) in cells(display.size).into_iter().enumerate() {
                     let cell = Rectangle::new(cell.loc + display.loc, cell.size);
@@ -628,7 +674,11 @@ impl DesComp {
         let empty_switcher = matches!(overview.kind, OverviewKind::Switcher | OverviewKind::Windows) && layout.thumbs.is_empty();
         let overview = self.overview.as_mut().unwrap();
         overview.screen = screen;
-        overview.selected = overview.selected.min(layout.thumbs.len().saturating_sub(1));
+        let selections = layout.snap.as_ref().map_or(layout.thumbs.len(), |frame| frame.choices.len());
+        overview.selected = overview.selected.min(selections.saturating_sub(1));
+        if let Some(frame) = &layout.snap {
+            overview.page = frame.view.page - 1;
+        }
         overview.layout = layout;
         if overview.kind==OverviewKind::Windows {
             let count=overview.order.iter().filter(|window|window.alive() && self.apps.iter().any(|app| &app.window==*window)).count();
@@ -665,6 +715,10 @@ impl DesComp {
     }
 
     pub fn overview_key(&mut self, key: OverviewKey) {
+        if self.overview_open() == Some(OverviewKind::Snap) {
+            self.snap_key(key);
+            return;
+        }
         let Some(overview) = self.overview.as_mut() else {
             return;
         };
@@ -743,6 +797,10 @@ impl DesComp {
     /// The pointer moved while something is open: a drag follows it, and the picture
     /// under it is the one chosen.
     pub fn overview_pointer(&mut self, pos: Point<f64, Logical>) {
+        if self.overview_open() == Some(OverviewKind::Snap) {
+            self.snap_pointer(pos);
+            return;
+        }
         let Some(overview) = self.overview.as_mut() else {
             return;
         };
@@ -763,6 +821,10 @@ impl DesComp {
     /// workspace's ground, goes to that workspace; elsewhere, closes. A picture dragged
     /// onto another workspace is sent there, and the overview stays.
     pub fn overview_button(&mut self, pos: Point<f64, Logical>, pressed: bool) {
+        if self.overview_open() == Some(OverviewKind::Snap) {
+            self.snap_button(pos, pressed);
+            return;
+        }
         let Some(overview) = self.overview.as_mut() else {
             return;
         };
