@@ -80,8 +80,9 @@ def _connection_diagnostic(error):
 
 class PipeWireAudio:
     """Raw 24k mono PCM; bounded userspace queue, interruptible nonblocking pipes."""
-    def __init__(self, capture, failure):
+    def __init__(self, capture, failure, *, rate=24000):
         self.capture, self.failure = capture, failure
+        self.rate = rate
         self.lock = threading.RLock()
         self.done = threading.Event()
         self.output = queue.Queue(maxsize=40)  # <= four seconds, in 100ms chunks
@@ -89,9 +90,9 @@ class PipeWireAudio:
         self.muted = False
 
     @staticmethod
-    def _spawn(command, **streams):
+    def _spawn(command, *, rate=24000, **streams):
         return subprocess.Popen([sys.executable, os.path.abspath(__file__), '--audio-child',
-                                 str(os.getpid()), command, '--raw', '--rate=24000', '--channels=1',
+                                 str(os.getpid()), command, '--raw', f'--rate={rate}', '--channels=1',
                                  '--format=s16', '--latency=100ms', '-'],
                                 stderr=subprocess.DEVNULL,
                                 env={key: value for key, value in os.environ.items()
@@ -101,14 +102,14 @@ class PipeWireAudio:
         with self.lock:
             if self.done.is_set():
                 return
-            self.player = self._spawn('pw-play', stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+            self.player = self._spawn('pw-play', rate=self.rate, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
             os.set_blocking(self.player.stdin.fileno(), False)
             if not self.muted:
                 self._record()
             _thread(self._playback)
 
     def _record(self):
-        process = self._spawn('pw-record', stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        process = self._spawn('pw-record', rate=self.rate, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
         self.recorder = process
         os.set_blocking(process.stdout.fileno(), False)
         _thread(self._capture, process)
@@ -218,6 +219,9 @@ class _Session:
     heard_output: bool = False
     speaking: bool = False
     pending_byte: bytes = b''
+    rate: int = 24000
+    wake_audio: bytes = b''
+    replaying: bool = False
     desktop: object = None
     desktop_allowed: bool = False
     speech_at: float = float('-inf')
@@ -247,7 +251,7 @@ class LiveVoice:
                          'speaking' if session.speaking else
                          'listening' if session.ready else 'connecting'),
                          remaining=max(0, math.ceil(session.limit - (self.clock()-session.started_at))),
-                         muted=session.muted, kept=session.kept, finalized=session.finalized,
+                         muted=session.muted, kept=session.kept, finalized=session.finalized, replaying=session.replaying,
                          reason=session.reason, message=session.message, usage_seconds=session.usage,
                          backend_usage=dict(session.backend_usage))
         try: self.notifications.put_nowait(('event', session, event))
@@ -272,7 +276,7 @@ class LiveVoice:
                 else: self.transcript(*payload)
             except Exception: pass
 
-    def start(self, context, instructions, api_key, model='gpt-5.6-luna', limit_seconds=3600, *, desktop=None):
+    def start(self, context, instructions, api_key, model='gpt-5.6-luna', limit_seconds=3600, *, desktop=None, wake_audio=None):
         self.stop('replaced')
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError('Voice requires an API key')
@@ -289,9 +293,18 @@ class LiveVoice:
                 type='output_text' if role == 'assistant' else 'input_text', text=text)]))
             budget -= len(text)
         instructions = str(instructions)[:16000]
+        rate = 24000
+        if wake_audio is not None:
+            if __package__:
+                from .wake import RATE, MAX_SECONDS
+            else:
+                from wake import RATE, MAX_SECONDS
+            if not isinstance(wake_audio, bytes) or not 0 < len(wake_audio) <= RATE * MAX_SECONDS * 2 or len(wake_audio) % 2:
+                raise ValueError('invalid wake audio')
+            rate = RATE
         config = dict(model='gpt-live-1', instructions=instructions, store=False,
                       input=list(reversed(history)),
-                      audio=dict(format=dict(type='audio/pcm', rate=24000), output=dict(voice='marin')),
+                      audio=dict(format=dict(type='audio/pcm', rate=rate), output=dict(voice='marin')),
                       delegation=dict(type='responses', responses=dict(
                           model=model, instructions=instructions, tools=[], tool_choice='none',
                           max_output_tokens=2048)))
@@ -305,7 +318,9 @@ class LiveVoice:
         now = self.clock()
         session = _Session(now, config, limit=max(1, min(self.LIMIT, float(limit_seconds))),
                            last_activity=now, playback_until=now, desktop=desktop,
-                           desktop_allowed=desktop is not None)
+                           desktop_allowed=desktop is not None, rate=rate,
+                           wake_audio=wake_audio or b'', replaying=wake_audio is not None,
+                           kept=wake_audio is None)
         with self.lock:
             self.session = session
             if self.dispatcher is None:
@@ -331,6 +346,9 @@ class LiveVoice:
                     if session.closing or session.done.is_set(): return
                     session.muted = bool(muted)
                     session.pending_byte = b''
+                    if session.muted:
+                        session.wake_audio = b''
+                        session.replaying = False
                     if session.audio:
                         session.audio.mute(session.muted)
                 self._event(session)
@@ -406,6 +424,8 @@ class LiveVoice:
             session.close_at = self.clock()
             session.reason = reason
             session.message = message
+            session.wake_audio = b''
+            session.replaying = False
             if session.audio:
                 session.audio.stop()
             session.pending_byte = b''
@@ -451,7 +471,7 @@ class LiveVoice:
                 self._stop(session, 'deadline')
             elif not session.ready and now-session.started_at >= 15:
                 self._stop(session, 'startup_timeout')
-            elif session.ready and not session.kept and not session.pending_responses:
+            elif session.ready and not session.kept and not session.replaying and not session.pending_responses and not session.desktop_call_id:
                 quiet_since = max(session.last_activity, session.playback_until)
                 idle = self.FOLLOWUP if session.heard_output else self.INITIAL_IDLE
                 if now - quiet_since >= idle:
@@ -467,7 +487,7 @@ class LiveVoice:
     def _capture(self, session, chunk):
         try:
             with session.lock:
-                if session.closing or session.done.is_set() or session.muted or not session.ready: return
+                if session.closing or session.done.is_set() or session.muted or not session.ready or session.replaying: return
                 chunk = session.pending_byte + chunk
                 length = len(chunk) - len(chunk)%2
                 session.pending_byte = chunk[length:]
@@ -486,6 +506,7 @@ class LiveVoice:
 
     def _sender(self, session):
         try:
+            self._play_wake_input(session)
             while not session.done.is_set() and not session.closing:
                 try: event = session.outgoing.get(timeout=.1)
                 except queue.Empty: continue
@@ -500,6 +521,31 @@ class LiveVoice:
                             session.image_pending = False
         except Exception:
             self._stop(session, 'connection_error')
+
+    def _play_wake_input(self, session):
+        with session.lock:
+            pcm, session.wake_audio = session.wake_audio, b''
+        if not pcm:
+            return
+        # Send the retained request in stream order and open the live recorder
+        # only after the retained audio has reached the transport.
+        size = session.rate // 5  # 100 ms of PCM16
+        for offset in range(0, len(pcm), size):
+            with session.lock:
+                if session.closing or session.done.is_set() or not session.replaying:
+                    return
+                session.speech_at = self.clock()
+            part = pcm[offset:offset + size]
+            session.socket.send(json.dumps(dict(type='session.input_audio.append',
+                audio=base64.b64encode(part).decode('ascii'))))
+            if session.done.wait(len(part) / (session.rate * 2)):
+                return
+        with session.lock:
+            if not session.closing and not session.done.is_set() and session.replaying:
+                session.replaying = False
+                session.last_activity = self.clock()
+                session.audio.mute(session.muted)
+                self._event(session)
 
     def _network(self, session, api_key):
         start_attempted = False
@@ -602,10 +648,12 @@ class LiveVoice:
             elif kind == 'session.started' and not session.ready:
                 session.ready = True
                 try:
+                    options = {'rate': session.rate} if session.rate != 24000 else {}
                     session.audio = self.audio_factory(lambda data: self._capture(session, data),
                                                        lambda: self._stop(session, 'audio_error',
-                                                           'Voice audio stopped. Check PipeWire and your default microphone and speakers.'))
-                    session.audio.mute(session.muted)
+                                                           'Voice audio stopped. Check PipeWire and your default microphone and speakers.'),
+                                                       **options)
+                    session.audio.mute(session.muted or session.replaying)
                     session.audio.start()
                 except Exception:
                     self._stop(session, 'audio_error',
@@ -621,7 +669,7 @@ class LiveVoice:
                 if len(pcm)%2: raise ValueError('incomplete PCM sample')
                 if not pcm: return
                 now = self.clock()
-                session.playback_until = max(now, session.playback_until) + len(pcm)/48000
+                session.playback_until = max(now, session.playback_until) + len(pcm)/(session.rate * 2)
                 if session.playback_until-now > 4:
                     self._stop(session, 'playback_overflow')
                     return

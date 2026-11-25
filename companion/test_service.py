@@ -258,8 +258,9 @@ class FakeVoice:
         self.shared_images = []
     def share_image(self, image):
         self.shared_images.append(image)
-    def start(self,*args):
+    def start(self,*args,**options):
         self.args = args
+        self.options = options
     def stop(self,reason):
         self.stops.append(reason)
     def keep(self):
@@ -278,6 +279,45 @@ class VoiceIntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.service.close()
         self.temp.cleanup()
+
+    def test_des_handoff_requires_opt_in_and_the_current_unlocked_shell_token(self):
+        listeners = []
+        class Listener:
+            def __init__(self, emit):
+                self.emit = emit
+                self.stopped = False
+                listeners.append(self)
+            def start(self):
+                self.emit('listening', None)
+            def stop(self):
+                self.stopped = True
+
+        self.service.wake_factory = Listener
+        self.service.command({'type':'wake_gate','allowed':True})
+        self.service.pump()
+        self.assertEqual(listeners, [])
+        self.service.command({'type':'configure','wake_enabled':True})
+        self.service.pump()
+        self.assertEqual(len(listeners), 1)
+        pcm = b'before Des after'
+        listeners[0].emit('utterance', pcm)
+        self.service.pump()
+        token = next(e['wake_id'] for e in self.events if e['type'] == 'wake_trigger')
+        self.assertIsNone(self.service.voice)
+        self.service.command({'type':'wake_gate','allowed':False})
+        self.service.command({'type':'voice_start','id':20,'wake_id':token})
+        self.assertIsNone(self.service.voice)
+        listeners[0].emit('utterance', b'late')
+        self.service.command({'type':'wake_gate','allowed':True})
+        self.service.pump()
+        self.assertTrue(listeners[0].stopped)
+        self.assertEqual(len(listeners), 2)
+        listeners[1].emit('utterance', pcm)
+        self.service.pump()
+        trigger = [e for e in self.events if e['type'] == 'wake_trigger']
+        self.assertEqual(len(trigger), 2)
+        self.service.command({'type':'voice_start','id':21,'wake_id':trigger[-1]['wake_id']})
+        self.assertEqual(self.service.voice.options['wake_audio'], pcm)
     def test_explicit_voice_screen_is_queued_without_being_saved(self):
         self.service.command({'type':'voice_start'})
         self.assertEqual(self.service.voice.shared_images, [])

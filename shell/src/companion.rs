@@ -58,6 +58,8 @@ pub struct Companion {
     desktop_voice_request: Option<u64>,
     desktop_task: Option<Task>,
     terminal_draft: bool,
+    wake_allowed: bool,
+    pending_wake: Option<u64>,
 }
 struct ScreenAttachment { jpeg: String, texture: egui::TextureHandle }
 
@@ -150,6 +152,20 @@ impl Companion {
                     if !desktop_enabled { self.stop_desktop(); }
                     self.send(json!({"type":"configure","desktop_enabled":desktop_enabled}));
                 }
+                let mut wake_enabled = self.snapshot["wake_enabled"].as_bool().unwrap_or(false);
+                if ui.checkbox(&mut wake_enabled, "Listen for Des").changed() {
+                    if !wake_enabled { self.set_wake_gate(false); }
+                    self.send(json!({"type":"configure","wake_enabled":wake_enabled}));
+                }
+                if wake_enabled {
+                    ui.label(match self.snapshot["wake_state"].as_str() {
+                        Some("unavailable") => "Name detection could not start. Check PipeWire, the PocketSphinx library and its English model.",
+                        Some("limit") => "Name detection is paused until voice allowance is available.",
+                        Some("listening") => "Listening locally. Say Des at the start, middle or end of a request.",
+                        Some("heard") => "Des heard you. Capturing the complete request.",
+                        _ => "Des listens locally when the desktop is unlocked and voice is available.",
+                    });
+                }
                 if ui.checkbox(&mut social,"Social text approaches").changed(){self.send(json!({"type":"configure","social":social}));}
                 if ui.button("Quiet now").clicked(){self.send(json!({"type":"configure","social":false}));}
                 ui.separator();
@@ -212,6 +228,9 @@ impl Companion {
         self.desktop_task = None;
         self.desktop_text_request = None;
         self.desktop_voice_request = None;
+        self.wake_allowed = false;
+        self.pending_wake = None;
+        self.snapshot["wake_state"] = json!("off");
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
@@ -231,6 +250,7 @@ impl Companion {
             CompanionAction::Mute=>{if self.bridge.is_some(){let muted=self.voice["muted"].as_bool().unwrap_or(false);self.send(json!({"type":"voice_mute","muted":!muted}));}},
             CompanionAction::Stop=>{
                 self.pending_voice=false;self.voice_requested=false;self.keep_requested=false;
+                self.pending_wake = None;
                 self.stop_desktop();
                 if self.bridge.is_some(){self.send(json!({"type":"voice_stop"}));}
             },
@@ -247,6 +267,7 @@ impl Companion {
 
     pub fn start_voice(&mut self, ctx: &egui::Context) {
         if self.voice_active(){return;}
+        self.pending_wake = None;
         self.connect(ctx);
         self.voice_screen=0;self.voice_anchor=ctx.input(|i|i.pointer.hover_pos());
         self.voice_caption.clear();
@@ -255,6 +276,7 @@ impl Companion {
     }
     pub fn close(&mut self) {
         let active=self.open || self.voice_active() || self.desktop_text_request.is_some();
+        self.set_wake_gate(false);
         self.stop_desktop();
         self.pending_voice=false;self.voice_requested=false;self.keep_requested=false;
         self.capture_requested=false;self.capture_pending=None;self.attachment=None;self.voice_screen_pending=false;
@@ -264,6 +286,45 @@ impl Companion {
     fn send(&mut self, mut value: Value) {
         self.next_id=self.next_id.wrapping_add(1); value["id"]=json!(self.next_id);
         if self.bridge.as_ref().is_none_or(|b|b.tx.try_send(value).is_err()) { self.bridge=None;self.reset_connection_state();self.error="Companion is busy or disconnected. Close and reopen to retry.".into(); }
+    }
+
+    fn set_wake_gate(&mut self, allowed: bool) {
+        if !allowed {
+            self.pending_wake = None;
+            if self.snapshot["wake_state"] == "heard" {
+                self.snapshot["wake_state"] = json!("paused");
+            }
+        }
+        if self.bridge.is_some() && self.wake_allowed != allowed {
+            self.wake_allowed = allowed;
+            self.send(json!({"type":"wake_gate","allowed":allowed}));
+        }
+    }
+
+    pub fn sync_wake(&mut self, ctx: &egui::Context, desktop_allowed: bool) {
+        let allowed = desktop_allowed && self.worker_ready
+            && self.snapshot["wake_enabled"].as_bool() == Some(true)
+            && self.snapshot["enabled"].as_bool() == Some(true);
+        self.set_wake_gate(allowed);
+        if let Some(id) = self.pending_wake.take().filter(|_| self.wake_allowed && !self.voice_active()) {
+            self.voice_screen = 0;
+            self.voice_anchor = ctx.input(|input| input.pointer.hover_pos());
+            self.voice_caption.clear();
+            self.voice_notice = None;
+            self.voice_requested = true;
+            self.send_voice_start(Some(id));
+        }
+    }
+
+    fn send_voice_start(&mut self, wake_id: Option<u64>) {
+        let mut command = json!({"type":"voice_start"});
+        if let Some(id) = wake_id {
+            command["wake_id"] = json!(id);
+        }
+        self.send(command);
+        if self.bridge.is_some() && self.snapshot["desktop_enabled"].as_bool() == Some(true) {
+            self.desktop_voice_request = Some(self.next_id);
+        }
     }
 
     fn receive_desktop(&mut self, event: &Value) {
@@ -340,6 +401,14 @@ impl Companion {
                 self.voice_notice=Some((message.into(),std::time::Instant::now()));
             },
             Some("desktop_request") => self.receive_desktop(&event),
+            Some("wake_state") => {
+                if let Some(state) = event["state"].as_str() {
+                    self.snapshot["wake_state"] = json!(state);
+                }
+            },
+            Some("wake_trigger") if self.wake_allowed => {
+                self.pending_wake = event["wake_id"].as_u64();
+            },
             Some("desktop_cancel") => {
                 if self.desktop_task.as_ref().is_some_and(|task| Some(task.id) == event["task"].as_u64()) {
                     self.desktop_task = None;
@@ -364,10 +433,7 @@ impl Companion {
         if self.bridge.as_mut().is_some_and(|b|b.failed.load(Ordering::Acquire) || b.child.try_wait().ok().flatten().is_some()) { self.bridge=None;self.reset_connection_state();self.error="Companion stopped. Close and reopen to reconnect.".into(); }
         if self.pending_voice && self.worker_ready && self.snapshot.is_object() && !self.snapshot["credential_loading"].as_bool().unwrap_or(false) {
             self.pending_voice=false;
-            self.send(json!({"type":"voice_start"}));
-            if self.bridge.is_some() && self.snapshot["desktop_enabled"].as_bool() == Some(true) {
-                self.desktop_voice_request = Some(self.next_id);
-            }
+            self.send_voice_start(None);
         }
         if !self.open { if let Some(id)=self.focus.take(){ctx.memory_mut(|m|m.request_focus(id));} }
     }
@@ -667,8 +733,9 @@ impl Companion {
     /// Voice status/caption is pointer-transparent and never captures app keyboard input.
     pub fn voice_bubble(&mut self, ctx:&egui::Context, theme:&Theme, animate:bool) -> Option<egui::Rect> {
         let active=self.voice_active();
+        let hearing_name = !active && self.wake_allowed && self.snapshot["wake_state"] == "heard";
         if self.voice_notice.as_ref().is_some_and(|(_,at)|at.elapsed().as_secs_f32()>=6.0){self.voice_notice=None;}
-        if (!active && self.voice_notice.is_none()) || self.voice_screen!=0{return None;}
+        if (!active && !hearing_name && self.voice_notice.is_none()) || self.voice_screen!=0{return None;}
         let screen=ctx.screen_rect();
         let width=(screen.width()-64.0).clamp(1.0,310.0);
         let anchor=self.voice_anchor.get_or_insert_with(||ctx.input(|i|i.pointer.hover_pos()).unwrap_or(screen.center()));
@@ -676,10 +743,11 @@ impl Companion {
             (anchor.y+24.0).clamp(screen.top()+16.0,(screen.bottom()-190.0).max(screen.top()+16.0)));
         let speaking=self.speaking();
         let muted=self.voice["muted"].as_bool()==Some(true);
+        let replaying=self.voice["replaying"].as_bool()==Some(true);
         let phase=ctx.input(|i|i.time) as f32;
         let pulse=if speaking && animate {0.5+0.5*(phase*std::f32::consts::TAU*0.9).sin()}else{0.0};
         let caption=self.voice_caption.chars().rev().take(180).collect::<String>().chars().rev().collect::<String>();
-        let status=if !active {"VOICE ENDED"} else if speaking {"SPEAKING"} else if self.pending_voice || self.voice_requested {"CONNECTING"} else if muted {"MICROPHONE MUTED"} else {"LISTENING"};
+        let status=if hearing_name {"DES HEARD YOU"} else if !active {"VOICE ENDED"} else if speaking {"SPEAKING"} else if self.pending_voice || self.voice_requested {"CONNECTING"} else if muted {"MICROPHONE MUTED"} else if replaying {"SENDING REQUEST"} else {"LISTENING"};
         let response=egui::Area::new(egui::Id::new("companion-voice-thought"))
             .order(egui::Order::Tooltip).fixed_pos(pos).interactable(false).show(ctx,|ui|{
                 crate::material::surface(ui,egui::Frame::NONE.inner_margin(16).corner_radius(ui::SURFACE_RADIUS)
@@ -701,6 +769,8 @@ impl Companion {
                         ui.label(RichText::new(caption).font(ui::display(14.0)).color(ui::TEXT));
                     } else if let Some(task) = &self.desktop_task {
                         ui.label(RichText::new(&task.progress).font(ui::display(12.0)).color(ui::SECONDARY));
+                    } else if hearing_name {
+                        ui.label(RichText::new("Capturing the rest of your request.").font(ui::display(12.0)).color(ui::SECONDARY));
                     } else if !active {
                         if let Some((message,_))=&self.voice_notice { ui.label(RichText::new(message).font(ui::display(13.0)).color(ui::TEXT)); }
                     } else {
@@ -968,6 +1038,34 @@ mod panel_flow_tests {
         let child=Command::new("python3").args(["-c","import time; time.sleep(30)"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let (tx,commands)=mpsc::sync_channel(16);let (events,rx)=mpsc::sync_channel(8);
         (Bridge {child,tx,rx,failed:Arc::new(AtomicBool::new(false))},commands,events)
+    }
+    #[test]
+    fn name_detection_requires_current_desktop_permission_before_starting_voice() {
+        let (bridge, commands, events) = fake_bridge();
+        let mut companion = Companion {
+            bridge: Some(bridge), worker_ready: true,
+            snapshot: json!({"wake_enabled":true,"enabled":true,"configured":true}),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        companion.sync_wake(&ctx, true);
+        assert_eq!(commands.try_recv().unwrap()["allowed"], true);
+        events.send(json!({"type":"wake_trigger","wake_id":11})).unwrap();
+        companion.pump(&ctx);
+        companion.sync_wake(&ctx, false);
+        assert_eq!(commands.try_recv().unwrap()["allowed"], false);
+        assert!(commands.try_recv().is_err());
+        assert!(!companion.voice_active());
+
+        companion.sync_wake(&ctx, true);
+        assert_eq!(commands.try_recv().unwrap()["allowed"], true);
+        events.send(json!({"type":"wake_trigger","wake_id":12})).unwrap();
+        companion.pump(&ctx);
+        assert!(commands.try_recv().is_err());
+        companion.sync_wake(&ctx, true);
+        assert_eq!(commands.try_recv().unwrap()["wake_id"], 12);
+        assert!(companion.voice_active());
+        assert!(!companion.open);
     }
     #[test]
     fn desktop_tasks_require_a_current_user_request() {

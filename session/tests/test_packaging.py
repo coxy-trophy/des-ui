@@ -47,6 +47,8 @@ for arg; do
             test -s "$arg/usr/share/des-ui/companion/service.py" || { echo 'companion service missing' >&2; exit 1; }
             test -s "$arg/usr/share/des-ui/companion/voice.py" || { echo 'companion voice missing' >&2; exit 1; }
             test -s "$arg/usr/share/des-ui/companion/desktop.py" || { echo 'companion desktop actions missing' >&2; exit 1; }
+            test -s "$arg/usr/share/des-ui/companion/wake.py" || { echo 'companion wake listener missing' >&2; exit 1; }
+            grep -q '^Recommends: .*libpocketsphinx5, pocketsphinx-en-us' "$arg/DEBIAN/control" || { echo 'companion wake packages missing' >&2; exit 1; }
             test ! -e "$arg/usr/share/des-ui/companion/test_service.py" || { echo 'companion tests packaged' >&2; exit 1; }
             grep -q '^Depends: .*python3-websocket' "$arg/DEBIAN/control" || { echo 'companion websocket dependency missing' >&2; exit 1; }
             test -x "$arg/usr/bin/des-hands" || { echo 'hand control missing from package' >&2; exit 1; }

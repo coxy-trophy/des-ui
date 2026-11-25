@@ -1004,6 +1004,11 @@ impl eframe::App for App {
         let companion_suppressed=self.lock.locked || self.polkit.active() || self.capture.marking() || self.capture.recording.is_some() || self.notices.quiet || self.shortcut_reference.open || self.quick.open || self.scratchpad.visible() || self.launcher.open || self.settings.open || self.music.open || self.notices.open || self.power_menu.open || (ctx.dragged_id().is_some() || ctx.input(|i|!i.focused)) || self.desktop.as_ref().is_some_and(|d|!d.connected() || d.state.focus.is_some() || d.state.covering().is_some() || d.overview.is_some());
         let _companion_bubble=self.companion.social_tick(ctx,companion_suppressed,&theme,animate);
         let voice_allowed=!self.lock.locked && !self.polkit.active() && !self.capture.marking();
+        let wake_allowed = voice_allowed && !self.lock.preparing()
+            && self.capture.recording.is_none()
+            && self.desktop.as_ref().is_some_and(|desktop| desktop.connected()
+                && !desktop.locked && !desktop.saver_active && !desktop.lock_requested && !desktop.idle_lock_requested);
+        self.companion.sync_wake(ctx, wake_allowed);
         if let Some(pointer)=self.desktop.as_mut().and_then(|d|d.companion_pointer.take()) {self.companion.set_voice_pointer(pointer);}
         let voice_caption=if voice_allowed {self.companion.voice_bubble(ctx,&theme,animate)}else{None};
         for command in self.companion.cursor_commands(voice_caption,voice_allowed,Instant::now()) {
