@@ -361,8 +361,56 @@ fn control_painter(ui: &Ui) -> egui::Painter {
     if !ui.is_enabled() { painter.set_opacity(0.4); }
     painter
 }
+
+pub(crate) fn keyboard_focus_visible(ctx: &egui::Context) -> bool {
+    let modality = ctx.input(|input| input.raw.events.iter().rev().find_map(|event| match event {
+        egui::Event::Key { pressed: true, .. } => Some(true),
+        egui::Event::PointerButton { pressed: true, .. }
+        | egui::Event::Touch { phase: egui::TouchPhase::Start, .. } => Some(false),
+        _ => None,
+    }));
+    let id = egui::Id::new(("keyboard-focus-visible", ctx.viewport_id()));
+    ctx.data_mut(|data| {
+        if let Some(keyboard) = modality {
+            data.insert_temp(id, keyboard);
+        }
+        data.get_temp(id).unwrap_or(true)
+    })
+}
+
+/// Keep logical focus for keyboard input without painting a ring after a pointer press.
+pub fn shows_focus(response: &Response) -> bool {
+    let keyboard = keyboard_focus_visible(&response.ctx);
+    keyboard && response.has_focus()
+}
+
+/// Egui's built-in widgets share an active stroke for keyboard and pointer input.
+pub fn install_focus_style(ctx: &egui::Context, accent: Color32) {
+    let id = egui::Id::new("focus-style-accent");
+    let installed = ctx.data_mut(|data| {
+        let installed = data.get_temp::<Color32>(id).is_some();
+        data.insert_temp(id, accent);
+        installed
+    });
+    if !installed {
+        ctx.on_begin_pass("keyboard focus style", std::sync::Arc::new(move |ctx| {
+            let accent = ctx.data(|data| data.get_temp(id)).unwrap_or(accent);
+            style_focus(ctx, accent);
+        }));
+    }
+    style_focus(ctx, accent);
+}
+
+fn style_focus(ctx: &egui::Context, accent: Color32) {
+    let keyboard = keyboard_focus_visible(ctx);
+    ctx.style_mut(|style| {
+        let stroke = if keyboard { accent } else { LINE_STRONG };
+        style.visuals.widgets.active.bg_stroke.color = stroke;
+        style.visuals.selection.stroke.color = stroke;
+    });
+}
 fn focus_outline(painter: &egui::Painter, response: &Response, theme: &Theme) {
-    if response.has_focus() {
+    if shows_focus(&response) {
         painter.rect_stroke(response.rect.shrink(1.0), CONTROL_RADIUS, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside);
     }
 }
@@ -605,7 +653,7 @@ pub fn round_icon_button(ui: &mut Ui, theme: &Theme, icon: Icon, size: f32, lit:
     if lit || active {
         painter.circle_filled(rect.center(), size / 2.0 - 1.0, if lit { theme.tint() } else { TRACK });
     }
-    if response.has_focus() {
+    if shows_focus(&response) {
         painter.circle_stroke(rect.center(), size / 2.0 - 1.0, Stroke::new(1.0_f32, theme.main));
     }
     paint_icon(&painter, rect, icon, color, lit);
@@ -760,7 +808,7 @@ pub fn pill_slider(ui: &mut Ui, theme: &Theme, width: f32, value: f32, name: &st
     }
     let centre = pos2(pill.left() + radius + 3.0, pill.center().y);
     icon(&painter, centre, if shown > 0.0 { GROUND } else { SECONDARY });
-    if response.has_focus() {
+    if shows_focus(&response) {
         painter.rect_stroke(pill.expand(2.0), radius + 2.0, Stroke::new(1.0_f32, TEXT), StrokeKind::Inside);
     }
     response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), shown as f64, name));
@@ -1166,14 +1214,16 @@ mod tests {
         }); });
         let at = bounds.center();
         for pressed in [true, false] {
-            let _ = ctx.run(egui::RawInput { events: vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }], ..Default::default() }, |ctx| {
+            let output = ctx.run(egui::RawInput { events: vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }], ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| { slider(ui, &theme, 150.0, 0.5, "Volume"); });
             });
+            assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.stroke.color == theme.main && rect.stroke.width > 0.0)));
         }
         let input = egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::End, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], ..Default::default() };
-        let _ = ctx.run(input, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
+        let output = ctx.run(input, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
             assert_eq!(slider(ui, &theme, 150.0, 0.5, "Volume"), Some(1.0));
         }); });
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.stroke.color == theme.main && rect.stroke.width > 0.0)));
     }
 
     #[test]

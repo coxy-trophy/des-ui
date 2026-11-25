@@ -1211,7 +1211,7 @@ fn filter_row(ui: &mut Ui, theme: &Theme, name: &str, count: usize, urgent: bool
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, format!("{name}, {count}")));
     let painter = ui.painter();
     if chosen { painter.rect_filled(rect, 8.0, theme.tint()); } else if response.hovered() { painter.rect_filled(rect, 8.0, ui::TRACK); }
-    if response.has_focus() { painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
     let mut x = rect.left() + 12.0;
     if urgent { painter.circle_filled(pos2(x + 3.0, rect.center().y), 3.0, ui::CAUTION); x += 14.0; }
     let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), ui::display(13.0), if chosen { ui::TEXT } else { ui::SECONDARY });

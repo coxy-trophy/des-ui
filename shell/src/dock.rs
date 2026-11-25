@@ -345,7 +345,7 @@ impl Dock {
                 let active=state.focus.is_some_and(|focus|item.windows.contains(&focus));
                 let selected=self.motion.keyboard && self.selection==n;
                 if response.hovered() || response.has_focus() || selected {ui.painter().rect_filled(rect,4.0,theme.tint());}
-                if response.has_focus() || selected {ui.painter().rect_stroke(rect,ui::CONTROL_RADIUS,egui::Stroke::new(1.0_f32,theme.main),egui::StrokeKind::Inside);}
+                if ui::shows_focus(&response) || selected {ui.painter().rect_stroke(rect,ui::CONTROL_RADIUS,egui::Stroke::new(1.0_f32,theme.main),egui::StrokeKind::Inside);}
                 if active {ui.painter().rect_filled(Rect::from_min_size(rect.left_top(),vec2(2.5,rect.height())),1.0,theme.main);}
                 let icon=Rect::from_min_size(rect.min+vec2(10.0,10.0),vec2(32.0,32.0));
                 self.icons.paint(ui,icon,item.entry.and_then(|i|self.entries[i].icon.as_deref()));

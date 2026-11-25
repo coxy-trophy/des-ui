@@ -1292,7 +1292,7 @@ fn tab(ui: &mut Ui, theme: &Theme, tab: Tab, animate: bool) -> Response {
     } else if response.hovered() {
         painter.rect_filled(surface, 9.0, ui::TRACK);
     }
-    if response.has_focus() { painter.rect_stroke(surface.expand(1.0), 10.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(surface.expand(1.0), 10.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
     let badge = Rect::from_center_size(pos2(surface.left() + 6.0 + badge_side / 2.0, surface.center().y), vec2(badge_side, badge_side));
     painter.rect_filled(badge, 6.0, if tab.selected { theme.main } else { ui::TRACK });
     painter.galley(badge.center() - number.size() / 2.0, number, number_ink);
@@ -1366,7 +1366,7 @@ impl App {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, available, "New terminal tab"));
             let fill = if !available { ui::TRACK } else if response.hovered() { theme.main.gamma_multiply(0.85) } else { theme.main };
             ui.painter().circle_filled(plus.center(), 16.0, fill);
-            if response.has_focus() { ui.painter().circle_stroke(plus.center(), 18.0, Stroke::new(1.0_f32, theme.main)); }
+            if ui::shows_focus(&response) { ui.painter().circle_stroke(plus.center(), 18.0, Stroke::new(1.0_f32, theme.main)); }
             let ink = Stroke::new(2.2_f32, if available { ui::GROUND } else { ui::LABEL });
             ui.painter().line_segment([plus.center() - vec2(6.0, 0.0), plus.center() + vec2(6.0, 0.0)], ink);
             ui.painter().line_segment([plus.center() - vec2(0.0, 6.0), plus.center() + vec2(0.0, 6.0)], ink);
@@ -1417,7 +1417,7 @@ impl App {
                         } else if response.hovered() {
                             painter.rect_filled(rect, 7.0, ui::TRACK);
                         }
-                        if response.has_focus() { painter.rect_stroke(rect, 7.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+                        if ui::shows_focus(&response) { painter.rect_stroke(rect, 7.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
                         let ink = if here { ui::GROUND } else if count > 0 { ui::TEXT } else { ui::LABEL };
                         painter.text(rect.center() - vec2(0.0, 1.0), egui::Align2::CENTER_CENTER, (workspace + 1).to_string(), ui::display_bold(11.5), ink);
                         // A mark on those that hold something.
@@ -1628,6 +1628,7 @@ fn apply_style(ctx: &egui::Context, theme: &Theme) {
     visuals.window_stroke = Stroke::new(1.0_f32, ui::LINE_STRONG);
     style.visuals = visuals;
     ctx.set_style(style);
+    ui::install_focus_style(ctx, theme.main);
 }
 
 fn main() -> eframe::Result {

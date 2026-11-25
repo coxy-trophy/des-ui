@@ -123,7 +123,7 @@ impl Launcher {
         if selected || response.hovered() || response.has_focus() {
             painter.rect_filled(rect,ui::SURFACE_RADIUS+2.0,if selected{theme.main.gamma_multiply(0.14)}else{ui::TRACK});
         }
-        if selected || response.has_focus(){painter.rect_stroke(rect,ui::SURFACE_RADIUS+2.0,Stroke::new(1.0_f32,theme.main),StrokeKind::Inside);}
+        if selected || ui::shows_focus(&response){painter.rect_stroke(rect,ui::SURFACE_RADIUS+2.0,Stroke::new(1.0_f32,theme.main),StrokeKind::Inside);}
         let icon=Rect::from_center_size(egui::pos2(rect.center().x,rect.top()+36.0),vec2(44.0,44.0));
         if item.kind=="APP"{
             if !self.icons.paint_found(ui,icon,item.icon.as_deref()) {

@@ -301,7 +301,7 @@ fn round(ui: &mut Ui, theme: &Theme, icon: ui::Icon, name: &str, warm: bool) -> 
     let tone = if warm { ui::CAUTION } else { ui::SECONDARY };
     let hovered = response.hovered() || response.has_focus();
     if hovered { painter.circle_filled(rect.center(), 20.0, if warm { ui::CAUTION.gamma_multiply(0.12) } else { ui::TRACK }); }
-    painter.circle_stroke(rect.center(), 19.5, Stroke::new(1.0_f32, if response.has_focus() { theme.main } else if warm { ui::CAUTION.gamma_multiply(0.6) } else { ui::LINE_STRONG }));
+    painter.circle_stroke(rect.center(), 19.5, Stroke::new(1.0_f32, if ui::shows_focus(&response) { theme.main } else if warm { ui::CAUTION.gamma_multiply(0.6) } else { ui::LINE_STRONG }));
     ui::paint_icon(painter, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), icon, if hovered && !warm { ui::TEXT } else { tone }, false);
     response.on_hover_text(name)
 }
@@ -460,7 +460,7 @@ fn round_tile(ui: &mut Ui, theme: &Theme, size: egui::Vec2, icon: ui::Icon, name
     let painter = ui.painter();
     painter.rect_filled(rect, 11.0, if response.hovered() { ui::TRACK } else { WELL });
     painter.rect_stroke(rect, 11.0, Stroke::new(1.0_f32, ui::LINE), StrokeKind::Inside);
-    if response.has_focus() { painter.rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(1.0_f32, ui::TEXT), StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(1.0_f32, ui::TEXT), StrokeKind::Inside); }
     let ink = if lit { ui::GROUND } else { ui::SECONDARY };
     let job = |text: &str, font: egui::FontId, color: egui::Color32, width: f32| {
         let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
@@ -514,7 +514,7 @@ fn switch_row(ui: &mut Ui, theme: &Theme, icon: RowIcon, name: &str, detail: &st
     let on_arrow = arrow_response.as_ref().is_some_and(|r| r.hovered());
     let painter = ui.painter();
     if response.hovered() && !on_arrow { painter.rect_filled(rect.shrink(2.0), 9.0, ui::TRACK); }
-    if response.has_focus() { painter.rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(1.0_f32, ui::TEXT), StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(1.0_f32, ui::TEXT), StrokeKind::Inside); }
     if rule { painter.hline(rect.x_range().shrink(10.0), rect.bottom(), Stroke::new(1.0_f32, ui::LINE)); }
     let disc = pos2(rect.left() + 23.0, rect.center().y);
     painter.circle_filled(disc, 13.0, if lit { theme.main } else { ui::LINE });

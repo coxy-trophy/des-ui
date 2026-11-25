@@ -103,7 +103,7 @@ impl Music {
         let galley = ui.painter().layout_job(job);
         ui.painter().galley(pos2(head.left(), head.center().y - galley.size().y / 2.0), galley, ui::LABEL);
         ui.painter().text(head.right_center(), Align2::RIGHT_CENTER, "OPEN ↗", ui::mono(10.5), if opener.hovered() { ui::TEXT } else { ui::SECONDARY });
-        if opener.has_focus() { ui.painter().rect_stroke(opener.rect, ui::CONTROL_RADIUS, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+        if ui::shows_focus(&opener) { ui.painter().rect_stroke(opener.rect, ui::CONTROL_RADIUS, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
         // The track, and the heart that keeps it.
         let mut a = line(ui, cover_row, "track");
         a.spacing_mut().item_spacing.x = 8.0;
