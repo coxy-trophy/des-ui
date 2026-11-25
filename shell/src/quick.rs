@@ -374,7 +374,6 @@ impl Quick {
 const ROW: f32 = 42.0;
 const LABEL: f32 = 13.0;
 const SLIDER: f32 = 22.0;
-const PERCENT: f32 = 40.0;
 /// How far a slider sits in from its group's left edge, as its label does.
 const INSET: f32 = 10.0;
 /// The fill of a group of rows inside a card: between the card and a track.
@@ -414,13 +413,12 @@ fn levels(ui: &mut Ui, theme: &Theme, brightness: Option<u8>, volume: Option<u8>
         ui.add_space(7.0);
         if let Some(level) = brightness {
             section_label(ui, "DISPLAY");
-            let width = ui.available_width() - PERCENT - INSET;
+            let width = ui.available_width() - 2.0 * INSET;
             let sun = |painter: &egui::Painter, c: egui::Pos2, color: egui::Color32| ui::paint_icon(painter, Rect::from_center_size(c, vec2(14.0, 14.0)), ui::Icon::Brightness, color, false);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(INSET);
                 let (picked, _) = ui::pill_slider(ui, theme, width, level.min(100) as f32 / 100.0, "Brightness", slider, false, &sun);
-                percent(ui, level);
                 if let Some(frac) = picked {
                     let to = ((frac * 100.0).round() as u8).max(5);
                     if to != level { *held_brightness = Some((to, now)); actions.push(Action::Change(Change::Brightness(to))); }
@@ -430,14 +428,13 @@ fn levels(ui: &mut Ui, theme: &Theme, brightness: Option<u8>, volume: Option<u8>
         if let Some(level) = volume {
             if brightness.is_some() { ui.add_space(6.0); }
             section_label(ui, "SOUND");
-            let width = ui.available_width() - PERCENT - INSET;
+            let width = ui.available_width() - 2.0 * INSET;
             let waves = ui::volume_waves(level);
             let speaker = move |painter: &egui::Painter, c: egui::Pos2, color: egui::Color32| ui::paint_volume(painter, c + vec2(2.0, 0.0), color, waves, level == 0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(INSET);
                 let (picked, mute) = ui::pill_slider(ui, theme, width, level.min(100) as f32 / 100.0, "Volume", slider, true, &speaker);
-                percent(ui, level);
                 if mute { actions.push(Action::Mute); }
                 if let Some(frac) = picked {
                     let to = (frac * 100.0).round() as u8;
@@ -486,12 +483,6 @@ fn round_tile(ui: &mut Ui, theme: &Theme, size: egui::Vec2, icon: ui::Icon, name
     response.on_hover_text(said).clicked() && on.is_some()
 }
 
-/// A level's percent, right-aligned in its own room beside a slider.
-fn percent(ui: &mut Ui, level: u8) {
-    let (rect, _) = ui.allocate_exact_size(vec2(PERCENT, 30.0), Sense::hover());
-    let galley = ui.painter().layout_no_wrap(format!("{level}%"), ui::mono(11.0), ui::TEXT);
-    ui.painter().galley(pos2(rect.right() - 11.0 - galley.size().x, rect.center().y - galley.size().y / 2.0), galley, ui::TEXT);
-}
 
 /// What a switch row's round icon shows.
 #[derive(Clone, Copy)]
