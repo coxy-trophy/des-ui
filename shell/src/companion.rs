@@ -507,7 +507,7 @@ impl Companion {
         let focused=ui.memory(|memory|memory.has_focus(input_id));
         let usable=enabled && configured;
         ui.painter().rect_filled(field,composer/2.0,ui::PANEL);
-        ui.painter().rect_stroke(field,composer/2.0,egui::Stroke::new(1.0_f32,if focused{theme.main}else if usable{ui::LINE_STRONG}else{ui::LINE}),egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(field,composer/2.0,egui::Stroke::new(1.0_f32,if focused && ui::keyboard_focus_visible(ui.ctx()){theme.main}else if usable{ui::LINE_STRONG}else{ui::LINE}),egui::StrokeKind::Inside);
         let mut row=ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(egui::vec2(6.0,5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row.spacing_mut().item_spacing.x=6.0;
         let can_attach=self.attachment.is_none() && self.capture_pending.is_none() && !self.voice_screen_pending;

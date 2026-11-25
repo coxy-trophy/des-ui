@@ -304,7 +304,7 @@ impl Menu {
             if armed { painter.circle_filled(centre, 44.0, ui::CAUTION.gamma_multiply(0.06)); }
             painter.circle_filled(centre, 38.0, fade(fill));
             painter.circle_stroke(centre, 37.5, Stroke::new(1.0_f32, fade(ring)));
-            if response.has_focus() { painter.circle_stroke(centre, 41.0, Stroke::new(1.0_f32, theme.main)); }
+            if ui::shows_focus(&response) { painter.circle_stroke(centre, 41.0, Stroke::new(1.0_f32, theme.main)); }
             paint_choice(painter, centre, *act, fade(ink));
             let (title, under) = if let Some((_, at)) = self.armed.filter(|_| armed) {
                 // A ring around it runs down the time left for the second click.

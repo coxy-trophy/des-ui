@@ -19,7 +19,7 @@ pub(super) fn glyph_button(ui: &mut Ui, theme: &Theme, glyph: Glyph, size: f32, 
     let response = response.on_hover_text(label);
     let hot = response.hovered() || response.has_focus();
     if hot { ui.painter().circle_filled(rect.center(), size / 2.0, ui::TRACK); }
-    if response.has_focus() { ui.painter().circle_stroke(rect.center(), size / 2.0, Stroke::new(1.0_f32, theme.main)); }
+    if ui::shows_focus(&response) { ui.painter().circle_stroke(rect.center(), size / 2.0, Stroke::new(1.0_f32, theme.main)); }
     let ink = if lit { theme.main } else if hot { ui::TEXT } else { ui::SECONDARY };
     paint_glyph(ui.painter(), rect.shrink(size * 0.24), glyph, ink, lit);
     response
@@ -83,7 +83,7 @@ fn nav_row(ui: &mut Ui, theme: &Theme, name: &str, chosen: bool, cover: Option<O
     let painter = ui.painter_at(rect);
     let hot = response.hovered() || response.has_focus();
     if chosen { painter.rect_filled(rect, ui::CONTROL_RADIUS, theme.main.gamma_multiply(0.16)); } else if hot { painter.rect_filled(rect, ui::CONTROL_RADIUS, ui::TRACK); }
-    if response.has_focus() { painter.rect_stroke(rect, ui::CONTROL_RADIUS, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(rect, ui::CONTROL_RADIUS, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
     let mut x = rect.left() + 10.0;
     if let Some(cover) = cover {
         let art = Rect::from_min_size(pos2(rect.left() + 6.0, rect.center().y - 14.0), vec2(28.0, 28.0));
@@ -193,7 +193,7 @@ impl Music {
                         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.as_str()));
                         let painter = ui.painter_at(rect);
                         painter.rect_filled(rect, 8.0, if response.hovered() || response.has_focus() { ui::TRACK } else { ui::PANEL });
-                        if response.has_focus() { painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+                        if ui::shows_focus(&response) { painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
                         let art = Rect::from_min_size(rect.min, vec2(56.0, 56.0));
                         match self.covers.get(ui.ctx(), cover.as_deref()) {
                             Some(texture) => { painter.image(texture.id(), art, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE); }
@@ -303,7 +303,7 @@ impl Music {
                     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{} — {}", item.name, item.by)));
                     let painter = ui.painter_at(rect);
                     if response.hovered() || response.has_focus() { painter.rect_filled(rect, 8.0, ui::PANEL); }
-                    if response.has_focus() { painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+                    if ui::shows_focus(&response) { painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
                     let art = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(tile - 12.0, tile - 12.0));
                     let cover = if ui.is_rect_visible(rect) { self.covers.get(ui.ctx(), item.cover.as_deref()) } else { None };
                     match cover {
@@ -478,7 +478,7 @@ pub(super) fn play_button(ui: &mut Ui, theme: &Theme, playing: bool, size: f32) 
     let response = response.on_hover_text(label);
     let painter = ui.painter();
     painter.circle_filled(rect.center(), size / 2.0, if response.hovered() { Color32::WHITE } else { ui::TEXT });
-    if response.has_focus() { painter.circle_stroke(rect.center(), size / 2.0 + 2.0, Stroke::new(1.5_f32, theme.main)); }
+    if ui::shows_focus(&response) { painter.circle_stroke(rect.center(), size / 2.0 + 2.0, Stroke::new(1.5_f32, theme.main)); }
     let c = rect.center();
     if playing {
         painter.rect_filled(Rect::from_center_size(c - vec2(4.5, 0.0) * k, vec2(4.0, 15.0) * k), 1.0, ui::GROUND);

@@ -301,7 +301,7 @@ impl Calculator {
                 let ink = if equals { ui::GROUND } else if operator { theme.main } else if function { ui::SECONDARY } else { ui::TEXT };
                 let painter = ui.painter();
                 painter.rect_filled(place, 12.0, fill);
-                if response.has_focus() { painter.rect_stroke(place, 12.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+                if ui::shows_focus(&response) { painter.rect_stroke(place, 12.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
                 let font = if function && !matches!(press, Press::Open | Press::Close) { ui::display(16.0) } else { ui::display_bold(20.0) };
                 painter.text(place.center(), Align2::CENTER_CENTER, *label, font, ink);
                 if response.clicked() { pressed = Some(*press); }

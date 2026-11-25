@@ -399,7 +399,7 @@ impl Default for Settings {
 }
 
 /// The arrangement the compositor reports, as choices.
-fn current_choices(monitors: &[DisplayInfo]) -> Vec<DisplayChoice> {
+pub(crate) fn current_choices(monitors: &[DisplayInfo]) -> Vec<DisplayChoice> {
     monitors
         .iter()
         .map(|monitor| DisplayChoice {
@@ -1322,7 +1322,7 @@ impl Settings {
                 let chosen = index == self.selected_display;
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, if chosen { theme.tint() } else { ui::PANEL });
-                let line = if chosen || response.has_focus() { theme.main } else if response.hovered() { ui::SECONDARY } else { ui::LINE_STRONG };
+                let line = if chosen || ui::shows_focus(&response) { theme.main } else if response.hovered() { ui::SECONDARY } else { ui::LINE_STRONG };
                 painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, line), StrokeKind::Inside);
                 let lit = choice.setup.usage != Usage::Off;
                 painter.text(rect.left_top() + vec2(10.0, 8.0), Align2::LEFT_TOP, &choice.name, ui::mono(12.0), if lit { ui::TEXT } else { ui::LABEL });
@@ -1650,7 +1650,7 @@ impl Settings {
             for (path, texture) in &faces.shown {
                 let (tile, response) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::click());
                 ui.painter().image(texture.id(), tile, whole, egui::Color32::WHITE);
-                let line = if response.hovered() || response.has_focus() { theme.main } else { ui::LINE_STRONG };
+                let line = if response.hovered() || ui::shows_focus(&response) { theme.main } else { ui::LINE_STRONG };
                 ui.painter().rect_stroke(tile, ui::CONTROL_RADIUS, Stroke::new(1.0_f32, line), StrokeKind::Inside);
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                 if response.on_hover_text(name).clicked() {
@@ -1992,7 +1992,7 @@ fn nav_item(ui: &mut Ui, theme: &Theme, width: f32, title: &str, hint: &str, cur
     let lit = response.hovered() || response.has_focus();
     let fill = if current { theme.main.gamma_multiply(0.16) } else if lit { ui::TRACK } else { Color32::TRANSPARENT };
     ui.painter().rect_filled(rect, ui::CONTROL_RADIUS, fill);
-    if response.has_focus() {
+    if ui::shows_focus(&response) {
         ui.painter().rect_stroke(rect, ui::CONTROL_RADIUS, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside);
     }
     let color = if current || lit { ui::TEXT } else if dim { ui::LABEL } else { ui::SECONDARY };
@@ -2026,7 +2026,7 @@ fn entry_row(ui: &mut Ui, theme: &Theme, crumb: Option<&str>, title: &str, about
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, ui::CONTROL_RADIUS, ui::TRACK);
     }
-    if response.has_focus() {
+    if ui::shows_focus(&response) {
         ui.painter().rect_stroke(rect, ui::CONTROL_RADIUS, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside);
     }
     let mut top = rect.left_top() + vec2(PAD, 8.0);
@@ -2068,7 +2068,7 @@ pub(crate) fn segmented<T: PartialEq + Copy>(ui: &mut Ui, theme: &Theme, current
         } else if response.hovered() {
             ui.painter().rect_filled(rect, ui::CONTROL_RADIUS, ui::PANEL);
         }
-        if response.has_focus() {
+        if ui::shows_focus(&response) {
             ui.painter().rect_stroke(rect, ui::CONTROL_RADIUS, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside);
         }
         let color = if chosen || response.hovered() { ui::TEXT } else { ui::SECONDARY };

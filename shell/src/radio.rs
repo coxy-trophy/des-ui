@@ -1269,7 +1269,7 @@ fn quick_head(ui: &mut Ui, theme: &Theme, name: &str, working: Option<&str>, pow
         let (back, response) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Back to quick settings"));
         ui.painter().rect_filled(back, 8.0, if response.hovered() { ui::LINE } else { ui::TRACK });
-        if response.has_focus() { ui.painter().rect_stroke(back, 8.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+        if ui::shows_focus(&response) { ui.painter().rect_stroke(back, 8.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
         let c = back.center();
         ui.painter().line(vec![c + vec2(2.5, -5.0), c + vec2(-2.5, 0.0), c + vec2(2.5, 5.0)], Stroke::new(1.8_f32, ui::TEXT));
         if response.on_hover_text("Back · Esc closes").clicked() { *exit = QuickExit::Back; }
@@ -1305,7 +1305,7 @@ fn quick_row(ui: &mut Ui, theme: &Theme, lead: Lead, name: &str, locked: bool, s
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{name}, {}", state.to_lowercase())));
     let painter = ui.painter_at(rect);
     if live { painter.rect_filled(rect, 10.0, theme.main.gamma_multiply(0.14)); } else if response.hovered() { painter.rect_filled(rect, 10.0, ui::TRACK); }
-    if response.has_focus() { painter.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
     let lead_at = rect.left_center() + vec2(18.0, 0.0);
     match lead {
         Lead::Signal(signal) => {

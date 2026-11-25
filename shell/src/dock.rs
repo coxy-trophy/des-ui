@@ -345,7 +345,7 @@ impl Dock {
                 let active=state.focus.is_some_and(|focus|item.windows.contains(&focus));
                 let selected=self.motion.keyboard && self.selection==n;
                 if response.hovered() || response.has_focus() || selected {ui.painter().rect_filled(rect,4.0,theme.tint());}
-                if response.has_focus() || selected {ui.painter().rect_stroke(rect,ui::CONTROL_RADIUS,egui::Stroke::new(1.0_f32,theme.main),egui::StrokeKind::Inside);}
+                if ui::shows_focus(&response) || selected {ui.painter().rect_stroke(rect,ui::CONTROL_RADIUS,egui::Stroke::new(1.0_f32,theme.main),egui::StrokeKind::Inside);}
                 if active {ui.painter().rect_filled(Rect::from_min_size(rect.left_top(),vec2(2.5,rect.height())),1.0,theme.main);}
                 let icon=Rect::from_min_size(rect.min+vec2(10.0,10.0),vec2(32.0,32.0));
                 self.icons.paint(ui,icon,item.entry.and_then(|i|self.entries[i].icon.as_deref()));
@@ -397,7 +397,7 @@ impl Dock {
                                 if ui.button("Activate").clicked(){output.action=Some(Action::Command(Command::Activate(index)));ui.close_menu();}
                                 for workspace in 0..des_common::ipc::WORKSPACES {if ui.button(format!("Move to workspace {}",workspace+1)).clicked(){output.action=Some(Action::Command(Command::SendTo(index,workspace)));ui.close_menu();}}
                                 if state.screens>1 && ui.button("Move to next display").clicked(){output.action=Some(Action::Command(Command::Move(index)));ui.close_menu();}
-                                if ui.button(if app.pinned{"Leave picture in picture"}else{"Picture in picture"}).clicked(){output.action=Some(Action::Command(if app.pinned{Command::Unpin}else{Command::Pin(index)}));ui.close_menu();}
+                                if app.screen == 0 && ui.button(if app.pinned{"Leave picture in picture"}else{"Picture in picture"}).clicked(){output.action=Some(Action::Command(if app.pinned{Command::Unpin}else{Command::Pin(index)}));ui.close_menu();}
                                 if ui.button("Close window").clicked(){output.action=Some(Action::Command(Command::Close(index)));ui.close_menu();}
                             }) {menu_open=true;popup_area=Some(popup_area.map_or(menu.response.rect,|r|r.union(menu.response.rect)));}
                         });

@@ -10,6 +10,7 @@ mod bird;
 mod calculator;
 mod app_icons;
 mod dock;
+mod display_switch;
 mod extended;
 mod capture;
 mod companion;
@@ -181,8 +182,6 @@ struct App {
     desktop: Option<Desktop>,
     launcher: Launcher,
     dock: dock::Dock,
-    secondary_docks: std::collections::BTreeMap<usize,dock::Dock>,
-    secondary_areas: std::collections::BTreeMap<usize,Option<(i32,i32,i32,i32)>>,
     restore: Option<(session_restore::Restore, Vec<apps::AppEntry>, Instant)>,
     restore_placements: std::collections::VecDeque<(session_restore::Placement,String)>,
     restore_workspace: Option<usize>,
@@ -270,6 +269,8 @@ struct App {
     agenda: agenda::Agenda,
     /// The pull-down of things changed many times a day.
     quick: quick::Quick,
+    display_switch: display_switch::Switcher,
+    display_dock: Option<usize>,
     /// The meter shown when the volume or brightness changes from outside.
     osd: osd::Osd,
     /// The centre of the status strip (island.rs), and the room it had this frame.
@@ -427,8 +428,6 @@ impl App {
             desktop,
             launcher,
             dock: dock::Dock::default(),
-            secondary_docks: Default::default(),
-            secondary_areas: Default::default(),
             restore: None,
             restore_placements: Default::default(),
             restore_workspace: None,
@@ -482,6 +481,8 @@ impl App {
             polkit,
             agenda,
             quick: quick::Quick::default(),
+            display_switch: display_switch::Switcher::default(),
+            display_dock: None,
             osd: osd::Osd::default(),
             island: island::Island::default(),
             island_room: egui::Rect::NOTHING,
@@ -1105,13 +1106,18 @@ impl App {
 
     /// Application switching no longer opens a right-panel Apps destination.
     fn focus_apps(&mut self, screen: usize) {
-        if screen > 0 { self.secondary_docks.entry(screen).or_default().reveal_keyboard(); return; }
         self.shortcut_reference.close();
         self.quick.open = false;
+        self.display_switch.open = false;
         self.scratchpad.close_now();
         self.companion.blur_text();
         self.fs.blur();
         self.dock.reset();
+        self.display_dock = (screen > 0 && self.desktop.is_some()).then_some(screen);
+        if self.display_dock.is_some() {
+            self.dock.reveal_keyboard();
+            return;
+        }
         if self.desktop.is_some() {
             self.send(Command::Overview);
         } else {
@@ -1123,7 +1129,7 @@ impl App {
     fn take_shortcuts(&mut self, ctx: &egui::Context) -> Vec<Event> {
         if self.companion.open || self.dock.captures_keyboard() || self.connect.has_keyboard() { return Vec::new(); }
         let files_modal = self.files_browser.as_ref().is_some_and(files::Window::captures_keyboard) && !self.scratchpad.visible() && !self.quick.open;
-        if self.polkit.active() || self.shortcut_reference.open || self.settings.shortcut_capture_active() || files_modal || (self.settings.open && self.settings.appearance_editor.picker_open()) {
+        if self.polkit.active() || self.shortcut_reference.open || self.display_switch.open || self.settings.shortcut_capture_active() || files_modal || (self.settings.open && self.settings.appearance_editor.picker_open()) {
             return Vec::new();
         }
         let mut rest = Vec::new();
@@ -1292,7 +1298,7 @@ fn tab(ui: &mut Ui, theme: &Theme, tab: Tab, animate: bool) -> Response {
     } else if response.hovered() {
         painter.rect_filled(surface, 9.0, ui::TRACK);
     }
-    if response.has_focus() { painter.rect_stroke(surface.expand(1.0), 10.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(surface.expand(1.0), 10.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
     let badge = Rect::from_center_size(pos2(surface.left() + 6.0 + badge_side / 2.0, surface.center().y), vec2(badge_side, badge_side));
     painter.rect_filled(badge, 6.0, if tab.selected { theme.main } else { ui::TRACK });
     painter.galley(badge.center() - number.size() / 2.0, number, number_ink);
@@ -1366,7 +1372,7 @@ impl App {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, available, "New terminal tab"));
             let fill = if !available { ui::TRACK } else if response.hovered() { theme.main.gamma_multiply(0.85) } else { theme.main };
             ui.painter().circle_filled(plus.center(), 16.0, fill);
-            if response.has_focus() { ui.painter().circle_stroke(plus.center(), 18.0, Stroke::new(1.0_f32, theme.main)); }
+            if ui::shows_focus(&response) { ui.painter().circle_stroke(plus.center(), 18.0, Stroke::new(1.0_f32, theme.main)); }
             let ink = Stroke::new(2.2_f32, if available { ui::GROUND } else { ui::LABEL });
             ui.painter().line_segment([plus.center() - vec2(6.0, 0.0), plus.center() + vec2(6.0, 0.0)], ink);
             ui.painter().line_segment([plus.center() - vec2(0.0, 6.0), plus.center() + vec2(0.0, 6.0)], ink);
@@ -1417,7 +1423,7 @@ impl App {
                         } else if response.hovered() {
                             painter.rect_filled(rect, 7.0, ui::TRACK);
                         }
-                        if response.has_focus() { painter.rect_stroke(rect, 7.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+                        if ui::shows_focus(&response) { painter.rect_stroke(rect, 7.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
                         let ink = if here { ui::GROUND } else if count > 0 { ui::TEXT } else { ui::LABEL };
                         painter.text(rect.center() - vec2(0.0, 1.0), egui::Align2::CENTER_CENTER, (workspace + 1).to_string(), ui::display_bold(11.5), ink);
                         // A mark on those that hold something.
@@ -1628,6 +1634,7 @@ fn apply_style(ctx: &egui::Context, theme: &Theme) {
     visuals.window_stroke = Stroke::new(1.0_f32, ui::LINE_STRONG);
     style.visuals = visuals;
     ctx.set_style(style);
+    ui::install_focus_style(ctx, theme.main);
 }
 
 fn main() -> eframe::Result {

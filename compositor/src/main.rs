@@ -75,7 +75,8 @@ Keys (hold Super, or Ctrl+Alt):
                        gap between windows)
   Enter                Make the window in use the master, the first column
   F                    Full screen for the current display, or undo that
-  P                    Keep the current application in a corner above everything,
+  P                    Switch display mode
+  Shift+P              Keep the current application in a corner above everything,
                        on every workspace, or put it back where it was
   [  ]  \\              Collapse or open the left, right and bottom panels
   Shift+R              Restart the shell, to load a newly installed build (its

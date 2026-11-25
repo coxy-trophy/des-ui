@@ -301,7 +301,7 @@ fn round(ui: &mut Ui, theme: &Theme, icon: ui::Icon, name: &str, warm: bool) -> 
     let tone = if warm { ui::CAUTION } else { ui::SECONDARY };
     let hovered = response.hovered() || response.has_focus();
     if hovered { painter.circle_filled(rect.center(), 20.0, if warm { ui::CAUTION.gamma_multiply(0.12) } else { ui::TRACK }); }
-    painter.circle_stroke(rect.center(), 19.5, Stroke::new(1.0_f32, if response.has_focus() { theme.main } else if warm { ui::CAUTION.gamma_multiply(0.6) } else { ui::LINE_STRONG }));
+    painter.circle_stroke(rect.center(), 19.5, Stroke::new(1.0_f32, if ui::shows_focus(&response) { theme.main } else if warm { ui::CAUTION.gamma_multiply(0.6) } else { ui::LINE_STRONG }));
     ui::paint_icon(painter, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), icon, if hovered && !warm { ui::TEXT } else { tone }, false);
     response.on_hover_text(name)
 }
@@ -374,7 +374,6 @@ impl Quick {
 const ROW: f32 = 42.0;
 const LABEL: f32 = 13.0;
 const SLIDER: f32 = 22.0;
-const PERCENT: f32 = 40.0;
 /// How far a slider sits in from its group's left edge, as its label does.
 const INSET: f32 = 10.0;
 /// The fill of a group of rows inside a card: between the card and a track.
@@ -414,13 +413,12 @@ fn levels(ui: &mut Ui, theme: &Theme, brightness: Option<u8>, volume: Option<u8>
         ui.add_space(7.0);
         if let Some(level) = brightness {
             section_label(ui, "DISPLAY");
-            let width = ui.available_width() - PERCENT - INSET;
+            let width = ui.available_width() - 2.0 * INSET;
             let sun = |painter: &egui::Painter, c: egui::Pos2, color: egui::Color32| ui::paint_icon(painter, Rect::from_center_size(c, vec2(14.0, 14.0)), ui::Icon::Brightness, color, false);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(INSET);
                 let (picked, _) = ui::pill_slider(ui, theme, width, level.min(100) as f32 / 100.0, "Brightness", slider, false, &sun);
-                percent(ui, level);
                 if let Some(frac) = picked {
                     let to = ((frac * 100.0).round() as u8).max(5);
                     if to != level { *held_brightness = Some((to, now)); actions.push(Action::Change(Change::Brightness(to))); }
@@ -430,14 +428,13 @@ fn levels(ui: &mut Ui, theme: &Theme, brightness: Option<u8>, volume: Option<u8>
         if let Some(level) = volume {
             if brightness.is_some() { ui.add_space(6.0); }
             section_label(ui, "SOUND");
-            let width = ui.available_width() - PERCENT - INSET;
+            let width = ui.available_width() - 2.0 * INSET;
             let waves = ui::volume_waves(level);
             let speaker = move |painter: &egui::Painter, c: egui::Pos2, color: egui::Color32| ui::paint_volume(painter, c + vec2(2.0, 0.0), color, waves, level == 0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(INSET);
                 let (picked, mute) = ui::pill_slider(ui, theme, width, level.min(100) as f32 / 100.0, "Volume", slider, true, &speaker);
-                percent(ui, level);
                 if mute { actions.push(Action::Mute); }
                 if let Some(frac) = picked {
                     let to = (frac * 100.0).round() as u8;
@@ -460,7 +457,7 @@ fn round_tile(ui: &mut Ui, theme: &Theme, size: egui::Vec2, icon: ui::Icon, name
     let painter = ui.painter();
     painter.rect_filled(rect, 11.0, if response.hovered() { ui::TRACK } else { WELL });
     painter.rect_stroke(rect, 11.0, Stroke::new(1.0_f32, ui::LINE), StrokeKind::Inside);
-    if response.has_focus() { painter.rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(1.0_f32, ui::TEXT), StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(1.0_f32, ui::TEXT), StrokeKind::Inside); }
     let ink = if lit { ui::GROUND } else { ui::SECONDARY };
     let job = |text: &str, font: egui::FontId, color: egui::Color32, width: f32| {
         let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
@@ -486,12 +483,6 @@ fn round_tile(ui: &mut Ui, theme: &Theme, size: egui::Vec2, icon: ui::Icon, name
     response.on_hover_text(said).clicked() && on.is_some()
 }
 
-/// A level's percent, right-aligned in its own room beside a slider.
-fn percent(ui: &mut Ui, level: u8) {
-    let (rect, _) = ui.allocate_exact_size(vec2(PERCENT, 30.0), Sense::hover());
-    let galley = ui.painter().layout_no_wrap(format!("{level}%"), ui::mono(11.0), ui::TEXT);
-    ui.painter().galley(pos2(rect.right() - 11.0 - galley.size().x, rect.center().y - galley.size().y / 2.0), galley, ui::TEXT);
-}
 
 /// What a switch row's round icon shows.
 #[derive(Clone, Copy)]
@@ -514,7 +505,7 @@ fn switch_row(ui: &mut Ui, theme: &Theme, icon: RowIcon, name: &str, detail: &st
     let on_arrow = arrow_response.as_ref().is_some_and(|r| r.hovered());
     let painter = ui.painter();
     if response.hovered() && !on_arrow { painter.rect_filled(rect.shrink(2.0), 9.0, ui::TRACK); }
-    if response.has_focus() { painter.rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(1.0_f32, ui::TEXT), StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(1.0_f32, ui::TEXT), StrokeKind::Inside); }
     if rule { painter.hline(rect.x_range().shrink(10.0), rect.bottom(), Stroke::new(1.0_f32, ui::LINE)); }
     let disc = pos2(rect.left() + 23.0, rect.center().y);
     painter.circle_filled(disc, 13.0, if lit { theme.main } else { ui::LINE });

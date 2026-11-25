@@ -42,6 +42,7 @@ enum Action {
     Notifications,
     /// Super+A: the quick settings, over whatever is in view.
     Quick,
+    DisplaySwitch,
     /// The power key, or its shortcut.
     Power,
     Shot(des_common::ipc::ShotMode),
@@ -107,6 +108,7 @@ fn desktop_shortcut(bindings: &des_common::shortcuts::Bindings, chord: &des_comm
         "desktop.music" => Action::Music,
         "desktop.notifications" => Action::Notifications,
         "desktop.quick" => Action::Quick,
+        "desktop.displays" => Action::DisplaySwitch,
         "desktop.power" => Action::Power,
         "desktop.split" => Action::Split,
         "desktop.cycle_layout" => Action::CycleLayout,
@@ -753,11 +755,13 @@ impl DesComp {
                     Some(Action::MoveDisplay) => self.move_active(),
                     Some(Action::Dock) if self.picking => {},
                     Some(Action::Dock) => {
-                        let pointer=self.seat.get_pointer().unwrap().current_location();
-                        self.dock_keyboard_screen=self.screen_at(pointer);
-                        self.dock_keyboard = true;
+                        let pointer = self.seat.get_pointer().unwrap().current_location();
+                        let screen = self.screen_at(pointer);
+                        // The shell routes the secondary Apps panel through its primary dock.
+                        self.dock_keyboard_screen = 0;
+                        self.dock_keyboard = screen == 0;
                         self.arrange();
-                        self.tell(des_common::ipc::Event::dock_on(self.dock_keyboard_screen));
+                        self.tell(des_common::ipc::Event::dock_on(screen));
                     }
                     Some(Action::Launcher) => self.open_launcher(),
                     Some(Action::Settings) => self.open_settings(),
@@ -771,6 +775,7 @@ impl DesComp {
                     Some(Action::Music) => self.open_music(),
                     Some(Action::Notifications) => self.ask_notifications(),
                     Some(Action::Quick) => self.ask_quick(),
+                    Some(Action::DisplaySwitch) => self.ask_display_switch(),
                     // Behind the lock there is no menu to show: the key puts the machine to sleep.
                     // Nothing behind the lock is to be pictured.
                     Some(Action::Shot(_)) if self.locked => {}

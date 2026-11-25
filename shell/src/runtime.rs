@@ -76,7 +76,6 @@ impl eframe::App for App {
             if std::mem::take(&mut desktop.island_away) {self.island.close(); ctx.request_repaint();}
             for screen in std::mem::take(&mut desktop.dock_dismissed) {
                 if screen==0 {self.dock.dismiss_keyboard(ctx);}
-                else if let Some(dock)=self.secondary_docks.get_mut(&screen){dock.dismiss_keyboard(ctx);}
             }
             companion_controls=std::mem::take(&mut desktop.companion_controls);
             companion_voice_requested=std::mem::take(&mut desktop.companion_voice_requested);
@@ -85,7 +84,16 @@ impl eframe::App for App {
             else if desktop.launcher_requested || desktop.settings_requested || desktop.music_requested || desktop.notifications_requested || desktop.quick_requested || desktop.power_requested {self.companion.blur_text();}
             shortcut_requested = std::mem::take(&mut desktop.shortcuts_requested);
             if desktop.launcher_requested || desktop.settings_requested || desktop.music_requested || desktop.notifications_requested || desktop.quick_requested || desktop.power_requested { self.shortcut_reference.close(); }
-            if !desktop.connected() { self.dock_area = None; self.overlay_area = None; self.secondary_areas.clear();self.dock_keyboard.clear(); }
+            if !desktop.connected() { self.dock_area = None; self.overlay_area = None; self.dock_keyboard.clear(); self.display_switch.open = false; }
+            if std::mem::take(&mut desktop.display_switch_requested) {
+                self.display_switch.toggle();
+                self.display_dock = None;
+                self.dock.reset();
+                self.quick.open = false;
+                self.shortcut_reference.close();
+                self.scratchpad.close_now();
+                self.companion.blur_text();
+            }
             if let Some(screen)=desktop.dock_screen_requested.take(){
                 if screen<desktop.state.screens {apps_requested=Some(screen); }
             }
@@ -286,6 +294,8 @@ impl eframe::App for App {
             power::Act::Suspend.run();
         }
         if self.lock.locked {
+            self.display_switch.open = false;
+            self.display_dock = None;
             self.island.close();
             self.lift_island(None);
             self.close_saver_preview();
@@ -385,6 +395,8 @@ impl eframe::App for App {
         if let Some(path) = files::take_request(ctx) { self.open_files(path); }
         if self.polkit.active() { self.shortcut_reference.close(); }
         if self.polkit.active() || self.capture.marking() || self.lock.locked { self.companion.close(); }
+        let display_dock_keys = self.display_dock.map(|_| self.dock.reserve_keyboard(ctx));
+        let display_mode_keys = shortcuts::take_modal_input(ctx, self.display_switch.open);
         let events = self.take_shortcuts(ctx);
         let mut reference_input = shortcuts::take_modal_input(ctx, self.shortcut_reference.open || self.companion.open);
         if self.launcher.open || self.settings.open || self.music.open || self.notices.open || self.power_menu.open || self.calculator.open {
@@ -882,7 +894,9 @@ impl eframe::App for App {
             self.config.side_panel_behavior == des_common::PanelBehavior::Collapse, line, &stage);
 
         if self.capture.marking() { self.dock.reset(); }
-        let dock = apps_output;
+        let dock = display_dock_keys.and_then(|keys| {
+            self.show_display_dock(ctx, &theme, state.as_ref(), keys)
+        }).unwrap_or(apps_output);
         let dock_area = dock.overlay.map(|rect| (
             rect.left().floor() as i32, rect.top().floor() as i32,
             rect.width().ceil() as i32 + 1, rect.height().ceil() as i32 + 1,
@@ -1008,9 +1022,20 @@ impl eframe::App for App {
                 }
             } else { self.companion.capture_failed(id, "Screen capture requires the DEs-UI compositor."); }
         }
-        let overlay_area = if self.shortcut_reference.open {Some(screen)} else {quick_area.or(chat_area).or(scratch)}.map(scratchpad::area);
+        if self.polkit.active() || self.capture.marking() {
+            self.display_switch.open = false;
+        }
+        let display_mode_area = if self.display_switch.open {
+            if let Some(desktop) = &self.desktop {
+                ctx.input_mut(|input| input.events.extend(display_mode_keys));
+                let (area, command) = self.display_switch.show(ctx, &theme, &desktop.displays);
+                if let Some(command) = command { self.send(command); }
+                area
+            } else { None }
+        } else { None };
+        let overlay_area = if self.shortcut_reference.open {Some(screen)} else {display_mode_area.or(quick_area).or(chat_area).or(scratch)}.map(scratchpad::area);
         if scratchpad::changed(&mut self.overlay_area, overlay_area) {
-            self.send(Command::CompanionChat(self.companion.open && chat_area.is_some() && quick_area.is_none()));
+            self.send(Command::CompanionChat(self.companion.open && chat_area.is_some() && quick_area.is_none() && display_mode_area.is_none()));
             self.send(Command::Overlay(overlay_area));
         }
         // The rounded surfaces among what is lifted above the applications: the
@@ -1195,6 +1220,7 @@ impl App {
             apps: state.map(|state| state.app_count()),
             song,
             recording: self.capture.recording.map(|since| since.elapsed()),
+            hands: self.desktop.as_ref().map_or(des_common::ipc::Hands::Off, |desktop| desktop.hands),
             level,
             arriving,
             waiting,
@@ -1220,6 +1246,7 @@ impl App {
             island::Deed::Music(word) => { self.music.command(word); None }
             island::Deed::OpenMusic => { self.island.close(); if !self.music.open { self.toggle_music(); } None }
             island::Deed::StopRecording => { self.toggle_recording(); None }
+            island::Deed::ToggleHands => { self.send(Command::ToggleHands); None }
             island::Deed::OpenNotes => { self.island.close(); if !self.notices.open { self.toggle_notices(); } None }
             island::Deed::Holding(id) => {
                 let frame = std::time::Duration::from_secs_f32(ctx.input(|input| input.unstable_dt).clamp(0.0, 0.25));

@@ -222,7 +222,7 @@ fn integrity_row(ui: &mut Ui, theme: &Theme, line: &crate::desos::Line) {
     let lit = response.hovered() || response.has_focus();
     ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, "INTEGRITY", ui::mono(11.5), if lit { ui::SECONDARY } else { ui::LABEL });
     ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, line.value, ui::mono(11.5), crate::desos_view::tone_color(line.tone));
-    if response.has_focus() {
+    if ui::shows_focus(&response) {
         ui.painter().rect_stroke(rect.expand2(vec2(3.0, 2.0)), ui::CONTROL_RADIUS, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside);
     }
     response.widget_info(|| eframe::egui::WidgetInfo::labeled(eframe::egui::WidgetType::Button, true, format!("Integrity: {}", line.value.to_lowercase())));
@@ -477,7 +477,7 @@ pub fn tabs(ui: &mut Ui, theme: &Theme, labels: &[&str], chosen: usize) -> Optio
         let on = index == chosen;
         if on { ui.painter().rect_filled(rect, ui::SURFACE_RADIUS - 2.0, theme.main.gamma_multiply(0.22)); ui.painter().rect_stroke(rect, ui::SURFACE_RADIUS - 2.0, Stroke::new(1.0_f32, theme.main.gamma_multiply(0.6)), StrokeKind::Inside); }
         else if response.hovered() { ui.painter().rect_filled(rect, ui::SURFACE_RADIUS - 2.0, ui::LINE); }
-        if response.has_focus() { ui.painter().rect_stroke(rect, ui::SURFACE_RADIUS - 2.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
+        if ui::shows_focus(&response) { ui.painter().rect_stroke(rect, ui::SURFACE_RADIUS - 2.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
         ui.painter().galley(rect.center() - galley.size() / 2.0, galley, if on || response.hovered() { ui::TEXT } else { ui::SECONDARY });
         if response.clicked() { clicked = Some(index); }
         x += width + 4.0;
@@ -897,11 +897,11 @@ pub fn status(
             des_common::ipc::Hands::Following => Some(("CAMERA ON · HAND", theme.main, "The camera is on, and your hand moves the pointer. Click to turn it off.")),
             des_common::ipc::Hands::Failed => Some(("HAND CONTROL STOPPED", ui::CAUTION, "Hand control could not go on: is the camera there, and free? Click to try again.")),
         };
-        if let Some((text, ink, hint)) = hand {
+        if !status_island && let Some((text, ink, hint)) = hand {
             let label = crate::shortcuts::hint(ui.ctx(), hint, "desktop.hands");
             clicks.hands = strip_pill(ui, &[Piece::Text(format!("● {text}"), ink)], ink, ui::PANEL, &label).clicked();
         }
-        if let Some(running) = recording {
+        if !status_island && let Some(running) = recording {
             // The one thing here that is happening to the user, so it is the one in colour.
             let seconds = running.as_secs();
             let pieces = [Piece::Text(format!("● REC {:02}:{:02}", seconds / 60, seconds % 60), ui::CAUTION), Piece::Text("· STOP".into(), ui::CAUTION.gamma_multiply(0.75))];
@@ -1033,7 +1033,7 @@ fn readings(ui: &mut Ui, theme: &Theme, pieces: &[Piece], lit: bool, label: &str
     if lit || response.hovered() {
         painter.rect_filled(rect, TOGGLE / 2.0, if lit { theme.tint() } else { ui::TRACK });
     }
-    if response.has_focus() {
+    if ui::shows_focus(&response) {
         painter.rect_stroke(rect, TOGGLE / 2.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside);
     }
     paint_pieces(painter, pieces, galleys, rect.left() + 12.0, rect.center().y, gap);

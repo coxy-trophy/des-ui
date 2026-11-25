@@ -1198,7 +1198,7 @@ fn entry_row(ui: &mut egui::Ui, theme: &Theme, entry: &Entry, name: &str, locati
     let painter = ui.painter();
     if marked { painter.rect_filled(rect, ui::CONTROL_RADIUS, theme.main.gamma_multiply(0.16)); }
     else if response.hovered() { painter.rect_filled(rect, ui::CONTROL_RADIUS, ui::TRACK); }
-    if focused || response.has_focus() { painter.rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
+    if focused || ui::shows_focus(&response) { painter.rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
     let (name_rect, kind, modified, size) = columns.split(rect);
     let icon = egui::Rect::from_center_size(egui::pos2(name_rect.left() + 9.0, rect.center().y), egui::vec2(18.0, 18.0));
     paint_entry_icon(painter, icon, entry);
@@ -1242,7 +1242,7 @@ fn grid_tile(ui: &mut egui::Ui, theme: &Theme, entry: &Entry, name: &str, width:
     let painter = ui.painter();
     if marked { painter.rect_filled(rect, ui::SURFACE_RADIUS, theme.main.gamma_multiply(0.16)); }
     else if response.hovered() { painter.rect_filled(rect, ui::SURFACE_RADIUS, ui::TRACK); }
-    if focused || response.has_focus() { painter.rect_stroke(rect, ui::SURFACE_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
+    if focused || ui::shows_focus(&response) { painter.rect_stroke(rect, ui::SURFACE_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
     let picture = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(width - 16.0, TILE_H - 50.0));
     match thumb {
         Some(texture) => {
@@ -1300,7 +1300,7 @@ fn nav_button(ui: &mut egui::Ui, theme: &Theme, kind: Nav, enabled: bool) -> egu
     let lit = enabled && (response.hovered() || response.has_focus());
     if lit { painter.rect_filled(rect, ui::CONTROL_RADIUS, ui::TRACK); }
     painter.rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, if enabled { ui::LINE_STRONG } else { ui::LINE }), egui::StrokeKind::Inside);
-    if response.has_focus() { painter.rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
     let color = if !enabled { ui::LINE_STRONG } else if lit { ui::TEXT } else { ui::SECONDARY };
     let stroke = egui::Stroke::new(1.6_f32, color);
     let c = rect.center();
@@ -1325,7 +1325,7 @@ fn place_item(ui: &mut egui::Ui, theme: &Theme, width: f32, title: &str, hint: &
     let lit = response.hovered() || response.has_focus();
     let fill = if current { theme.main.gamma_multiply(0.16) } else if lit { ui::TRACK } else { egui::Color32::TRANSPARENT };
     ui.painter().rect_filled(rect, ui::CONTROL_RADIUS, fill);
-    if response.has_focus() { ui.painter().rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
+    if ui::shows_focus(&response) { ui.painter().rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
     let color = if current || lit { ui::TEXT } else { ui::SECONDARY };
     let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), ui::display(13.0), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width((width - 20.0).max(1.0));
@@ -1343,7 +1343,7 @@ fn drive_item(ui: &mut egui::Ui, theme: &Theme, width: f32, drive: &crate::drive
     let lit = response.hovered() || response.has_focus();
     let fill = if current { theme.main.gamma_multiply(0.16) } else if lit { ui::TRACK } else { egui::Color32::TRANSPARENT };
     ui.painter().rect_filled(rect, ui::CONTROL_RADIUS, fill);
-    if response.has_focus() { ui.painter().rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
+    if ui::shows_focus(&response) { ui.painter().rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
     let color = if current || lit { ui::TEXT } else { ui::SECONDARY };
     let mut job = egui::text::LayoutJob::simple_singleline(drive.name.clone(), ui::display(13.0), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width((width - 20.0 - ui::CONTROL_HEIGHT).max(1.0));
@@ -1510,7 +1510,7 @@ fn tab_item(ui: &mut egui::Ui, theme: &Theme, width: f32, title: &str, current: 
         painter.rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, ui::LINE), egui::StrokeKind::Inside);
         painter.hline(rect.x_range().shrink(6.0), rect.top() + 1.0, egui::Stroke::new(2.0_f32, theme.main));
     }
-    if response.has_focus() { painter.rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
+    if ui::shows_focus(&response) { painter.rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
     let color = if current || lit { ui::TEXT } else { ui::SECONDARY };
     let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), ui::display(12.5), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width((width - if closable { 40.0 } else { 20.0 }).max(8.0));
@@ -1534,7 +1534,7 @@ fn new_tab_button(ui: &mut egui::Ui, theme: &Theme) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
     let lit = response.hovered() || response.has_focus();
     if lit { ui.painter().rect_filled(rect, ui::CONTROL_RADIUS, ui::TRACK); }
-    if response.has_focus() { ui.painter().rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
+    if ui::shows_focus(&response) { ui.painter().rect_stroke(rect, ui::CONTROL_RADIUS, egui::Stroke::new(1.0_f32, theme.main), egui::StrokeKind::Inside); }
     let c = rect.center(); let ink = if lit { ui::TEXT } else { ui::SECONDARY };
     ui.painter().line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], egui::Stroke::new(1.6_f32, ink));
     ui.painter().line_segment([c + egui::vec2(0.0, -6.0), c + egui::vec2(0.0, 6.0)], egui::Stroke::new(1.6_f32, ink));
