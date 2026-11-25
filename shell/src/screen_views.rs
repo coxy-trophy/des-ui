@@ -2,7 +2,7 @@
 use super::*;
 impl App {
     /// The Apps command for an extended display opens its chooser on the primary shell.
-    pub(super) fn show_display_dock(&mut self, ctx: &egui::Context, theme: &Theme, state: Option<&DesktopState>, keys: Vec<Event>) -> Option<egui::Rect> {
+    pub(super) fn show_display_dock(&mut self, ctx: &egui::Context, theme: &Theme, state: Option<&DesktopState>, keys: Vec<Event>) -> Option<dock::Output> {
         let display = self.display_dock?;
         if state.is_none_or(|state| display >= state.screens)
             || self.polkit.active() || self.capture.marking() || self.shortcut_reference.open
@@ -26,15 +26,13 @@ impl App {
                         self.config.animate && !self.config.appearance.reduce_motion);
                 });
             });
-        if let Some(action) = result.action {
-            self.apply_dock_action(action);
-        }
         if result.keyboard {
-            Some(result.overlay.map_or(rect, |area| area.union(rect)))
+            result.overlay = Some(result.overlay.map_or(rect, |area| area.union(rect)));
         } else {
             self.display_dock = None;
-            None
+            result.overlay = None;
         }
+        Some(result)
     }
 
     pub(super) fn secondary_views(&mut self,ctx:&egui::Context,state:Option<&DesktopState>,locked:bool){

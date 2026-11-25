@@ -397,7 +397,7 @@ impl Dock {
                                 if ui.button("Activate").clicked(){output.action=Some(Action::Command(Command::Activate(index)));ui.close_menu();}
                                 for workspace in 0..des_common::ipc::WORKSPACES {if ui.button(format!("Move to workspace {}",workspace+1)).clicked(){output.action=Some(Action::Command(Command::SendTo(index,workspace)));ui.close_menu();}}
                                 if state.screens>1 && ui.button("Move to next display").clicked(){output.action=Some(Action::Command(Command::Move(index)));ui.close_menu();}
-                                if ui.button(if app.pinned{"Leave picture in picture"}else{"Picture in picture"}).clicked(){output.action=Some(Action::Command(if app.pinned{Command::Unpin}else{Command::Pin(index)}));ui.close_menu();}
+                                if app.screen == 0 && ui.button(if app.pinned{"Leave picture in picture"}else{"Picture in picture"}).clicked(){output.action=Some(Action::Command(if app.pinned{Command::Unpin}else{Command::Pin(index)}));ui.close_menu();}
                                 if ui.button("Close window").clicked(){output.action=Some(Action::Command(Command::Close(index)));ui.close_menu();}
                             }) {menu_open=true;popup_area=Some(popup_area.map_or(menu.response.rect,|r|r.union(menu.response.rect)));}
                         });

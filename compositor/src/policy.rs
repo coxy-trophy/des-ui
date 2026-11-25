@@ -978,13 +978,9 @@ impl DesComp {
         if self.screens.len() < 2 || index >= self.apps.len() {
             return;
         }
-        if self.apps[index].pinned {
-            self.apps[index].screen = (self.apps[index].screen + 1) % self.screens.len();
-            self.focus_screen = self.apps[index].screen;
-            self.arrange();
-            return;
-        }
-        self.apps[index].screen = (self.apps[index].screen + 1) % self.screens.len();
+        let screen = (self.apps[index].screen + 1) % self.screens.len();
+        self.apps[index].pinned = false;
+        self.apps[index].screen = screen;
         self.apps[index].place = Place::Hidden;
         self.activate(index);
         self.arrange();

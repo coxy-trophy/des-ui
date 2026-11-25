@@ -755,11 +755,13 @@ impl DesComp {
                     Some(Action::MoveDisplay) => self.move_active(),
                     Some(Action::Dock) if self.picking => {},
                     Some(Action::Dock) => {
-                        let pointer=self.seat.get_pointer().unwrap().current_location();
-                        self.dock_keyboard_screen=self.screen_at(pointer);
-                        self.dock_keyboard = true;
+                        let pointer = self.seat.get_pointer().unwrap().current_location();
+                        let screen = self.screen_at(pointer);
+                        // The shell routes the secondary Apps panel through its primary dock.
+                        self.dock_keyboard_screen = 0;
+                        self.dock_keyboard = screen == 0;
                         self.arrange();
-                        self.tell(des_common::ipc::Event::dock_on(self.dock_keyboard_screen));
+                        self.tell(des_common::ipc::Event::dock_on(screen));
                     }
                     Some(Action::Launcher) => self.open_launcher(),
                     Some(Action::Settings) => self.open_settings(),

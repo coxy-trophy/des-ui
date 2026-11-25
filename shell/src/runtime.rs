@@ -396,6 +396,7 @@ impl eframe::App for App {
         if self.polkit.active() { self.shortcut_reference.close(); }
         if self.polkit.active() || self.capture.marking() || self.lock.locked { self.companion.close(); }
         let display_dock_keys = self.display_dock.map(|_| self.dock.reserve_keyboard(ctx));
+        let display_mode_keys = shortcuts::take_modal_input(ctx, self.display_switch.open);
         let events = self.take_shortcuts(ctx);
         let mut reference_input = shortcuts::take_modal_input(ctx, self.shortcut_reference.open || self.companion.open);
         if self.launcher.open || self.settings.open || self.music.open || self.notices.open || self.power_menu.open || self.calculator.open {
@@ -893,7 +894,9 @@ impl eframe::App for App {
             self.config.side_panel_behavior == des_common::PanelBehavior::Collapse, line, &stage);
 
         if self.capture.marking() { self.dock.reset(); }
-        let dock = apps_output;
+        let dock = display_dock_keys.and_then(|keys| {
+            self.show_display_dock(ctx, &theme, state.as_ref(), keys)
+        }).unwrap_or(apps_output);
         let dock_area = dock.overlay.map(|rect| (
             rect.left().floor() as i32, rect.top().floor() as i32,
             rect.width().ceil() as i32 + 1, rect.height().ceil() as i32 + 1,
@@ -1024,17 +1027,15 @@ impl eframe::App for App {
         }
         let display_mode_area = if self.display_switch.open {
             if let Some(desktop) = &self.desktop {
+                ctx.input_mut(|input| input.events.extend(display_mode_keys));
                 let (area, command) = self.display_switch.show(ctx, &theme, &desktop.displays);
                 if let Some(command) = command { self.send(command); }
                 area
             } else { None }
         } else { None };
-        let display_dock_area = display_dock_keys.and_then(|keys| {
-            self.show_display_dock(ctx, &theme, state.as_ref(), keys)
-        });
-        let overlay_area = if self.shortcut_reference.open {Some(screen)} else {display_mode_area.or(display_dock_area).or(quick_area).or(chat_area).or(scratch)}.map(scratchpad::area);
+        let overlay_area = if self.shortcut_reference.open {Some(screen)} else {display_mode_area.or(quick_area).or(chat_area).or(scratch)}.map(scratchpad::area);
         if scratchpad::changed(&mut self.overlay_area, overlay_area) {
-            self.send(Command::CompanionChat(self.companion.open && chat_area.is_some() && quick_area.is_none() && display_mode_area.is_none() && display_dock_area.is_none()));
+            self.send(Command::CompanionChat(self.companion.open && chat_area.is_some() && quick_area.is_none() && display_mode_area.is_none()));
             self.send(Command::Overlay(overlay_area));
         }
         // The rounded surfaces among what is lifted above the applications: the

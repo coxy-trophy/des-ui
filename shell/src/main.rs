@@ -1108,6 +1108,7 @@ impl App {
     fn focus_apps(&mut self, screen: usize) {
         self.shortcut_reference.close();
         self.quick.open = false;
+        self.display_switch.open = false;
         self.scratchpad.close_now();
         self.companion.blur_text();
         self.fs.blur();
