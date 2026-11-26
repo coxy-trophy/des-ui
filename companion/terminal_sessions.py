@@ -57,8 +57,12 @@ PROMPT = re.compile(
     r'enter to confirm|approve (?:this|execution)|do you want to proceed\?',
     re.IGNORECASE,
 )
-SENSITIVE_PROMPT = re.compile(r'password|passphrase|credential|api key|approve|permission|trust this|allow this',
-                              re.IGNORECASE)
+SENSITIVE_PROMPT = re.compile(
+    r'(?:password|passphrase|credential|api key)\s*(?:for [^:]{1,80})?:|'
+    r'approve (?:this|execution)|permission (?:mode|prompt|required)|trust this|'
+    r'allow (?:this|once|always)|do you want to proceed\?|enter to confirm|would you like to run',
+    re.IGNORECASE,
+)
 SECRET = re.compile(r'(?i)(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{16,}|'
                     r'(?:token|secret|password|api[_-]?key)\s*[:=]\s*\S+)')
 TERMINAL_CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
@@ -357,7 +361,7 @@ class Terminals:
             raise TerminalError('Give the response or follow-up text to send.')
         screen = self.capture(row['id'])
         last = screen.splitlines()[-8:]
-        if any(SENSITIVE_PROMPT.search(line) and PROMPT.search(line) for line in last):
+        if any(SENSITIVE_PROMPT.search(line) for line in last):
             raise TerminalError('This terminal needs your input. Say “Show me that terminal” to take over.')
         if row['agent'] is None and not row['prompt']:
             raise TerminalError('That program has not shown a recognized prompt. Open the terminal to inspect it.')
@@ -421,10 +425,17 @@ class Terminals:
                         raise TerminalError('Could not confirm the live terminal opened. Des has left control with you.')
                 except (OSError, subprocess.TimeoutExpired):
                     raise TerminalError('Could not confirm the live terminal opened. Des has left control with you.') from None
-                return f'Opened {row["topic"]}. You have the keyboard.'
+                deadline = time.monotonic() + 2.5
+                while not cancel.is_set() and time.monotonic() < deadline:
+                    if self.attached(identifier):
+                        return f'Opened {row["topic"]}. You have the keyboard.'
+                    time.sleep(.08)
+                return 'The desktop opened a tab, but the terminal did not confirm attachment. The keyboard is reserved for you.'
             if action == 'handback':
                 for client in self.attached(identifier):
                     self.tmux('detach-client', '-t', client)
+                if self.attached(identifier):
+                    raise TerminalError('A live client still has the keyboard. Des has left control with you.')
                 with self.db() as db:
                     db.execute("UPDATE sessions SET owner='des',touched=? WHERE id=?", (time.time(), identifier))
                 return f'Des has the keyboard for {row["topic"]} again.'
@@ -434,7 +445,9 @@ class Terminals:
                                (identifier,))
                     db.execute("UPDATE commands SET state='stopped' WHERE session=? AND state='queued'", (identifier,))
                 return f'Requested a stop for {row["topic"]}.'
-            self.tmux('kill-session', '-t', '=' + identifier, check=False)
+            killed = self.tmux('kill-session', '-t', '=' + identifier, check=False)
+            if killed.returncode and self.exists(identifier):
+                raise TerminalError('The terminal could not be closed.')
             with self.db() as db:
                 db.execute("UPDATE sessions SET state='closed' WHERE id=?", (identifier,))
                 db.execute("UPDATE commands SET state='stopped' WHERE session=? AND state IN ('queued','starting','running','stopping')",

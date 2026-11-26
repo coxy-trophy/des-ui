@@ -86,7 +86,8 @@ class TerminalTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, b'ok\n', b'')
             return original(argv, **kwargs)
 
-        with patch('terminal_sessions.subprocess.run', side_effect=run):
+        with (patch('terminal_sessions.subprocess.run', side_effect=run),
+              patch.object(self.terminals, 'attached', return_value=['test-client'])):
             self.assertIn('You have the keyboard', self.play('takeover'))
         with self.assertRaisesRegex(TerminalError, 'have the keyboard'):
             self.play('input', text='y')
@@ -94,6 +95,13 @@ class TerminalTests(unittest.TestCase):
         self.assertIn('Sent', self.play('input', text='y'))
         self.wait('status', 'finished with exit status 0')
         self.assertIn('got y', self.play('output'))
+
+    def test_sensitive_prompt_requires_the_live_keyboard(self):
+        self.play('run', topic='login needed', argv=['/usr/bin/python3', '-c', 'input("Password: ")'])
+        self.wait('status', 'waiting for input')
+        with self.assertRaisesRegex(TerminalError, 'needs your input'):
+            self.play('input', text='do not send')
+        self.assertIn('waiting for input', self.play('status'))
 
     def test_installed_coding_tools_keep_independent_sessions(self):
         for name in ('codex', 'claude'):
