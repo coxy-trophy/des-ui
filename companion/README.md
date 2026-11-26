@@ -11,10 +11,14 @@ Turn on **Allow desktop actions** in Companion Settings to open installed apps, 
 ### File access and background work
 
 With **Allow desktop actions** enabled, Des can find files and folders by name,
-list their contents, read UTF-8 text, create folders and text files, and edit
-existing text. Start a fresh call after enabling desktop actions. Say “Find the
-release notes in my home folder,” or give Des an absolute path to a different
-location. File tools follow your Linux account’s permissions. Credential
+list them, create folders and text files, and copy, move or rename files and
+folders. Transfers work with binary files too. They use the signed-in account’s
+permissions and keep existing destinations intact if a name is taken.
+Start a fresh voice call to use newly enabled tools.
+
+Des can read and edit UTF-8 text and replace text within a paragraph or heading
+in existing Word DOCX and OpenDocument ODT files. Document edits preserve
+surrounding formatting and leave other package contents intact. Credential
 locations and system devices are excluded. When you ask Des to read a file,
 the relevant excerpt goes to the conversation provider.
 
