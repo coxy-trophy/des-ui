@@ -92,6 +92,10 @@ pub struct Companion {
     terminal_draft: bool,
     wake_allowed: bool,
     pending_wake: Option<u64>,
+    project_name: String,
+    project_path: String,
+    pub project_notices: Vec<String>,
+    project_request: Option<Value>,
 }
 struct ScreenAttachment { jpeg: String, texture: egui::TextureHandle }
 
@@ -239,6 +243,47 @@ impl Companion {
 
 
         ui.separator();
+        ui.label(RichText::new("PROJECTS").font(ui::display_bold(13.0)));
+        ui.label("Des can find files and run background coding jobs in registered projects.");
+        if let Some(projects) = self.snapshot["projects"].as_array().cloned() {
+            for project in projects {
+                let (Some(name), Some(path)) = (project["name"].as_str(), project["path"].as_str()) else { continue };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(name).on_hover_text(path);
+                    if ui.button("Remove access").clicked() {
+                        self.send(json!({"type":"project_remove","name":name}));
+                    }
+                });
+            }
+        }
+        ui.add(egui::TextEdit::singleline(&mut self.project_name).char_limit(64).hint_text("Project name"));
+        ui.add(egui::TextEdit::singleline(&mut self.project_path).char_limit(4096).hint_text("Absolute folder path"));
+        let have_project = !self.project_name.trim().is_empty() && !self.project_path.trim().is_empty();
+        if ui.add_enabled(have_project, egui::Button::new("Register project")).clicked() {
+            self.send(json!({"type":"project_register","name":self.project_name.trim(),"path":self.project_path.trim()}));
+        }
+
+        if let Some(jobs) = self.snapshot["project_jobs"].as_array().cloned().filter(|jobs| !jobs.is_empty()) {
+            ui.collapsing("Background jobs", |ui| {
+                for job in jobs {
+                    let (Some(topic), Some(project), Some(state)) = (job["topic"].as_str(),
+                        job["project"].as_str(), job["state"].as_str()) else { continue };
+                    ui.label(format!("{topic} · {project} · {state}"));
+                    ui.horizontal(|ui| {
+                        if let Some(path) = job["path"].as_str() {
+                            if ui.button("Open worktree").clicked() {
+                                crate::files::request(ui.ctx(), PathBuf::from(path));
+                            }
+                        }
+                        if matches!(state, "queued" | "running") && ui.button("Stop job").clicked() {
+                            self.send(json!({"type":"project_stop","job":job["id"]}));
+                        }
+                    });
+                }
+            });
+        }
+
+        ui.separator();
         ui.label(RichText::new("SHORTCUTS").font(ui::display_bold(13.0)));
         for (label,id) in [("Text conversation","desktop.companion"),("Summon voice","desktop.voice_companion"),("Keep talking","desktop.companion_keep"),("Mute microphone","desktop.companion_mute"),("Stop voice","desktop.companion_stop"),("Quiet mode","desktop.companion_quiet")] {
             ui.label(crate::shortcuts::hint(ui.ctx(),label,id));
@@ -362,15 +407,31 @@ impl Companion {
         }
     }
 
-    fn receive_desktop(&mut self, event: &Value) {
-        let Some(id) = event["task"].as_u64() else { return; };
+    fn desktop_request_eligible(&self, event: &Value) -> bool {
         let client_id = event["client_id"].as_u64();
-        let eligible = client_id.is_some() && self.snapshot["desktop_enabled"].as_bool() == Some(true)
+        client_id.is_some() && self.snapshot["desktop_enabled"].as_bool() == Some(true)
             && match event["source"].as_str() {
                 Some("text") => client_id == self.desktop_text_request,
                 Some("voice") => client_id == self.desktop_voice_request && self.voice_active(),
                 _ => false,
-            };
+            }
+    }
+
+    pub fn authorize_project(&mut self, desktop_available: bool) {
+        let Some(event) = self.project_request.take() else { return; };
+        let Some(task) = event["task"].as_u64() else { return; };
+        let allowed = desktop_available && self.desktop_task.is_none()
+            && self.desktop_request_eligible(&event)
+            && (event["source"] != "voice" || self.voice["muted"] != true);
+        if allowed && event["source"] == "text" {
+            self.desktop_text_request = None;
+        }
+        self.send(json!({"type":"project_authorized","task":task,"allowed":allowed}));
+    }
+
+    fn receive_desktop(&mut self, event: &Value) {
+        let Some(id) = event["task"].as_u64() else { return; };
+        let eligible = self.desktop_request_eligible(event);
         if self.desktop_task.as_ref().is_some_and(|task| task.id == id) {
             return;
         }
@@ -450,6 +511,12 @@ impl Companion {
             Some("desktop_cancel") => {
                 if self.desktop_task.as_ref().is_some_and(|task| Some(task.id) == event["task"].as_u64()) {
                     self.desktop_task = None;
+                }
+            },
+            Some("project_request") => self.project_request = Some(event),
+            Some("project_notice") => {
+                if let Some(message) = event["text"].as_str().filter(|_| self.project_notices.len() < 8) {
+                    self.project_notices.push(message.chars().take(400).collect());
                 }
             },
             Some("desktop_voice_result") => {
@@ -1068,6 +1135,32 @@ mod panel_flow_tests {
         assert_eq!(commands.try_iter().map(|c|c["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>(),vec!["voice_start"]);
         assert!(!companion.open);assert!(!companion.chat_selected);
     }
+    #[test]
+    fn project_request_requires_the_current_user_request_and_an_available_desktop() {
+        let (bridge, commands, events) = fake_bridge();
+        let mut companion = Companion {
+            bridge: Some(bridge), desktop_text_request: Some(42),
+            snapshot: json!({"desktop_enabled":true}),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        events.send(json!({"type":"project_request","task":1,"client_id":41,"source":"text"})).unwrap();
+        companion.pump(&ctx);
+        companion.authorize_project(true);
+        assert_eq!(commands.try_recv().unwrap()["allowed"], false);
+
+        events.send(json!({"type":"project_request","task":2,"client_id":42,"source":"text"})).unwrap();
+        companion.pump(&ctx);
+        companion.authorize_project(false);
+        assert_eq!(commands.try_recv().unwrap()["allowed"], false);
+
+        events.send(json!({"type":"project_request","task":3,"client_id":42,"source":"text"})).unwrap();
+        companion.pump(&ctx);
+        companion.authorize_project(true);
+        assert_eq!(commands.try_recv().unwrap()["allowed"], true);
+        assert_eq!(companion.desktop_text_request, None);
+    }
+
     #[test]
     fn talk_starts_without_a_status_round_trip_when_credentials_are_ready() {
         let (bridge, commands, _) = fake_bridge();
