@@ -106,6 +106,23 @@ class FileTests(unittest.TestCase):
             self.run_file('move', path='~/Backup/image.bin', destination='~/Backup/renamed.bin')
         self.assertTrue((self.home / 'Backup/image.bin').is_file())
 
+    def test_group_move_keeps_conflicts_and_moves_the_other_items(self):
+        inbox = self.home / 'Downloads'
+        inbox.mkdir()
+        reports = self.home / 'Reports'
+        reports.mkdir()
+        (reports / 'first.pdf').write_bytes(b'old')
+        (inbox / 'first.pdf').write_bytes(b'new')
+        (inbox / 'second.pdf').write_bytes(b'second')
+        result = self.run_file('move', sources=['~/Downloads/first.pdf', '~/Downloads/second.pdf'],
+                               destination='~/Reports')
+        self.assertIn('Moved 1 of 2', result)
+        self.assertIn('already exists', result)
+        self.assertTrue((inbox / 'first.pdf').is_file())
+        self.assertEqual((reports / 'first.pdf').read_bytes(), b'old')
+        self.assertFalse((inbox / 'second.pdf').exists())
+        self.assertEqual((reports / 'second.pdf').read_bytes(), b'second')
+
     def test_copy_into_itself_and_protected_nested_items_leave_no_partial_output(self):
         source = self.home / 'Projects'
         source.mkdir()

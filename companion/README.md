@@ -12,7 +12,7 @@ Turn on **Allow desktop actions** in Companion Settings to open installed apps, 
 
 With **Allow desktop actions** enabled, Des can find files and folders by name,
 list them, create folders and text files, and copy, move or rename files and
-folders. Transfers work with binary files too. They use the signed-in account’s
+folders. It can transfer groups of files to the same folder, including binary files. They use the signed-in account’s
 permissions and keep existing destinations intact if a name is taken.
 Start a fresh voice call to use newly enabled tools.
 
