@@ -40,6 +40,24 @@ job” to control it. Closing the voice conversation leaves the background job
 running. Conversation history can resume after a reboot and running processes
 will have stopped.
 
+### Des terminals
+
+With **Allow desktop actions** enabled, say “Run the tests in my API project”
+or “Start a Claude Code session for the logging change.” Des can find a named
+folder and run a command or the installed Codex or Claude Code CLI in a
+Des-owned tmux terminal. New tasks can have independent terminals. Say
+“How did the tests go?”, “Show me that terminal”, “Hand it back to Des”, or
+“Stop that build”. For a coding follow-up, describe the next change in the
+same conversation. The coding CLI keeps its own conversation in the live
+terminal.
+
+Closing voice or Chat leaves a running job alone. Des reports recognized
+interactive prompts and failed commands as desktop notifications. Takeover
+opens a native tab and gives you control of that terminal. Handback detaches the
+tab and returns control to Des. Use the live tab for logins and approvals.
+If the terminal server ends, Des keeps the command record so a command with an
+uncertain result is never silently re-run.
+
 **Attach screen** captures the focused display for preview. The capture is resized and kept in memory. It is sent only when you send the Chat message or explicitly choose **Share with voice**. Attachments and terminal explanations are for conversation. After sharing a screen in voice, restart voice before asking for desktop actions again.
 
 Chat supports multiline messages (Shift+Enter inserts a line), copying replies, and stopping a pending reply. The Des card on the right panel’s **System** tab shows voice status and a particle shell. Voice transcripts appear in the bottom Chat.

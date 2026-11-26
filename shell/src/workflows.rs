@@ -109,16 +109,49 @@ impl App {
     }
     /// Opens a terminal tab running a program with its arguments, no shell between;
     /// the tab closes with the program. With no room for a tab, only a notice.
-    pub(super) fn run_argv(&mut self,argv:&[String]){
-        self.launcher.open=false;
-        let program=argv.first().map_or("",String::as_str);
-        if self.tabs.len()>=MAX_TABS{self.notices.post("No room for another tab",&format!("Close a terminal tab to run {program}."),true);return;}
-        let cwd=self.tabs.get(self.focus_tab()).and_then(|t|t.cwd()).unwrap_or_else(||PathBuf::from("/"));
-        match TermTab::spawn_command_managed(argv,&cwd,self.ctx.clone(),self.config.scrollback,self.config.keep_terminal_sessions && self.live_terminal_lease.is_some(),term::SessionRole::Tab){
-            Ok(tab)=>{self.tabs.push(tab);self.show_tab(self.tabs.len()-1);self.send(Command::Terminal);}
-            Err(e)=>self.notices.post("Could not run program",&format!("{program}: {e}"),true),
+    pub(super) fn run_argv(&mut self, argv: &[String]) {
+        let program = argv.first().map_or("", String::as_str);
+        if let Err(error) = self.open_terminal_program(argv) {
+            self.notices.post("Could not run program", &format!("{program}: {error}"), true);
         }
     }
+
+    pub(super) fn open_terminal_program(&mut self, argv: &[String]) -> Result<(), String> {
+        self.launcher.open = false;
+        if self.tabs.len() >= MAX_TABS {
+            return Err("Close one of your terminal tabs to make room.".into());
+        }
+        let cwd = self.tabs.get(self.focus_tab()).and_then(|tab| tab.cwd())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let tab = TermTab::spawn_command_managed(argv, &cwd, self.ctx.clone(), self.config.scrollback,
+            self.config.keep_terminal_sessions && self.live_terminal_lease.is_some(), term::SessionRole::Tab)
+            .map_err(|error| error.to_string())?;
+        self.tabs.push(tab);
+        self.show_tab(self.tabs.len() - 1);
+        self.send(Command::Terminal);
+        Ok(())
+    }
+
+    pub(super) fn open_companion_terminal(&mut self, id: String) -> Result<(), String> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let state = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()).map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+            .ok_or("Des terminal storage is unavailable.")?;
+        let socket = state.join("des-ui-companion/terminal/tmux.sock");
+        let info = socket.symlink_metadata().map_err(|_| "Des has no live terminal server.")?;
+        if !info.file_type().is_socket() || info.uid() != rustix::process::getuid().as_raw() {
+            return Err("Des terminal storage is unavailable.".into());
+        }
+        let argv = vec![
+            "/usr/bin/env".into(), "-u".into(), "TMUX".into(), "tmux".into(), "-N".into(), "-u".into(),
+            "-S".into(), socket.to_string_lossy().into_owned(), "-f".into(), "/dev/null".into(),
+            "attach-session".into(), "-d".into(), "-t".into(), format!("={id}"),
+        ];
+        self.files_browser = None;
+        self.settings.open = false;
+        self.open_terminal_program(&argv)
+    }
+
     pub(super) fn pump_documents(&mut self){
         let mut browser_errors = Vec::new();
         self.browser_openers.retain(|rx| match rx.try_recv() {
