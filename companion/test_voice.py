@@ -74,6 +74,34 @@ class VoiceTests(unittest.TestCase):
         until(lambda: self.words[-1][1] == 'Pause here.')
         self.assertEqual(len(calls), 1)
 
+    def test_file_discovery_can_continue_into_a_second_voice_tool_call(self):
+        from filesystem import TOOL
+
+        calls = []
+        self.voice.start([], 'Use file tools', 'secret', desktop=calls.append, file_tool=TOOL)
+        until(lambda: self.socket.sent)
+        tools = self.socket.sent[0]['session']['delegation']['responses']['tools']
+        self.assertIn(TOOL, tools)
+        self.socket.event('session.started', session={'id':'test'})
+        until(lambda: self.voice.session.ready)
+
+        def file_call(call_id):
+            item = {'type':'function_call', 'name':TOOL['name'], 'call_id':call_id}
+            self.socket.event('response.event', event={'type':'response.output_item.done', 'item':item})
+
+        self.audio[0].capture(b'\x10\x10' * 240)
+        self.socket.event('session.input_transcript.delta', delta='Find my draft and read it.')
+        file_call('find')
+        until(lambda: len(calls) == 1)
+        self.voice.desktop_result('find', 'Found the draft.', followup=True)
+        file_call('read')
+        until(lambda: len(calls) == 2)
+        self.voice.desktop_result('read', 'Read the draft.', followup=True)
+        self.socket.event('session.output_transcript.delta', delta='Here is your draft.')
+        file_call('late')
+        until(lambda: any(e.get('item', {}).get('call_id') == 'late' for e in self.socket.sent))
+        self.assertEqual(len(calls), 2)
+
     def setUp(self):
         self.now = 100.
         self.events, self.words, self.audio = [], [], []
@@ -306,7 +334,7 @@ class VoiceTests(unittest.TestCase):
         self.now += self.voice.STARTUP_TIMEOUT
         until(lambda: self.voice.session.closing and self.audio[0].stopped)
         self.now += self.voice.FINALIZE_TIMEOUT
-        until(lambda: self.events and self.events[-1]['state'] == 'stopped')
+        until(lambda: self.events and self.events[-1].get('state') == 'stopped')
         self.assertEqual(self.events[-1]['reason'], 'startup_timeout')
         self.assertIn('took too long', self.events[-1]['message'])
         self.assertFalse(self.voice.session.startup_pcm)

@@ -244,6 +244,9 @@ class _Session:
     transcript_at: float = float('-inf')
     desktop_call_id: str = ''
     desktop_seen: set = field(default_factory=set)
+    tool_names: set = field(default_factory=set)
+    file_steps: int = 0
+    file_followup_until: float = float('-inf')
     level_at: float = float('-inf')
 
 
@@ -295,7 +298,7 @@ class LiveVoice:
                 else: self.transcript(*payload)
             except Exception: pass
 
-    def start(self, context, instructions, api_key, model='gpt-5.6-luna', *, desktop=None, wake_audio=None, project_tool=None):
+    def start(self, context, instructions, api_key, model='gpt-5.6-luna', *, desktop=None, wake_audio=None, project_tool=None, file_tool=None):
         self.stop('replaced')
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError('Voice requires an API key')
@@ -327,17 +330,20 @@ class LiveVoice:
                       delegation=dict(type='responses', responses=dict(
                           model=model, instructions=instructions, tools=[], tool_choice='none',
                           max_output_tokens=2048)))
+        tools = []
         if desktop is not None:
             if __package__:
                 from .desktop import TOOL
             else:
                 from desktop import TOOL
+            tools = [tool for tool in (TOOL, project_tool, file_tool) if tool]
             config['delegation']['responses'].update(
-                tools=[TOOL] + ([project_tool] if project_tool else []), tool_choice='auto', parallel_tool_calls=False)
+                tools=tools, tool_choice='auto', parallel_tool_calls=False)
         now = self.clock()
         session = _Session(now, config,
                            last_activity=now, playback_until=now, desktop=desktop,
                            desktop_allowed=desktop is not None, rate=rate,
+                           tool_names={tool['name'] for tool in tools},
                            from_wake=wake_audio is not None, wake_audio=wake_audio or b'',
                            replaying=wake_audio is not None, kept=wake_audio is None)
         with self.lock:
@@ -427,7 +433,7 @@ class LiveVoice:
             session.desktop_allowed = False
             session.last_activity = self.clock()
 
-    def desktop_result(self, call_id, summary):
+    def desktop_result(self, call_id, summary, *, followup=False):
         session = self.session
         if session is None:
             raise ValueError('No active voice session')
@@ -436,6 +442,8 @@ class LiveVoice:
                 raise ValueError('Desktop request is no longer pending')
             self._queue_desktop_result(session, call_id, summary)
             session.desktop_call_id = ''
+            if followup and session.file_steps < 8:
+                session.file_followup_until = self.clock() + 30
 
     @staticmethod
     def _queue_desktop_result(session, call_id, summary):
@@ -454,10 +462,16 @@ class LiveVoice:
         if len(session.desktop_seen) >= 128:
             raise ValueError('too many voice desktop calls')
         session.desktop_seen.add(call_id)
+        name = item.get('name')
+        now = self.clock()
+        fresh = now - session.transcript_at <= 30
+        file_chain = name == 'local_files' and now <= session.file_followup_until
+        session.file_followup_until = float('-inf')
         if (not session.ready or not session.desktop_allowed or session.muted or session.desktop_call_id
-                or self.clock()-session.transcript_at > 30):
+                or name not in session.tool_names or not (fresh or file_chain)):
             self._queue_desktop_result(session, call_id, 'Desktop action unavailable. Ask again in a fresh voice request.')
             return
+        session.file_steps = (1 if fresh else session.file_steps + 1) if name == 'local_files' else 0
         session.transcript_at = float('-inf')
         session.speech_at = float('-inf')
         session.desktop_call_id = call_id
@@ -771,8 +785,11 @@ class LiveVoice:
                 delta = event.get('delta')
                 if not isinstance(delta, str) or len(delta)>16000:
                     raise ValueError('invalid transcript')
-                if kind == 'session.input_transcript.delta' and delta.strip() and self.clock()-session.speech_at <= 30:
-                    session.transcript_at = self.clock()
+                if delta.strip():
+                    if kind == 'session.output_transcript.delta':
+                        session.file_followup_until = float('-inf')
+                    elif self.clock()-session.speech_at <= 30:
+                        session.transcript_at = self.clock()
                 try:
                     self.notifications.put_nowait(('transcript', session, (
                         'user' if kind=='session.input_transcript.delta' else 'assistant', delta)))

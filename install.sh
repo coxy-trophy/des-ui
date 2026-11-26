@@ -63,7 +63,7 @@ sudo install -Dm644 session/des-ui-portals.conf /usr/share/xdg-desktop-portal/de
 sudo install -Dm644 session/des-ui.portal /usr/share/xdg-desktop-portal/portals/des-ui.portal
 sudo install -Dm644 session/org.freedesktop.impl.portal.desktop.des-ui.service /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.des-ui.service
 sudo install -d /usr/local/share/des-ui/companion
-sudo install -m644 companion/service.py companion/voice.py companion/credentials.py companion/desktop.py companion/wake.py companion/projects.py /usr/local/share/des-ui/companion/
+sudo install -m644 companion/service.py companion/voice.py companion/credentials.py companion/desktop.py companion/wake.py companion/projects.py companion/filesystem.py /usr/local/share/des-ui/companion/
 sudo install -Dm644 scripts/virtual-display-viewer.py /usr/local/share/des-ui/virtual-display-viewer.py
 # The bird, as the desktop's icon.
 for size in 16 24 32 48 64 128 256 512; do

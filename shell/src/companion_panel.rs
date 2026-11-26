@@ -10,7 +10,6 @@ pub const CONTROLS_HEIGHT: f32 = 27.0;
 const MINT: Color32 = Color32::from_rgb(85, 244, 203);
 const ICE: Color32 = Color32::from_rgb(156, 231, 252);
 const VIOLET: Color32 = Color32::from_rgb(157, 150, 252);
-const GROUND: Color32 = Color32::from_rgb(7, 12, 20);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum VoiceState {
@@ -66,42 +65,40 @@ pub fn particles(ui: &mut Ui, theme: &Theme, height: f32, state: VoiceState, lev
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, ui::CONTROL_RADIUS, GROUND);
 
     let moving = animate && state.moving();
     let time = ui.input(|input| input.time);
     let phase_id = ui.id().with("particle-shell-phase");
-    let (previous_time, mut phase) = ui.data(|data| data.get_temp::<(f64, f32)>(phase_id)).unwrap_or((time, 0.0));
+    let (previous_time, mut phase, mut envelope) = ui.data(|data| data.get_temp::<(f64, f32, f32)>(phase_id))
+        .unwrap_or((time, 0.0, 0.0));
+    let speaking = moving && state == VoiceState::Speaking;
     if moving {
-        phase = (phase + (time - previous_time).clamp(0.0, 0.06) as f32) % (TAU * 20.0);
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        let delta = (time - previous_time).clamp(0.0, 0.06) as f32;
+        let target = level.clamp(0.0, 1.0).sqrt();
+        let response = if target > envelope { 0.032 } else { 0.11 };
+        envelope += (target - envelope) * (1.0 - (-delta / response).exp());
+        phase = (phase + delta * (1.0 + if speaking { envelope * 2.0 } else { 0.0 })) % (TAU * 20.0);
+        let frame = if speaking { 16 } else { 33 };
+        ui.ctx().request_repaint_after(Duration::from_millis(frame));
+    } else {
+        envelope = 0.0;
     }
-    ui.data_mut(|data| data.insert_temp(phase_id, (time, phase)));
+    ui.data_mut(|data| data.insert_temp(phase_id, (time, phase, envelope)));
     let phase = if animate { phase } else { 0.0 };
-
-    let pulse = 0.65 + 0.35 * (phase * 2.0).sin();
     let energy = if moving {
         match state {
-            VoiceState::Speaking | VoiceState::Capturing | VoiceState::Listening => level,
-            _ => 0.35 * pulse,
+            VoiceState::Speaking => envelope,
+            VoiceState::Capturing | VoiceState::Listening => envelope * 0.55,
+            _ => 0.15 * (0.65 + 0.35 * (phase * 2.0).sin()),
         }
     } else {
         0.0
     };
     let center = rect.center();
-    let radius = rect.size().min_elem() * 0.32;
-    let color = state.color(theme);
-    glow(&painter, center, radius * 1.65, color.gamma_multiply(0.11 + energy * 0.13));
-    for i in 0..54 {
-        let x = fraction(i, 0.618_034);
-        let y = fraction(i, 0.754_878);
-        let strength = fraction(i, 0.569_84);
-        let at = rect.min + vec2(6.0 + (rect.width() - 12.0) * x, 6.0 + (rect.height() - 12.0) * y);
-        painter.circle_filled(at, 0.32 + strength * 0.34, ICE.gamma_multiply(0.06 + strength * 0.17));
-    }
-
-    let (sin, cos) = (phase * 0.4 + 0.4).sin_cos();
-    let (tilt_sin, tilt_cos) = (-0.25_f32).sin_cos();
+    let radius = rect.size().min_elem() * (0.30 + if speaking { energy * 0.075 } else { 0.0 });
+    let (sin, cos) = (phase * 0.48 + 0.4).sin_cos();
+    let tilt = -0.25 + if speaking { energy * 0.45 * (phase * 0.85).sin() } else { 0.0 };
+    let (tilt_sin, tilt_cos) = tilt.sin_cos();
     const DOTS: usize = 278;
     let mut points = Vec::with_capacity(DOTS);
     for i in 0..DOTS {
@@ -109,8 +106,9 @@ pub fn particles(ui: &mut Ui, theme: &Theme, height: f32, state: VoiceState, lev
         let ring = (1.0 - y * y).sqrt();
         let (phi_sin, phi_cos) = (i as f32 * 2.399_963).sin_cos();
         let (x, z) = (ring * phi_cos, ring * phi_sin);
-        let wave = (0.5 + 0.5 * (y * 8.0 + phase * 2.5).cos()).powi(5) * energy;
-        let scale = 1.0 + wave * 0.19;
+        let ripple = y * 9.5 + phase * 5.0 + (x * 4.0 + z * 2.0).sin();
+        let wave = (0.5 + 0.5 * ripple.cos()).powi(3) * energy;
+        let scale = 1.0 + wave * if speaking { 0.32 } else { 0.18 };
         let across = x * cos + z * sin;
         let forward = z * cos - x * sin;
         let height = y * tilt_cos - forward * tilt_sin;
@@ -119,13 +117,15 @@ pub fn particles(ui: &mut Ui, theme: &Theme, height: f32, state: VoiceState, lev
         points.push((depth, center + vec2(across, height) * perspective, fraction(i, 0.754_878), wave));
     }
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let accent = state.color(theme);
     for (depth, at, seed, wave) in points {
         let front = ((depth + 1.0) / 2.0).clamp(0.0, 1.0);
         let color = if seed > 0.71 { VIOLET } else if seed > 0.25 { MINT } else { ICE };
-        let brightness = (0.14 + front * 0.69 + wave * 0.24) * (0.75 + seed * 0.25);
-        let size = (0.38 + front * 0.97 + wave * 0.68) * (radius / 48.0).clamp(0.65, 1.25);
-        if seed > 0.93 && front > 0.60 {
-            glow(&painter, at, size * 5.0, color.gamma_multiply(brightness * 0.41));
+        let color = color.lerp_to_gamma(accent, wave * 0.65);
+        let brightness = (0.15 + front * 0.67 + wave * 0.56) * (0.75 + seed * 0.25);
+        let size = (0.42 + front * 0.99 + wave * 1.20) * (radius / 48.0).clamp(0.65, 1.25);
+        if front > 0.58 && (seed > 0.93 || wave > 0.47) {
+            glow(&painter, at, size * 3.8, color.gamma_multiply((brightness * 0.46).min(1.0)));
         }
         painter.circle_filled(at, size, color.gamma_multiply(brightness.min(1.0)));
     }
@@ -170,8 +170,14 @@ mod tests {
         };
         let silent = frame(1.0, VoiceState::Speaking, 0.0, true);
         let speaking = frame(1.04, VoiceState::Speaking, 0.9, true);
-        assert!(silent.len() >= 278);
-        assert_ne!(silent, speaking);
+        assert_eq!(silent.len(), 278);
+        assert_eq!(speaking.len(), 278);
+        let diam = |dots: &[(Pos2, f32, Color32)]| {
+            let left = dots.iter().map(|dot| dot.0.x).fold(f32::INFINITY, f32::min);
+            let right = dots.iter().map(|dot| dot.0.x).fold(f32::NEG_INFINITY, f32::max);
+            right - left
+        };
+        assert!(diam(&speaking) > diam(&silent) * 1.1);
         let quiet_motion = frame(1.08, VoiceState::Speaking, 0.0, false);
         assert_eq!(quiet_motion, frame(1.12, VoiceState::Speaking, 1.0, false));
         let idle = frame(1.16, VoiceState::Ready, 0.0, true);
