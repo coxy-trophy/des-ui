@@ -183,7 +183,7 @@ impl Companion {
                 }
                 let mut desktop_enabled = self.snapshot["desktop_enabled"].as_bool().unwrap_or(false);
                 if ui.checkbox(&mut desktop_enabled, "Allow desktop actions")
-                    .on_hover_text("Open and move apps, inspect displays, and change output volume by voice or chat.").changed()
+                    .on_hover_text("Open apps, control the desktop, and read or edit files when you ask in Chat or voice.").changed()
                 {
                     if !desktop_enabled { self.stop_desktop(); }
                     self.send(json!({"type":"configure","desktop_enabled":desktop_enabled}));
@@ -244,7 +244,7 @@ impl Companion {
 
         ui.separator();
         ui.label(RichText::new("PROJECTS").font(ui::display_bold(13.0)));
-        ui.label("Des can find files and run background coding jobs in registered projects.");
+        ui.label("Register repositories for background coding jobs. Direct file access is available without registration.");
         if let Some(projects) = self.snapshot["projects"].as_array().cloned() {
             for project in projects {
                 let (Some(name), Some(path)) = (project["name"].as_str(), project["path"].as_str()) else { continue };
@@ -292,7 +292,7 @@ impl Companion {
     }
 
     fn reset_connection_state(&mut self) {
-        self.memory_edit_saving=None;self.voice_screen_pending=false;
+        self.memory_edit_saving=None;self.voice_screen_pending=false;self.desktop_text_request=None;
         self.voice=json!({"state":"off","muted":false});
         self.worker_ready=false;self.keep_requested=false;self.voice_requested=false;self.pending_voice=false;self.voice_level = None;
         if !self.snapshot.is_object() {self.snapshot=json!({});}
@@ -423,7 +423,7 @@ impl Companion {
         let allowed = desktop_available && self.desktop_task.is_none()
             && self.desktop_request_eligible(&event)
             && (event["source"] != "voice" || self.voice["muted"] != true);
-        if allowed && event["source"] == "text" {
+        if allowed && event["source"] == "text" && event["followup"] != true {
             self.desktop_text_request = None;
         }
         self.send(json!({"type":"project_authorized","task":task,"allowed":allowed}));
@@ -527,7 +527,7 @@ impl Companion {
             Some("transcript")=>{let role=event["role"].as_str().unwrap_or("assistant");let delta=event["text"].as_str().unwrap_or("");if let Some(messages)=self.snapshot["messages"].as_array_mut(){if event["is_new"].as_bool()==Some(false) && messages.last().is_some_and(|m|m["role"]==role){let last=messages.last_mut().unwrap();let text=last["text"].as_str().unwrap_or("").to_owned()+delta;last["text"]=json!(text.chars().take(16000).collect::<String>());}else if messages.len()<200{messages.push(json!({"role":role,"text":delta}));}}},
             Some("reply") if event["proactive"] != true => self.desktop_text_request = None,
             Some("error")=>{
-                self.memory_edit_saving=None;self.voice_screen_pending=false;
+                self.memory_edit_saving=None;self.voice_screen_pending=false;self.desktop_text_request=None;
                 let voice_error=self.voice_requested || self.pending_voice;
                 self.pending_voice=false;self.voice_requested=false;self.snapshot["busy"]=json!(false);
                 self.error=event["message"].as_str().unwrap_or("Companion request failed.").into();
@@ -1154,7 +1154,13 @@ mod panel_flow_tests {
         companion.authorize_project(false);
         assert_eq!(commands.try_recv().unwrap()["allowed"], false);
 
-        events.send(json!({"type":"project_request","task":3,"client_id":42,"source":"text"})).unwrap();
+        events.send(json!({"type":"project_request","task":3,"client_id":42,"source":"text","followup":true})).unwrap();
+        companion.pump(&ctx);
+        companion.authorize_project(true);
+        assert_eq!(commands.try_recv().unwrap()["allowed"], true);
+        assert_eq!(companion.desktop_text_request, Some(42));
+
+        events.send(json!({"type":"project_request","task":4,"client_id":42,"source":"text"})).unwrap();
         companion.pump(&ctx);
         companion.authorize_project(true);
         assert_eq!(commands.try_recv().unwrap()["allowed"], true);

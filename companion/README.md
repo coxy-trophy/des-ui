@@ -8,15 +8,19 @@ Turn on **Listen for Des** in Companion Settings for hands-free voice. Say “De
 
 Turn on **Allow desktop actions** in Companion Settings to open installed apps, focus their windows, move them to a numbered display, list open apps and displays, and set output volume. Ask in Chat or in a fresh voice session. For example, ask “Open Files, move it to display 2, and set the volume to 30%.” DesOS checks each result before proceeding. If a step fails, the Companion reports the completed steps and skips the rest. Use **Stop** in Chat or **Super+Ctrl+Shift+J** to stop the pending steps. An already-started operation can still finish.
 
-### Project files and background work
+### File access and background work
 
-In **Settings → Companion**, enable **Allow desktop actions** and register a project
-using a name and its local folder path. Ask Des to find or read a file in that
-folder. Voice sends a short excerpt to the provider when you explicitly ask Des
-to read it. Hidden files, common credential files, and symlinks are excluded from
-direct file reads.
+With **Allow desktop actions** enabled, Des can find files and folders by name,
+list their contents, read UTF-8 text, create folders and text files, and edit
+existing text. Start a fresh call after enabling desktop actions. Say “Find the
+release notes in my home folder,” or give Des an absolute path to a different
+location. File tools follow your Linux account’s permissions. Credential
+locations and system devices are excluded. When you ask Des to read a file,
+the relevant excerpt goes to the conversation provider.
 
-Register the main Git checkout to delegate edits and build or test work to Codex.
+Project registration is optional for file access. To use background Codex jobs,
+open **Settings → Companion → Projects** and register a Git checkout.
+
 Codex needs to be installed and signed in. Each job starts in its own worktree
 from the project's last commit, and edits stay there for review. Open it from
 **Background jobs** in Companion Settings. Coding commands run with a project-scoped
