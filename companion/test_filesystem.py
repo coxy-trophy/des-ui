@@ -2,6 +2,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import time
@@ -134,6 +135,28 @@ class FileTests(unittest.TestCase):
             self.assertIn('Moved', self.run_file('move', path='~/audio.bin', destination='~/copied.bin'))
         self.assertFalse(original.exists())
         self.assertEqual(destination.read_bytes(), b'\x00fixture')
+
+    def test_cross_filesystem_move_keeps_source_if_destination_cannot_sync(self):
+        original = self.home / 'original.bin'
+        original.write_bytes(b'fixture')
+        rename_new = self.files.rename_new
+        fsync = os.fsync
+
+        def rename(source_dir, source, target_dir, target):
+            if source == original.name:
+                raise OSError(errno.EXDEV, 'cross-device test')
+            return rename_new(source_dir, source, target_dir, target)
+
+        def sync(descriptor):
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                raise OSError(errno.EIO, 'directory sync test')
+            return fsync(descriptor)
+
+        with (patch.object(self.files, 'rename_new', side_effect=rename),
+              patch('filesystem.os.fsync', side_effect=sync)):
+            result = self.run_file('move', path='~/original.bin', destination='~/copy.bin')
+        self.assertIn('source was kept', result)
+        self.assertEqual(original.read_bytes(), (self.home / 'copy.bin').read_bytes())
 
     def test_office_edits_replace_text_across_runs_and_keep_other_parts(self):
         word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'

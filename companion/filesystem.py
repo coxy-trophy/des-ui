@@ -272,8 +272,8 @@ class LocalFiles:
                     if self.signature(info) != self.signature(os.fstat(original.fileno())):
                         raise FileError('A source file changed during copying. Try again.')
                     output.flush()
-                    os.fsync(output.fileno())
                     os.fchmod(output.fileno(), stat.S_IMODE(mode) & 0o777)
+                    os.fsync(output.fileno())
             else:
                 raise FileError('Devices, sockets and named pipes cannot be transferred.')
 
@@ -327,6 +327,16 @@ class LocalFiles:
                 finally:
                     os.close(stage_dir)
             if action == 'move':
+                # Across filesystems the destination must survive a crash before
+                # the source is unlinked. A failure leaves both copies available.
+                try:
+                    sync_directory = os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=destination_dir)
+                    try:
+                        os.fsync(sync_directory)
+                    finally:
+                        os.close(sync_directory)
+                except OSError:
+                    return f'Copied to {target}. The source was kept because the copy could not be confirmed on disk.'
                 try:
                     current = os.stat(source.name, dir_fd=origin, follow_symlinks=False)
                     if cancel.is_set() or signature != self.signature(current):
