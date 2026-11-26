@@ -1,3 +1,4 @@
+from datetime import datetime
 import errno
 import json
 import os
@@ -33,7 +34,7 @@ class FileTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
         self.state = self.home / 'state'
-        self.files = LocalFiles(self.home, self.state)
+        self.files = LocalFiles(self.home, self.state, self.home / "Trash")
         self.cancel = threading.Event()
 
     def run_file(self, action, **fields):
@@ -47,6 +48,81 @@ class FileTests(unittest.TestCase):
         self.assertIn(f'folder: {folder}', self.run_file('find', query='release notes'))
         self.assertIn(f'file: {path}', self.run_file('list', path=str(folder)))
         self.assertIn('Original notes.', self.run_file('read', path='~/Documents/Release-Notes/notes.txt'))
+
+    def test_find_by_text_type_and_local_modification_date(self):
+        path = self.home / 'report.txt'
+        path.write_text('Keyword révision')
+        previous = self.home / 'old.txt'
+        previous.write_text('Keyword révision')
+        pdf = self.home / 'report.pdf'
+        pdf.write_bytes(b'%PDF-1.7')
+        for item, day in ((path, 12), (pdf, 12), (previous, 11)):
+            stamp = datetime(2025, 4, day, 12).timestamp()
+            os.utime(item, (stamp, stamp))
+        result = self.run_file('find', search={'type':'text/*', 'text':'RÉVISION',
+                                               'from':'2025-04-12', 'before':'2025-04-13'})
+        self.assertIn(str(path), result)
+        self.assertNotIn(str(previous), result)
+        self.assertNotIn(str(pdf), result)
+        self.assertIn('modified 2025-04-12', result)
+        self.assertIn(str(pdf), self.run_file('find', search={'type':'pdf'}))
+
+    def test_trash_restore_and_no_overwrite(self):
+        path = self.home / 'one draft.txt'
+        path.write_text('original')
+        self.assertIn('to Trash', self.run_file('trash', path=str(path)))
+        self.assertFalse(path.exists())
+        self.assertIn('one draft.txt', self.run_file('trash_list', query='draft'))
+        entries = list((self.files.trash_root / 'info').iterdir())
+        self.assertEqual(len(entries), 1)
+        self.assertIn('one%20draft.txt', entries[0].read_text())
+        path.write_text('replacement')
+        with self.assertRaises(FileExistsError):
+            self.run_file('restore', query=path.name)
+        self.assertEqual(path.read_text(), 'replacement')
+        path.unlink()
+        self.assertIn('Restored', self.run_file('restore', query=path.name))
+        self.assertEqual(path.read_text(), 'original')
+        self.assertEqual(self.run_file('trash_list'), 'No matching items in Trash.')
+
+    def test_group_undo_persists_and_leaves_conflicts_available_for_retry(self):
+        folder = self.home / 'Destination'
+        folder.mkdir()
+        a, b = self.home / 'a.txt', self.home / 'b.txt'
+        a.write_text('first')
+        b.write_text('second')
+        self.run_file('move', sources=[str(a), str(b)], destination=str(folder))
+        self.files = LocalFiles(self.home, self.state, self.home / "Trash")
+        a.write_text('newer')
+        self.assertIn('Undid 1 of 2', self.run_file('undo'))
+        self.assertEqual(a.read_text(), 'newer')
+        self.assertEqual(b.read_text(), 'second')
+        a.unlink()
+        self.assertIn('Undid 1 of 1', self.run_file('undo'))
+        self.assertEqual(a.read_text(), 'first')
+        self.assertIn('no Des moves', self.run_file('undo'))
+
+    def test_undo_declines_to_move_an_item_that_replaced_the_recorded_file(self):
+        path, target = self.home / 'before.txt', self.home / 'after.txt'
+        path.write_text('original')
+        self.run_file('rename', path=str(path), destination=str(target))
+        target.unlink()
+        target.write_text('replacement')
+        self.assertIn('changed since', self.run_file('undo'))
+        self.assertFalse(path.exists())
+        self.assertEqual(target.read_text(), 'replacement')
+
+    def test_reveal_uses_the_native_shell_and_open_uses_the_document_handler(self):
+        path = self.home / 'a report.pdf'
+        path.write_bytes(b'%PDF')
+        from subprocess import CompletedProcess
+        with patch('filesystem.subprocess.run', return_value=CompletedProcess([], 0, b'ok\n', b'')) as launch:
+            self.assertIn('Revealed', self.run_file('reveal', path=str(path)))
+            self.assertEqual(launch.call_args.args[0], ['des-ui-ctl', 'reveal-file', json.dumps(str(path))])
+        with patch('filesystem.subprocess.Popen') as launch:
+            launch.return_value.wait.return_value = 0
+            self.assertIn('Requested opening', self.run_file('open', path=str(path)))
+            self.assertEqual(launch.call_args.args[0], ['xdg-open', str(path)])
 
     def test_partial_unicode_read_and_exact_edit(self):
         path = self.home / 'long.txt'

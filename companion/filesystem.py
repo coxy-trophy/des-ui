@@ -4,22 +4,29 @@ import codecs
 from collections import deque
 from contextlib import contextmanager
 import ctypes
+from datetime import date, datetime
 import errno
 import json
+import mimetypes
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
 import office_documents
+from file_recovery import Recovery, RecoveryError
 
 INSTRUCTIONS = (
     'local_files can find and list files, create folders and text files, copy, move or rename '
     'ordinary files and folders regardless of file format, and read and replace text in '
-    'UTF-8, Word DOCX and OpenDocument ODT files. Linux account permissions apply. '
+    'UTF-8, Word DOCX and OpenDocument ODT files. Search by name, content, type or modification date. '
+    'Open an item or reveal it in Files. Trash moves items to desktop Trash. Restore by name '
+    'or Trash ID, and use undo for the last Des move or rename, including groups. Linux permissions apply. '
     'Project registration is unnecessary. For a name without a path, '
     'find it first; search the home folder by default. For a specific system location pass '
     'its absolute path. If a home search misses, try likely system or mounted locations '
@@ -36,19 +43,26 @@ INSTRUCTIONS = (
 TOOL = {
     'type': 'function',
     'name': 'local_files',
-    'description': 'Find, list, copy, move, rename, read, create, or edit local files without project registration.',
+    'description': 'Search, open, organize, edit, trash, restore, or undo changes to local files.',
     'strict': True,
     'parameters': {
         'type': 'object',
         'additionalProperties': False,
-        'required': ['action', 'path', 'destination', 'sources', 'query', 'content', 'expected', 'offset'],
+        'required': ['action', 'path', 'destination', 'sources', 'query', 'search', 'content', 'expected', 'offset'],
         'properties': {
-            'action': {'type': 'string', 'enum': ['find', 'list', 'read', 'create', 'replace', 'mkdir', 'copy', 'move', 'rename']},
+            'action': {'type': 'string', 'enum': ['find', 'list', 'read', 'create', 'replace', 'mkdir', 'copy', 'move', 'rename', 'trash', 'trash_list', 'restore', 'undo', 'open', 'reveal']},
             'path': {'type': ['string', 'null'], 'description': 'Absolute path or ~/path. Null for find or list in home.'},
             'destination': {'type': ['string', 'null'], 'description': 'Existing folder or full new path. For rename use the full new path in the same folder.'},
             'sources': {'type': ['array', 'null'], 'items': {'type': 'string'},
                         'description': 'For several items to copy or move to one existing folder. Set path to null.'},
-            'query': {'type': ['string', 'null'], 'description': 'Part of a file or folder name for find.'},
+            'query': {'type': ['string', 'null'], 'description': 'Part of the name to find, or original name or Trash ID for restoration.'},
+            'search': {'type': ['object', 'null'], 'additionalProperties': False,
+                       'required': ['text', 'type', 'from', 'before'], 'properties': {
+                'text': {'type': ['string', 'null'], 'description': 'Text to find inside a UTF-8, DOCX or ODT file.'},
+                'type': {'type': ['string', 'null'], 'description': 'File extension like pdf, MIME family like image/*, or folder.'},
+                'from': {'type': ['string', 'null'], 'description': 'Modification date YYYY-MM-DD inclusive.'},
+                'before': {'type': ['string', 'null'], 'description': 'Modification date YYYY-MM-DD exclusive.'},
+            }},
             'content': {'type': ['string', 'null'], 'description': 'New UTF-8 text for create or replace.'},
             'expected': {'type': ['string', 'null'], 'description': 'Exact existing text to replace once, after reading.'},
             'offset': {'type': ['integer', 'null'], 'description': 'Next offset returned by list or read.'},
@@ -94,6 +108,14 @@ def call_arguments(call):
                 or any(not isinstance(path, str) or len(path.encode('utf-8')) > 4096 or '\0' in path
                        for path in sources)):
             raise FileError('Provide up to 40 item paths and one destination folder for a group transfer.')
+    search = args['search']
+    if search is not None:
+        keys = schema['properties']['search']['required']
+        if (args['action'] != 'find' or not isinstance(search, dict) or search.keys() != set(keys)
+                or any(value is not None and (not isinstance(value, str) or not value.strip()
+                                               or len(value) > 255 or '\0' in value)
+                       for value in search.values())):
+            raise FileError('The search filters were invalid.')
     if args['offset'] is not None and (type(args['offset']) is not int or not 0 <= args['offset'] < 2**63):
         raise FileError('The file offset is invalid.')
     return args
@@ -106,13 +128,17 @@ def private_name(name):
 
 
 class LocalFiles:
-    def __init__(self, home=None, private_state=None):
+    def __init__(self, home=None, private_state=None, trash_root=None):
         self.home = (home or Path.home()).resolve()
         self.private_state = private_state.resolve() if private_state else None
+        data = Path(os.environ.get('XDG_DATA_HOME') or self.home / '.local/share')
+        self.trash_root = trash_root or (data if data.is_absolute() else self.home / '.local/share') / 'Trash'
+        self.recovery = Recovery(self, self.private_state, self.trash_root)
 
     def visible(self, path):
         return (all(not private_name(part) and part.isprintable() for part in path.parts)
                 and not any(path.is_relative_to(root) for root in (Path('/dev'), Path('/proc'), Path('/sys')))
+                and not path.is_relative_to(self.trash_root)
                 and (self.private_state is None or not path.is_relative_to(self.private_state)))
 
     def path(self, value, default_home=False, *, resolve_leaf=True):
@@ -188,18 +214,27 @@ class LocalFiles:
                     result.append((path, kind))
         return result, False
 
-    def find(self, root, query, cancel):
-        if not query or not query.strip():
-            raise FileError('Give part of the file or folder name to look for.')
+    def find(self, root, query, cancel, search=None):
         def search_name(value):
             return ' '.join(re.findall(r'[^\W_]+', value.casefold()))
 
-        query = search_name(query)
-        if not query:
-            raise FileError('Use a file or folder name containing letters or numbers.')
+        term = search_name(query or '')
+        search = search or {}
+        try:
+            start = date.fromisoformat(search['from']) if search.get('from') else None
+            end = date.fromisoformat(search['before']) if search.get('before') else None
+        except ValueError:
+            raise FileError('Use dates in YYYY-MM-DD form for the search.') from None
+        if start and end and start >= end:
+            raise FileError('The start date must come before the end date.')
+        kind_filter = (search.get('type') or '').casefold().lstrip('.')
+        text = (search.get('text') or '').casefold()
+        if not any((term, kind_filter, start, end, text)):
+            raise FileError('Give a name, file type, date, or text to look for.')
+
         folders = deque([root])
         matches = []
-        deadline = time.monotonic() + .7
+        deadline = time.monotonic() + (1.4 if text else .7)
         limited = False
         while folders and time.monotonic() < deadline and not cancel.is_set():
             folder = folders.popleft()
@@ -211,16 +246,78 @@ class LocalFiles:
                 continue
             limited |= partial
             for path, kind in sorted(entries):
-                if query in search_name(path.name):
-                    matches.append((path, kind))
+                if time.monotonic() >= deadline or cancel.is_set():
+                    limited = True
+                    break
                 if kind == 'folder' and not path.name.startswith('.') and path.name not in ('node_modules', '__pycache__'):
                     folders.append(path)
+                if term not in search_name(path.name) or not self.matches_type(path, kind, kind_filter):
+                    continue
+                try:
+                    modified = datetime.fromtimestamp(path.lstat().st_mtime).date() if start or end else None
+                    if (start and modified < start) or (end and modified >= end):
+                        continue
+                    if text and (kind != 'file' or not self.contains_text(path, text)):
+                        continue
+                except (OSError, ValueError, OverflowError):
+                    continue
+                matches.append((path, kind, modified))
             if len(matches) >= 18:
                 limited |= bool(folders) or len(matches) > 18
                 break
-        matches.sort(key=lambda item: (search_name(item[0].name) != query, item[0]))
-        return self.names(matches[:18], 'No matching files or folders.') + (
+        matches.sort(key=lambda item: (search_name(item[0].name) != term,
+                                        -item[2].toordinal() if item[2] else 0, item[0]))
+        result = '\n'.join(f'{kind}: {path}' + (f' (modified {modified})' if modified else '')
+                           for path, kind, modified in matches[:18])
+        return (result or 'No matching files or folders.') + (
             '\n[Search incomplete. Narrow the starting folder.]' if limited or folders else '')
+
+    @staticmethod
+    def matches_type(path, kind, requested):
+        if not requested:
+            return True
+        if requested == 'folder':
+            return kind == 'folder'
+        if kind != 'file':
+            return False
+        if '/' not in requested:
+            return path.name.casefold().endswith('.' + requested)
+        mime = mimetypes.guess_type(path.name)[0] or ''
+        return mime.startswith(requested[:-1]) if requested.endswith('/*') else mime == requested
+
+    def contains_text(self, path, query):
+        with self.directory(path.parent) as directory, self.regular(directory, path.name) as file:
+            content = office_documents.member(path)
+            if content:
+                if os.fstat(file.fileno()).st_size > 4 * 1024 * 1024:
+                    return False
+                return query in office_documents.read(file, content).casefold()
+            data = file.read(131_072)
+        if b'\0' in data or b'-----BEGIN ' in data and b'PRIVATE KEY-----' in data:
+            return False
+        return query in codecs.getincrementaldecoder('utf-8')().decode(data, final=False).casefold()
+
+    @staticmethod
+    def open_item(path, reveal, cancel):
+        if not path.is_dir() and not path.is_file():
+            raise FileError('Choose an existing file or folder to open.')
+        if cancel.is_set():
+            raise FileError('The file request was cancelled.')
+        if reveal or path.is_dir():
+            mode = 'reveal-file' if reveal else 'open-folder'
+            reply = subprocess.run(['des-ui-ctl', mode, json.dumps(str(path), ensure_ascii=False)],
+                                   capture_output=True, check=False, timeout=8)
+            if reply.returncode or reply.stdout.strip() != b'ok':
+                raise FileError('Files could not show that item in the current desktop session.')
+            return f'{"Revealed" if reveal else "Opened"} {path} in Files.'
+        process = subprocess.Popen(['xdg-open', str(path)], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            if process.wait(timeout=1) != 0:
+                raise FileError('The default app could not open that file.')
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=process.wait, daemon=True).start()
+        return f'Requested opening {path} in its default app.'
 
     @staticmethod
     def names(entries, empty):
@@ -236,6 +333,14 @@ class LocalFiles:
         if rename(source_dir, os.fsencode(source), target_dir, os.fsencode(target), 1) != 0:
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error))
+
+    @staticmethod
+    def sync_directory(directory):
+        fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     @staticmethod
     def check_transfer(cancel):
@@ -290,12 +395,12 @@ class LocalFiles:
 
         visit(directory, path, target, 0)
 
-    def transfer(self, action, source, destination, cancel, *, into_folder=False):
+    def transfer(self, action, source, destination, cancel, *, into_folder=False, exact_target=False, group=None, expected_source=None):
         target = self.path(destination, resolve_leaf=False)
         if action == 'rename':
             if target.parent != source.parent:
                 raise FileError('Use move to put the item in a different folder.')
-        elif into_folder or target.is_dir():
+        elif not exact_target and (into_folder or target.is_dir()):
             target = self.path(destination) / source.name
         if target == source or target.is_relative_to(source):
             raise FileError('Choose a destination outside the source item.')
@@ -305,6 +410,8 @@ class LocalFiles:
         with self.directory(source.parent) as origin, self.directory(target.parent) as destination_dir:
             original = os.stat(source.name, dir_fd=origin, follow_symlinks=False)
             signature = self.signature(original)
+            if expected_source is not None and signature != expected_source:
+                raise FileError('The item changed since Des moved it.')
             try:
                 os.stat(target.name, dir_fd=destination_dir, follow_symlinks=False)
             except FileNotFoundError:
@@ -325,7 +432,8 @@ class LocalFiles:
                     if stat.S_ISDIR(original.st_mode):
                         raise FileError('Moving folders across drives is unavailable. The source folder was preserved.')
                 else:
-                    return f'{"Renamed" if action == "rename" else "Moved"} {source} to {target}.'
+                    note = self.recovery.record(group, source, target) if group else ''
+                    return f'{"Renamed" if action == "rename" else "Moved"} {source} to {target}.' + note
             with tempfile.TemporaryDirectory(prefix='.des-copy-', dir=f'/proc/self/fd/{destination_dir}') as stage:
                 payload = Path(stage) / 'payload'
                 self.transfer_tree(origin, source, payload, cancel)
@@ -341,11 +449,7 @@ class LocalFiles:
                 # Across filesystems the destination must survive a crash before
                 # the source is unlinked. A failure leaves both copies available.
                 try:
-                    sync_directory = os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=destination_dir)
-                    try:
-                        os.fsync(sync_directory)
-                    finally:
-                        os.close(sync_directory)
+                    self.sync_directory(destination_dir)
                 except OSError:
                     return f'Copied to {target}. The source was kept because the copy could not be confirmed on disk.'
                 try:
@@ -357,10 +461,11 @@ class LocalFiles:
                     pass
                 except OSError:
                     return f'Copied to {target}. Des could not remove the source.'
-                return f'Moved {source} to {target}.'
+                note = self.recovery.record(group, source, target) if group else ''
+                return f'Moved {source} to {target}.' + note
         return f'Copied {source} to {target}.'
 
-    def transfer_group(self, action, sources, destination, cancel):
+    def transfer_group(self, action, sources, destination, cancel, *, group=None):
         target = self.path(destination)
         if not target.is_dir():
             raise FileError('Choose an existing destination folder for the group.')
@@ -383,9 +488,11 @@ class LocalFiles:
             try:
                 # Pass the canonical existing folder; transfer still uses a
                 # no-replace claim for each final item.
-                result = self.transfer(action, path, str(target), cancel, into_folder=True)
+                result = self.transfer(action, path, str(target), cancel, into_folder=True, group=group)
                 if result.startswith(verb + ' '):
                     completed += 1
+                    if 'could not save undo information' in result:
+                        details.append(f'{path.name}: undo information could not be saved.')
                 else:
                     details.append(result)
             except (FileError, OSError) as error:
@@ -479,18 +586,45 @@ class LocalFiles:
 
     def dispatch(self, args, cancel):
         action = args['action']
-        if cancel.is_set():
-            raise FileError('The file request was cancelled.')
+        self.check_transfer(cancel)
+        try:
+            if action in (*TRANSFER_ACTIONS, 'trash', 'restore', 'trash_list', 'undo'):
+                with self.recovery.lock:
+                    return self.recovery_action(args, cancel)
+            path = self.path(args['path'], action in ('find', 'list'),
+                             resolve_leaf=action != 'reveal')
+            return self.file_action(action, path, args, cancel)
+        except RecoveryError as error:
+            raise FileError(str(error)) from None
+        except subprocess.TimeoutExpired:
+            raise FileError('Files timed out before showing that item.') from None
+
+    def recovery_action(self, args, cancel):
+        action = args['action']
+        if action == 'undo':
+            return self.recovery.undo(cancel)
+        if action == 'restore':
+            return self.recovery.restore(args.get('query'), cancel)
+        if action == 'trash_list':
+            return self.recovery.list_trash(args.get('query'), cancel)
+        group = uuid.uuid4().hex if action in ('move', 'rename') else None
         if args.get('sources') is not None:
-            return self.transfer_group(action, args['sources'], args['destination'], cancel)
-        path = self.path(args['path'], action in ('find', 'list'), resolve_leaf=action not in TRANSFER_ACTIONS)
+            return self.transfer_group(action, args['sources'], args['destination'], cancel, group=group)
+        path = self.path(args['path'], resolve_leaf=False)
+        if path == Path('/'):
+            raise FileError('Choose an item below the filesystem root.')
+        if action == 'trash':
+            return self.recovery.trash(path, cancel)
+        return self.transfer(action, path, args['destination'], cancel, group=group)
+
+    def file_action(self, action, path, args, cancel):
         offset = args['offset'] or 0
-        if path == Path('/') and action not in ('find', 'list'):
+        if path == Path('/') and action not in ('find', 'list', 'open'):
             raise FileError('Choose a file or folder below the filesystem root.')
-        if action in TRANSFER_ACTIONS:
-            return self.transfer(action, path, args['destination'], cancel)
         if action == 'find':
-            return self.find(path, args['query'], cancel)
+            return self.find(path, args['query'], cancel, args.get('search'))
+        if action in ('open', 'reveal'):
+            return self.open_item(path, action == 'reveal', cancel)
         if action == 'list':
             entries, partial = self.entries(path, cancel)
             page = sorted(entries)[offset:offset+18]

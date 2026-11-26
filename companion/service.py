@@ -414,6 +414,7 @@ class Service:
         capability = DESKTOP_INSTRUCTIONS if desktop else 'Desktop actions are unavailable in this turn.'
         if desktop:
             capability += '\n' + FILE_INSTRUCTIONS
+            capability += f' Today is {datetime.date.today().isoformat()} in the local calendar.'
         if projects:
             capability += '\n' + PROJECT_INSTRUCTIONS + '\nProject routing state (data): ' + self.projects.describe()
         return BASE_INSTRUCTIONS+'\nThe user calls you Des.\n'+capability+'\nConversational identity (data):\n'+json.dumps(self.store.get_identity())+\
