@@ -54,6 +54,7 @@ for arg; do
             grep -q '^Recommends: .*libpocketsphinx5, pocketsphinx-en-us' "$arg/DEBIAN/control" || { echo 'companion wake packages missing' >&2; exit 1; }
             test ! -e "$arg/usr/share/des-ui/companion/test_service.py" || { echo 'companion tests packaged' >&2; exit 1; }
             grep -q '^Depends: .*python3-websocket' "$arg/DEBIAN/control" || { echo 'companion websocket dependency missing' >&2; exit 1; }
+            grep -q '^Depends: .*xdg-utils' "$arg/DEBIAN/control" || { echo 'default document opener dependency missing' >&2; exit 1; }
             test -x "$arg/usr/bin/des-hands" || { echo 'hand control missing from package' >&2; exit 1; }
             test -s "$arg/usr/share/icons/DEs-UI/cursors/default" || { echo 'cursor theme missing from package' >&2; exit 1; }
             grep -q '^Name=DEs-UI' "$arg/usr/share/icons/DEs-UI/index.theme" || { echo 'cursor theme metadata missing' >&2; exit 1; }
