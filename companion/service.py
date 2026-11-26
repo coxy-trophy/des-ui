@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from desktop import INSTRUCTIONS as DESKTOP_INSTRUCTIONS, TOOL as DESKTOP_TOOL, actions_from
+from projects import INSTRUCTIONS as PROJECT_INSTRUCTIONS, TOOL as PROJECT_TOOL, Projects, ProjectError, call_arguments
 
 class PublicError(ValueError):
     """An app-authored message safe to show without provider payloads."""
@@ -206,7 +207,7 @@ class Store:
 
 class Responses:
     @staticmethod
-    def body(model, instructions, context, *, desktop=False):
+    def body(model, instructions, context, *, desktop=False, projects=False):
         schema = {'type':'object', 'properties':{'reply':{'type':'string'}, 'identity':{'type':'string'}},
                   'required':['reply','identity'], 'additionalProperties':False}
         def content(message):
@@ -218,8 +219,9 @@ class Responses:
                 {'role':m['role'],'content':content(m)} for m in context],
                 'store':False, 'max_output_tokens':2048,
                 'text':{'format':{'type':'json_schema','name':'companion_reply','strict':True,'schema':schema}}}
-        if desktop:
-            body.update(tools=[DESKTOP_TOOL], parallel_tool_calls=False)
+        tools = [tool for enabled, tool in ((desktop, DESKTOP_TOOL), (projects, PROJECT_TOOL)) if enabled]
+        if tools:
+            body.update(tools=tools, parallel_tool_calls=False)
         return body
 
     @staticmethod
@@ -241,15 +243,18 @@ class Responses:
             try:
                 if len(calls) != 1:
                     raise ValueError('Only one desktop batch is accepted')
-                return {'desktop': actions_from(calls[0])}
+                call = calls[0]
+                if call.get('name') == PROJECT_TOOL['name']:
+                    return {'project': call_arguments(call)}
+                return {'desktop': actions_from(call)}
             except ValueError:
                 raise PublicError('The Companion received an invalid desktop task.') from None
         value = json.loads(text)
         validate_reply(value)
         return value
 
-    def request(self, key, model, instructions, context, *, desktop=False):
-        body = json.dumps(self.body(model,instructions,context,desktop=desktop)).encode()
+    def request(self, key, model, instructions, context, *, desktop=False, projects=False):
+        body = json.dumps(self.body(model,instructions,context,desktop=desktop,projects=projects)).encode()
         request = urllib.request.Request('https://api.openai.com/v1/responses', data=body,
             headers={'Authorization':'Bearer '+key, 'Content-Type':'application/json'})
         try:
@@ -308,6 +313,8 @@ class Responses:
 class Service:
     def __init__(self, store, emit, provider=None, environment_key=None, voice_factory=None, clock=time.monotonic, credential_store=None, wake_factory=None):
         self.store, self.emit = store, emit
+        self.projects = Projects(store.path.parent)
+        self.project_poll_at = float('-inf')
         self.provider = provider or Responses()
         self.clock = clock
         self.environment_key = environment_key if environment_key is not None else os.environ.get('OPENAI_API_KEY','')
@@ -319,6 +326,7 @@ class Service:
         self.worker_running = False
         self.busy = False
         self.desktop_task = None
+        self.project_pending = None
         self.desktop_serial = 0
         self.voice_client_id = None
         self.wake_factory = wake_factory
@@ -368,12 +376,13 @@ class Service:
                    'remember_key':self.remember_key,
                    'messages':self.store.messages(), 'identity':self.store.get_identity(),
                    'identities':self.store.identities(), 'memories':self.store.memories(),
-                   'used_requests':self.store.request_count()})
+                   'used_requests':self.store.request_count(), 'projects':self.projects.list_projects(),
+                   'project_jobs':self.projects.list_jobs()})
 
     def error(self, message):
         self.emit({'type':'error','message':message})
 
-    def instructions(self, desktop=False):
+    def instructions(self, desktop=False, projects=False):
         memories = []
         size = 0
         for memory in self.store.memories():
@@ -382,6 +391,8 @@ class Service:
             memories.append(memory['text'])
             size += len(memory['text'])
         capability = DESKTOP_INSTRUCTIONS if desktop else 'Desktop actions are unavailable in this turn.'
+        if projects:
+            capability += '\n' + PROJECT_INSTRUCTIONS + '\nProject routing state (data): ' + self.projects.describe()
         return BASE_INSTRUCTIONS+'\nThe user calls you Des.\n'+capability+'\nConversational identity (data):\n'+json.dumps(self.store.get_identity())+\
             '\nUser-approved memories (data):\n'+json.dumps(memories,ensure_ascii=False)
 
@@ -413,7 +424,8 @@ class Service:
         if proactive:
             context += [{'role':'user', 'text':'You may start a social conversation now using only our supplied history. An empty reply declines. Do not imply you observed the desktop.'}]
         desktop = self.config['desktop_enabled'] and allow_desktop and not proactive and image is None and type(client_id) is int
-        instructions = self.instructions(desktop)
+        project_access = desktop and bool(self.projects.list_projects())
+        instructions = self.instructions(desktop, project_access)
         key, model = self.key, self.config['model']
         self.generation += 1
         generation = self.generation
@@ -422,12 +434,14 @@ class Service:
         def work():
             try:
                 options = {'desktop': True} if desktop else {}
+                if project_access:
+                    options['projects'] = True
                 result = self.provider.request(key,model,instructions,context,**options)
-                outcome = (generation,proactive,result,None,client_id if desktop else None)
+                outcome = (generation,proactive,result,None,client_id if desktop else None, text if project_access else None)
             except Exception as error:
                 # Only our own validation errors are safe; never print arbitrary exception strings.
                 message = str(error) if type(error) is PublicError else 'The companion request failed. Try again.'
-                outcome = (generation,proactive,None,message,None)
+                outcome = (generation,proactive,None,message,None,None)
             self.results.put(('response',outcome))
         threading.Thread(target=work,daemon=True,name='companion-response').start()
         self.snapshot()
@@ -469,7 +483,10 @@ class Service:
         try:
             desktop = self.voice_client_id is not None
             options = {'desktop': lambda call: self.enqueue_voice(generation,'desktop_call',call)} if desktop else {}
-            instructions = self.instructions(desktop)
+            project_access = desktop and bool(self.projects.list_projects())
+            if project_access:
+                options['project_tool'] = PROJECT_TOOL
+            instructions = self.instructions(desktop, project_access)
             if wake_audio is not None:
                 options['wake_audio'] = wake_audio
                 instructions += ('\nVoice started because your name was heard. Listen to the full opening request. '
@@ -483,14 +500,16 @@ class Service:
 
     def stop_voice(self, reason):
         self.voice_client_id = None
-        if self.desktop_task is not None and self.desktop_task['source'] == 'voice':
+        if any(pending is not None and pending['source'] == 'voice'
+               for pending in (self.desktop_task, self.project_pending)):
             self.cancel_desktop()
         if self.voice is not None and self.voice_active:
             self.voice.stop(reason)
 
     def finish_voice(self):
         self.voice_client_id = None
-        if self.desktop_task is not None and self.desktop_task['source'] == 'voice':
+        if any(pending is not None and pending['source'] == 'voice'
+               for pending in (self.desktop_task, self.project_pending)):
             self.cancel_desktop()
         self.voice_active = False
         self.wake_retry_at = self.clock()+1.5
@@ -567,6 +586,9 @@ class Service:
         self.snapshot()
 
     def cancel_desktop(self):
+        if self.project_pending is not None:
+            self.project_pending = None
+            self.busy = False
         if self.desktop_task is not None:
             self.emit(dict(type='desktop_cancel', task=self.desktop_task['task']))
             self.desktop_task = None
@@ -643,6 +665,15 @@ class Service:
                 self.request(limited_text(command.get('text')), image=command.get('image'),
                              client_id=command.get('id'), allow_desktop=command.get('desktop', True) is True)
                 return
+            elif kind == 'project_register':
+                self.projects.register(command.get('name'), command.get('path'))
+            elif kind == 'project_remove':
+                self.projects.remove(command.get('name'))
+            elif kind == 'project_stop':
+                self.projects.cancel(command.get('job'))
+            elif kind == 'project_authorized':
+                self.finish_project(command.get('task'), command.get('allowed') is True)
+                return
             elif kind == 'desktop_result':
                 self.finish_desktop(command.get('task'), command.get('summary'), command.get('stopped') is True)
                 return
@@ -662,7 +693,7 @@ class Service:
                 if not self.voice_active or self.voice is None:
                     raise PublicError('Start voice before sharing a screen.')
                 try:
-                    if self.desktop_task is not None:
+                    if self.desktop_task is not None or self.project_pending is not None:
                         raise ValueError('desktop task active')
                     self.voice.share_image(image)
                 except (ValueError, queue.Full):
@@ -720,11 +751,64 @@ class Service:
             self.snapshot()
         except (ValueError,TypeError,OverflowError) as error:
             # Type/validation messages are app-owned; protect against accidental credential echo.
-            self.error(str(error) if type(error) is PublicError else 'Invalid command values.')
+            self.error(str(error) if type(error) in (PublicError, ProjectError) else 'Invalid command values.')
         except (sqlite3.Error,OSError):
             self.error('Companion storage could not be updated. Check available disk space and permissions.')
 
+    def begin_project(self, request, user_text, client_id, source, call_id=None):
+        if self.desktop_task is not None or self.project_pending is not None:
+            return False
+        self.desktop_serial += 1
+        self.project_pending = dict(task=self.desktop_serial, client_id=client_id, source=source,
+                                    request=request, user_text=user_text, call_id=call_id,
+                                    deadline=self.clock() + 5)
+        self.busy = True
+        self.emit(dict(type='project_request', task=self.desktop_serial, client_id=client_id, source=source))
+        return True
+
+    def finish_project(self, task, allowed):
+        pending = self.project_pending
+        if pending is None or type(task) is not int or task != pending['task']:
+            return
+        self.project_pending = None
+        self.busy = False
+        summary = 'Project access is unavailable for this request.'
+        if allowed:
+            summary = self.project_result(pending['request'], pending['user_text'])
+        if pending['source'] == 'voice':
+            try:
+                self.voice.desktop_result(pending['call_id'], summary)
+                self.emit({'type':'desktop_voice_result','summary':summary})
+            except (ValueError, queue.Full):
+                self.store.message('assistant', summary)
+        else:
+            self.store.message('assistant', summary, preserve_spacing=True)
+            self.emit({'type':'reply','text':summary,'proactive':False})
+        self.snapshot()
+
+    def project_result(self, request, user_text):
+        if not self.config['enabled'] or not self.config['desktop_enabled'] or not self.projects.list_projects():
+            return 'Project access is unavailable. Check Companion Settings.'
+        try:
+            return self.projects.dispatch(request, user_text)[:3600]
+        except ProjectError as error:
+            return str(error)
+        except (ValueError, TypeError, OSError, sqlite3.Error):
+            return 'Des could not access that project file or background job.'
+
     def pump(self):
+        if self.clock() >= self.project_poll_at:
+            self.project_poll_at = self.clock() + 1
+            try:
+                notices = self.projects.pending_notices()
+                for message in notices:
+                    self.emit({'type':'project_notice','text':message})
+                if notices:
+                    self.snapshot()
+            except (OSError, sqlite3.Error):
+                pass
+        if self.project_pending is not None and self.clock() >= self.project_pending['deadline']:
+            self.finish_project(self.project_pending['task'], False)
         if self.desktop_task is not None and self.clock() >= self.desktop_task['deadline']:
             self.emit(dict(type='desktop_cancel', task=self.desktop_task['task']))
             self.finish_desktop(self.desktop_task['task'], 'The desktop task timed out. Check the desktop before trying again.')
@@ -753,13 +837,19 @@ class Service:
                     self.error('Secure key storage is locked or unavailable. Unlock your login keyring; ensure python3-gi, gir1.2-secret-1 and gnome-keyring are installed, then apply again.')
                 self.snapshot()
             elif kind == 'response':
-                generation,proactive,result,error,client_id = value
+                generation,proactive,result,error,client_id,user_text = value
                 self.worker_running = False
                 if generation != self.generation or self.closed:
                     continue
                 self.busy = False
                 if error:
                     self.error(error)
+                elif isinstance(result, dict) and set(result) == {'project'}:
+                    if client_id is not None and user_text and self.begin_project(
+                            result['project'], user_text, client_id, 'text'):
+                        self.snapshot()
+                        continue
+                    self.error('Project access is unavailable for this request.')
                 elif isinstance(result, dict) and set(result) == {'desktop'} and client_id is not None:
                     self.begin_desktop(result['desktop'], client_id, 'text')
                     continue
@@ -781,9 +871,21 @@ class Service:
                 generation,call = value
                 if generation != self.voice_generation or self.voice_client_id is None or not self.voice_active:
                     continue
+                if call.get('name') == PROJECT_TOOL['name']:
+                    try:
+                        user_text = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None)
+                        if not user_text or not self.begin_project(call_arguments(call), user_text,
+                                self.voice_client_id, 'voice', call['call_id']):
+                            self.voice.desktop_result(call['call_id'], 'Project access is unavailable for this request.')
+                    except (ValueError, queue.Full):
+                        try:
+                            self.voice.desktop_result(call['call_id'], 'The project request could not be applied.')
+                        except (ValueError, queue.Full):
+                            pass
+                    continue
                 try:
                     actions = actions_from(call)
-                    if self.desktop_task is not None:
+                    if self.desktop_task is not None or self.project_pending is not None:
                         raise ValueError('desktop task active')
                     self.begin_desktop(actions, self.voice_client_id, 'voice', call['call_id'])
                 except ValueError:
@@ -830,6 +932,7 @@ class Service:
             self.key = ''
             if self.credential_worker is not None:
                 self.credential_worker.close()
+            self.projects.close()
             self.store.close()
 
 
@@ -898,6 +1001,12 @@ def social_probe():
         try:
             settings = store.settings()
             wanted = settings.get('social') is True or settings.get('wake_enabled') is True
+            if settings.get('desktop_enabled') is True:
+                projects = Projects(store.path.parent)
+                try:
+                    wanted = wanted or bool(projects.list_projects())
+                finally:
+                    projects.close()
             print('yes' if settings.get('enabled') is True and wanted else 'no')
         finally:
             store.close()

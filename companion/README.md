@@ -8,6 +8,28 @@ Turn on **Listen for Des** in Companion Settings for hands-free voice. Say “De
 
 Turn on **Allow desktop actions** in Companion Settings to open installed apps, focus their windows, move them to a numbered display, list open apps and displays, and set output volume. Ask in Chat or in a fresh voice session. For example, ask “Open Files, move it to display 2, and set the volume to 30%.” DesOS checks each result before proceeding. If a step fails, the Companion reports the completed steps and skips the rest. Use **Stop** in Chat or **Super+Ctrl+Shift+J** to stop the pending steps. An already-started operation can still finish.
 
+### Project files and background work
+
+In **Settings → Companion**, enable **Allow desktop actions** and register a project
+using a name and its local folder path. Ask Des to find or read a file in that
+folder. Voice sends a short excerpt to the provider when you explicitly ask Des
+to read it. Hidden files, common credential files, and symlinks are excluded from
+direct file reads.
+
+Register the main Git checkout to delegate edits and build or test work to Codex.
+Codex needs to be installed and signed in. Each job starts in its own worktree
+from the project's last commit, and edits stay there for review. Open it from
+**Background jobs** in Companion Settings. Coding commands run with a project-scoped
+filesystem profile and command network access disabled.
+
+Try “Des, fix the voice tests in DesOS,” then “Also check the timeout.”
+Des remembers the current job across voice calls and shell restarts. When the
+request could fit several jobs, Des asks which work you meant. Completion and
+failure appear as desktop notifications. Ask about progress or say “Stop that
+job” to control it. Closing the voice conversation leaves the background job
+running. Conversation history can resume after a reboot and running processes
+will have stopped.
+
 **Attach screen** captures the focused display for preview. The capture is resized and kept in memory. It is sent only when you send the Chat message or explicitly choose **Share with voice**. Attachments and terminal explanations are for conversation. After sharing a screen in voice, restart voice before asking for desktop actions again.
 
 Chat supports multiline messages (Shift+Enter inserts a line), copying replies, and stopping a pending reply. The Des card on the right panel’s **System** tab shows voice status and a particle shell. Voice transcripts appear in the bottom Chat.

@@ -64,6 +64,9 @@ impl eframe::App for App {
         self.answer_control();
         self.clipboard.poll(self.launcher.open);
         self.companion.pump(ctx);
+        for message in self.companion.project_notices.drain(..) {
+            self.notices.post("Des", &message, false);
+        }
         if std::mem::take(&mut self.companion.panel_requested) {self.toggle_companion(ctx);}
         let mut companion_requested = false;
         let mut companion_voice_requested = false;
@@ -985,6 +988,7 @@ impl eframe::App for App {
             && self.desktop.as_ref().is_some_and(|desktop| desktop.connected()
                 && !desktop.locked && !desktop.saver_active && !desktop.lock_requested && !desktop.idle_lock_requested);
         self.companion.sync_wake(wake_allowed);
+        self.companion.authorize_project(wake_allowed);
         if std::mem::take(&mut self.companion.settings_requested) {
             self.settings.open_at(&self.config, "companion");
             self.send(Command::Terminal);

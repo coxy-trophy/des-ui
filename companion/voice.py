@@ -295,7 +295,7 @@ class LiveVoice:
                 else: self.transcript(*payload)
             except Exception: pass
 
-    def start(self, context, instructions, api_key, model='gpt-5.6-luna', *, desktop=None, wake_audio=None):
+    def start(self, context, instructions, api_key, model='gpt-5.6-luna', *, desktop=None, wake_audio=None, project_tool=None):
         self.stop('replaced')
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError('Voice requires an API key')
@@ -333,7 +333,7 @@ class LiveVoice:
             else:
                 from desktop import TOOL
             config['delegation']['responses'].update(
-                tools=[TOOL], tool_choice='auto', parallel_tool_calls=False)
+                tools=[TOOL] + ([project_tool] if project_tool else []), tool_choice='auto', parallel_tool_calls=False)
         now = self.clock()
         session = _Session(now, config,
                            last_activity=now, playback_until=now, desktop=desktop,
