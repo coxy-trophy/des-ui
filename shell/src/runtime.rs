@@ -1148,6 +1148,16 @@ impl App {
                         Answer::Error("file or folder not found".into())
                     }
                 }
+                Request::CompanionTerminal(id) => {
+                    if self.polkit.active() || self.lock.preparing() || self.capture.marking() {
+                        Answer::Error("the terminal is unavailable during this desktop interaction".into())
+                    } else {
+                        match self.open_companion_terminal(id) {
+                            Ok(()) => Answer::Ok,
+                            Err(error) => Answer::Error(error),
+                        }
+                    }
+                }
                 Request::Scratchpad => { self.scratchpad.toggle(); Answer::Ok }
                 Request::Overview => { self.send(Command::Overview); Answer::Ok }
                 Request::Quick => { self.quick.toggle(); Answer::Ok }

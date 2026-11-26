@@ -52,6 +52,7 @@ pub enum Request {
     Launcher,
     Settings(Option<String>),
     Files { path: PathBuf, reveal: bool },
+    CompanionTerminal(String),
     Music(MusicWord),
     Panel(Panel),
     Screenshot(ShotMode),
@@ -142,6 +143,15 @@ pub fn parse(line: &str) -> Result<Request, String> {
                 .filter(|path| path.is_absolute())
                 .ok_or_else(|| format!("'{verb}' takes a JSON-quoted absolute path"))?;
             Ok(Request::Files { path, reveal: verb == "reveal-file" })
+        }
+        "companion-terminal" => {
+            let valid = rest.strip_prefix("des-agent-").is_some_and(|id|
+                id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+            if valid {
+                Ok(Request::CompanionTerminal(rest.to_owned()))
+            } else {
+                Err("the terminal must belong to Des".into())
+            }
         }
         "music" => match rest {
             "toggle" => Ok(Request::Music(MusicWord::Toggle)),
@@ -507,6 +517,9 @@ mod tests {
         assert_eq!(parse(r#"reveal-file "/home/Test with spaces/report.pdf""#),
                    Ok(Request::Files { path: "/home/Test with spaces/report.pdf".into(), reveal: true }));
         assert!(parse(r#"open-folder "relative/path""#).is_err());
+        assert!(parse("companion-terminal des-agent-0123456789abcdef0123456789abcdef").is_ok());
+        assert!(parse("companion-terminal des-tab-0123456789abcdef0123456789abcdef").is_err());
+        assert!(parse("companion-terminal des-agent-foo").is_err());
         assert!(parse(r#"reveal-file "/home/file\nname""#).is_err());
         assert_eq!(parse("settings date & region"), Ok(Request::Settings(Some("date & region".into()))));
         assert_eq!(parse("music next"), Ok(Request::Music(MusicWord::Next)));

@@ -108,7 +108,7 @@ install -Dm644 session/des-ui.portal "$root/usr/share/xdg-desktop-portal/portals
 install -Dm644 session/org.freedesktop.impl.portal.desktop.des-ui.service "$root/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.des-ui.service"
 sed -i 's|/usr/local/bin/|/usr/bin/|' "$root/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.des-ui.service"
 install -d "$root/usr/share/des-ui/companion"
-install -m644 companion/service.py companion/voice.py companion/credentials.py companion/desktop.py companion/wake.py companion/projects.py companion/filesystem.py companion/office_documents.py companion/file_recovery.py "$root/usr/share/des-ui/companion/"
+install -m644 companion/service.py companion/voice.py companion/credentials.py companion/desktop.py companion/wake.py companion/projects.py companion/filesystem.py companion/office_documents.py companion/file_recovery.py companion/terminal_sessions.py "$root/usr/share/des-ui/companion/"
 install -Dm644 scripts/virtual-display-viewer.py "$root/usr/share/des-ui/virtual-display-viewer.py"
 install -d "$root/usr/share/des-ui/themes"
 install -m644 themes/*.json "$root/usr/share/des-ui/themes/"

@@ -298,7 +298,7 @@ class LiveVoice:
                 else: self.transcript(*payload)
             except Exception: pass
 
-    def start(self, context, instructions, api_key, model='gpt-5.6-luna', *, desktop=None, wake_audio=None, project_tool=None, file_tool=None):
+    def start(self, context, instructions, api_key, model='gpt-5.6-luna', *, desktop=None, wake_audio=None, project_tool=None, file_tool=None, terminal_tool=None):
         self.stop('replaced')
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError('Voice requires an API key')
@@ -336,7 +336,7 @@ class LiveVoice:
                 from .desktop import TOOL
             else:
                 from desktop import TOOL
-            tools = [tool for tool in (TOOL, project_tool, file_tool) if tool]
+            tools = [tool for tool in (TOOL, project_tool, file_tool, terminal_tool) if tool]
             config['delegation']['responses'].update(
                 tools=tools, tool_choice='auto', parallel_tool_calls=False)
         now = self.clock()
@@ -465,13 +465,14 @@ class LiveVoice:
         name = item.get('name')
         now = self.clock()
         fresh = now - session.transcript_at <= 30
-        file_chain = name == 'local_files' and now <= session.file_followup_until
+        local_tool = name in ('local_files', 'terminal_work')
+        file_chain = local_tool and now <= session.file_followup_until
         session.file_followup_until = float('-inf')
         if (not session.ready or not session.desktop_allowed or session.muted or session.desktop_call_id
                 or name not in session.tool_names or not (fresh or file_chain)):
             self._queue_desktop_result(session, call_id, 'Desktop action unavailable. Ask again in a fresh voice request.')
             return
-        session.file_steps = (1 if fresh else session.file_steps + 1) if name == 'local_files' else 0
+        session.file_steps = (1 if fresh else session.file_steps + 1) if local_tool else 0
         session.transcript_at = float('-inf')
         session.speech_at = float('-inf')
         session.desktop_call_id = call_id

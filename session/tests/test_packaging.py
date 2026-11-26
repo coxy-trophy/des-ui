@@ -51,6 +51,7 @@ for arg; do
             test -s "$arg/usr/share/des-ui/companion/filesystem.py" || { echo 'companion file access missing' >&2; exit 1; }
             test -s "$arg/usr/share/des-ui/companion/office_documents.py" || { echo 'companion document support missing' >&2; exit 1; }
             test -s "$arg/usr/share/des-ui/companion/file_recovery.py" || { echo 'companion file recovery missing' >&2; exit 1; }
+            test -s "$arg/usr/share/des-ui/companion/terminal_sessions.py" || { echo 'companion terminal sessions missing' >&2; exit 1; }
             grep -q '^Recommends: .*libpocketsphinx5, pocketsphinx-en-us' "$arg/DEBIAN/control" || { echo 'companion wake packages missing' >&2; exit 1; }
             test ! -e "$arg/usr/share/des-ui/companion/test_service.py" || { echo 'companion tests packaged' >&2; exit 1; }
             grep -q '^Depends: .*python3-websocket' "$arg/DEBIAN/control" || { echo 'companion websocket dependency missing' >&2; exit 1; }
