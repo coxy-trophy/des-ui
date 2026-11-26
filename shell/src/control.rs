@@ -51,6 +51,7 @@ pub enum Request {
     Dock,
     Launcher,
     Settings(Option<String>),
+    Files { path: PathBuf, reveal: bool },
     Music(MusicWord),
     Panel(Panel),
     Screenshot(ShotMode),
@@ -133,6 +134,14 @@ pub fn parse(line: &str) -> Result<Request, String> {
             } else {
                 Err("'settings' takes a section name: letters, digits, spaces and '&'".to_string())
             }
+        }
+        "open-folder" | "reveal-file" => {
+            let path = serde_json::from_str::<String>(rest).ok()
+                .filter(|path| !path.chars().any(char::is_control))
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| format!("'{verb}' takes a JSON-quoted absolute path"))?;
+            Ok(Request::Files { path, reveal: verb == "reveal-file" })
         }
         "music" => match rest {
             "toggle" => Ok(Request::Music(MusicWord::Toggle)),
@@ -495,6 +504,10 @@ mod tests {
         assert_eq!(parse("workspace 3"), Ok(Request::Workspace(3)));
         assert_eq!(parse("toast  Build finished "), Ok(Request::Toast("Build finished".into())));
         assert_eq!(parse("settings"), Ok(Request::Settings(None)));
+        assert_eq!(parse(r#"reveal-file "/home/Test with spaces/report.pdf""#),
+                   Ok(Request::Files { path: "/home/Test with spaces/report.pdf".into(), reveal: true }));
+        assert!(parse(r#"open-folder "relative/path""#).is_err());
+        assert!(parse(r#"reveal-file "/home/file\nname""#).is_err());
         assert_eq!(parse("settings date & region"), Ok(Request::Settings(Some("date & region".into()))));
         assert_eq!(parse("music next"), Ok(Request::Music(MusicWord::Next)));
         assert_eq!(parse("panel bottom"), Ok(Request::Panel(Panel::Bottom)));

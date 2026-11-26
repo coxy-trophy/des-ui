@@ -11,9 +11,11 @@ Turn on **Allow desktop actions** in Companion Settings to open installed apps, 
 ### File access and background work
 
 With **Allow desktop actions** enabled, Des can find files and folders by name,
-list them, create folders and text files, and copy, move or rename files and
-folders. It can transfer groups of files to the same folder, including binary files. They use the signed-in account’s
-permissions and keep existing destinations intact if a name is taken.
+type, modification date or text contents, and open or reveal a file in Files.
+It can create folders and text files, copy or move groups of items, and rename
+files and folders. Move items to desktop Trash, restore them by name, or ask Des
+to undo its last move or rename. These operations run under the signed-in Linux
+account and keep existing destinations intact if a name is taken.
 Start a fresh voice call to use newly enabled tools.
 
 Des can read and edit UTF-8 text and replace text within a paragraph or heading

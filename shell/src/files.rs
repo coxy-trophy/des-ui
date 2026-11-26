@@ -1391,7 +1391,13 @@ impl Window {
     pub fn new(path: PathBuf) -> Self { Window { tabs: vec![Browser::new(path, Mode::Browse)], active: 0, split: None, right_focus: false } }
     pub fn captures_keyboard(&self) -> bool { self.tabs[self.active].captures_keyboard() || self.split.as_ref().is_some_and(Browser::captures_keyboard) }
     /// Selects this entry once its folder has been read.
-    pub fn reveal(&mut self, entry: PathBuf) { self.tabs[self.active].reveal_after = Some(entry); }
+    pub fn reveal(&mut self, entry: PathBuf) {
+        let browser = &mut self.tabs[self.active];
+        if entry.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) {
+            browser.hidden = true;
+        }
+        browser.reveal_after = Some(entry);
+    }
     pub fn set_phones(&mut self, phones: Vec<(String, String)>) {
         for tab in self.tabs.iter_mut().chain(self.split.as_mut()) { tab.set_phones(phones.clone()); }
     }

@@ -1132,6 +1132,22 @@ impl App {
                     self.send(Command::Terminal);
                     Answer::Ok
                 }
+                Request::Files { path, reveal } => {
+                    let folder = if reveal { path.parent() } else { Some(path.as_path()) };
+                    if self.polkit.active() || self.lock.preparing() || self.capture.marking() {
+                        Answer::Error("Files is unavailable during this desktop interaction".into())
+                    } else if let Some(folder) = folder.filter(|folder| folder.is_dir()
+                        && (!reveal || path.symlink_metadata().is_ok()))
+                    {
+                        self.open_files(folder.to_path_buf());
+                        if reveal {
+                            if let Some(window) = self.files_browser.as_mut() { window.reveal(path); }
+                        }
+                        Answer::Ok
+                    } else {
+                        Answer::Error("file or folder not found".into())
+                    }
+                }
                 Request::Scratchpad => { self.scratchpad.toggle(); Answer::Ok }
                 Request::Overview => { self.send(Command::Overview); Answer::Ok }
                 Request::Quick => { self.quick.toggle(); Answer::Ok }
