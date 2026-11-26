@@ -16,6 +16,9 @@ log_dir=/var/lib/des-ui/greeter
 # The greeter may write its logs, but never the state consumed by this root tool.
 state=/var/lib/des-ui/login
 alias=/etc/systemd/system/display-manager.service
+x_default=/etc/X11/default-display-manager
+x_previous=$state/previous-x-display-manager
+greetd_daemon=/usr/sbin/greetd
 
 # The login manager systemd starts at boot, as a unit name, or nothing.
 current() {
@@ -58,18 +61,38 @@ unit_name() {
         *) return 1 ;;
     esac
 }
+root_file() {
+    [ ! -L "$1" ] && [ -f "$1" ] || fail_state "$1 must be a regular file"
+    [ "$(stat -c %u "$1")" = 0 ] || fail_state "$1 must be root-owned"
+    mode=$(stat -c %a "$1")
+    [ "$((0$mode & 022))" -eq 0 ] || fail_state "$1 must not be writable by others"
+    [ "$(stat -c %s "$1")" -le 256 ] || fail_state "$1 is too large"
+}
 read_previous() {
     before=
     saved="$state/previous-login-manager"
     if [ -e "$saved" ] || [ -L "$saved" ]; then
-        [ ! -L "$saved" ] && [ -f "$saved" ] || fail_state "$saved must be a regular file"
-        [ "$(stat -c %u "$saved")" = 0 ] || fail_state "$saved must be root-owned"
-        mode=$(stat -c %a "$saved")
-        [ "$((0$mode & 022))" -eq 0 ] || fail_state "$saved must not be writable by others"
-        [ "$(stat -c %s "$saved")" -le 256 ] || fail_state "$saved is too large"
+        root_file "$saved"
         before=$(cat "$saved")
         [ -z "$before" ] || unit_name "$before" || fail_state "invalid login-manager unit"
     fi
+}
+check_x_default() {
+    if [ -e "$x_default" ] || [ -L "$x_default" ]; then
+        root_directory "$(dirname "$x_default")"
+        root_file "$x_default"
+    fi
+    if [ -e "$x_previous" ] || [ -L "$x_previous" ]; then
+        root_file "$x_previous"
+    fi
+}
+write_x_default() {
+    temporary=$(mktemp "${x_default}.des-ui.XXXXXX")
+    trap 'rm -f "$temporary"' EXIT HUP INT TERM
+    cat >"$temporary"
+    chmod 644 "$temporary"
+    mv -fT "$temporary" "$x_default"
+    trap - EXIT HUP INT TERM
 }
 
 case "${1:-}" in
@@ -77,6 +100,7 @@ enable)
     need_root
     secure_state
     read_previous
+    check_x_default
     # The account greetd runs the login screen as, and the console it uses, are the
     # distribution's choices: keep them.
     user=$(sed -n 's/^user *= *"\(.*\)"/\1/p' "$config" 2>/dev/null | head -n 1)
@@ -106,6 +130,11 @@ enable)
         mv -fT "$temporary" "$state/previous-login-manager"
         trap - EXIT HUP INT TERM
     fi
+    # GDM and other Debian display-manager packages use this file to recreate
+    # the systemd alias during configuration. Keep both choices in agreement.
+    if [ -f "$x_default" ] && [ "$(cat "$x_default")" != "$greetd_daemon" ] && [ ! -f "$x_previous" ]; then
+        (umask 077; cp "$x_default" "$x_previous")
+    fi
     if [ -f "$config" ] && ! ours && [ ! -f "$config.before-des-ui" ]; then
         cp "$config" "$config.before-des-ui"
     fi
@@ -122,6 +151,9 @@ CONFIG
         systemctl disable "$before" 2>/dev/null || true
     fi
     systemctl enable --force greetd
+    if [ -f "$x_default" ] && [ "$(cat "$x_default")" != "$greetd_daemon" ]; then
+        printf '%s\n' "$greetd_daemon" | write_x_default
+    fi
     echo "Done. The DEs-UI login screen appears from the next boot; nothing has changed yet."
     echo "To go back:  sudo des-ui-login disable"
     ;;
@@ -133,6 +165,16 @@ disable)
     fi
     secure_state
     read_previous
+    check_x_default
+    if [ -f "$x_previous" ] && [ -f "$x_default" ]; then
+        selected=$(cat "$x_default")
+        if [ -n "$selected" ] && [ "$selected" != "$greetd_daemon" ]; then
+            selected_unit=$(basename "$selected").service
+            if unit_name "$selected_unit" && [ -e "/usr/lib/systemd/system/$selected_unit" ]; then
+                before=$selected_unit
+            fi
+        fi
+    fi
     if [ -z "$before" ]; then
         for known in gdm3 gdm sddm lightdm; do
             if [ -e "/usr/lib/systemd/system/$known.service" ]; then
@@ -152,7 +194,10 @@ disable)
     else
         sed -i 's|^command *=.*des-ui-greeter"|command = "agreety --cmd /bin/sh"|' "$config"
     fi
-    rm -f "$state/previous-login-manager"
+    if [ -f "$x_previous" ] && [ -f "$x_default" ] && [ "$(cat "$x_default")" = "$greetd_daemon" ]; then
+        write_x_default <"$x_previous"
+    fi
+    rm -f "$state/previous-login-manager" "$x_previous"
     echo "Done. The login screen is as it was before, from the next boot."
     ;;
 status)

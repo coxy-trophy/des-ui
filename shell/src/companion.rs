@@ -298,10 +298,19 @@ impl Companion {
         if self.voice_active(){return;}
         self.pending_wake = None;
         self.connect(ctx);
+        if self.bridge.is_none() { return; }
         self.voice_level = None;
         self.pending_voice=true;self.keep_requested=false;self.voice_requested=true;self.voice_notice=None;
-        self.send(json!({"type":"status"}));
+        self.start_pending_voice();
     }
+
+    fn start_pending_voice(&mut self) {
+        if self.pending_voice && self.worker_ready && self.snapshot.is_object() && self.snapshot["credential_loading"] != true {
+            self.pending_voice = false;
+            self.send_voice_start(None);
+        }
+    }
+
     pub fn close(&mut self) {
         let active=self.open || self.voice_active() || self.desktop_text_request.is_some();
         self.set_wake_gate(false);
@@ -459,10 +468,7 @@ impl Companion {
             }, _=>{}
         } }
         if self.bridge.as_mut().is_some_and(|b|b.failed.load(Ordering::Acquire) || b.child.try_wait().ok().flatten().is_some()) { self.bridge=None;self.reset_connection_state();self.error="Companion stopped. Close and reopen to reconnect.".into(); }
-        if self.pending_voice && self.worker_ready && self.snapshot.is_object() && !self.snapshot["credential_loading"].as_bool().unwrap_or(false) {
-            self.pending_voice=false;
-            self.send_voice_start(None);
-        }
+        self.start_pending_voice();
         if let Some(sample) = self.bridge.as_ref().and_then(|bridge| bridge.level.lock().unwrap().take()) {
             if Some(sample.source) == self.audio_source() {
                 self.voice_level = Some(sample);
@@ -511,6 +517,7 @@ impl Companion {
     fn audio_source(&self) -> Option<AudioSource> {
         match self.voice["state"].as_str() {
             Some("speaking") => Some(AudioSource::Output),
+            Some("connecting") if self.voice["capturing"] == true => Some(AudioSource::Input),
             Some("listening") if self.voice["muted"] != true && self.voice["replaying"] != true => Some(AudioSource::Input),
             _ => None,
         }
@@ -522,8 +529,10 @@ impl Companion {
             Some("speaking") => return VoiceState::Speaking,
             _ => {}
         }
-        if self.pending_voice || self.voice_requested || self.voice["state"] == "connecting" {
-            VoiceState::Connecting
+        if self.voice["capturing"] == true {
+            VoiceState::Capturing
+        } else if self.pending_voice || self.voice_requested || self.voice["state"] == "connecting" {
+            if self.voice["muted"] == true { VoiceState::Muted } else { VoiceState::Connecting }
         } else if self.voice_active() {
             if self.voice["muted"] == true {
                 VoiceState::Muted
@@ -538,8 +547,10 @@ impl Companion {
             && (self.snapshot["enabled"] != true || self.snapshot["configured"] != true)
         {
             VoiceState::Setup
+        } else if matches!(self.voice["reason"].as_str(), Some("expired" | "remote_hangup" | "remote_closed" | "content")) {
+            VoiceState::Ended
         } else if !self.error.is_empty() || self.voice["reason"].as_str().is_some_and(|reason| {
-            !matches!(reason, "" | "stopped" | "cancelled" | "followup_complete" | "idle" | "expired" | "remote_hangup" | "remote_closed")
+            !matches!(reason, "" | "stopped" | "cancelled" | "followup_complete" | "idle")
         }) {
             VoiceState::Unavailable
         } else {
@@ -554,10 +565,23 @@ impl Companion {
         let state = self.panel_voice_state();
         let muted = self.voice["muted"] == true;
         let active = self.voice_active();
-        let live = matches!(self.voice["state"].as_str(), Some("listening" | "speaking"));
+        let live = self.voice["draining"] != true
+            && (matches!(self.voice["state"].as_str(), Some("listening" | "speaking"))
+                || self.voice["state"] == "connecting" && (self.voice["capturing"] == true || muted));
         let needs_setup = state == VoiceState::Setup;
         card_head(ui, "DES", |ui| {
-            ui::meta(ui, state.label(), state.color(theme));
+            let label = ui::text(ui, state.label(), ui::mono(11.0), state.color(theme));
+            match state {
+                VoiceState::Capturing => { label.on_hover_text("You can speak now. Des is still connecting."); }
+                VoiceState::Ended | VoiceState::Unavailable => {
+                    if let Some(message) = self.voice["message"].as_str().filter(|message| !message.is_empty())
+                        .or_else(|| (!self.error.is_empty()).then_some(self.error.as_str()))
+                    {
+                        label.on_hover_text(message);
+                    }
+                }
+                _ => {}
+            }
         });
         if height > 0.0 {
             let level = self.voice_level.as_ref().map_or(0.0, |sample| {
@@ -876,7 +900,7 @@ mod tests {
         let mut companion=Companion {bridge:Some(bridge),..Default::default()};
         companion.open(&egui::Context::default());companion.snapshot=json!({"credential_loading":false});companion.worker_ready=true;companion.start_voice(&egui::Context::default());companion.pump(&egui::Context::default());
         let commands:Vec<_>=commands.try_iter().map(|c|c["type"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(commands,vec!["status","status","voice_start"]);
+        assert_eq!(commands,vec!["status","voice_start"]);
     }
     #[test]
     fn saturated_control_queue_destroys_worker_instead_of_leaving_voice_active() {
@@ -1038,11 +1062,23 @@ mod panel_flow_tests {
         let mut companion=Companion {bridge:Some(bridge),worker_ready:true,snapshot:json!({"credential_loading":true}),..Default::default()};
         let ctx=egui::Context::default();
         companion.start_voice(&ctx);companion.pump(&ctx);
-        assert_eq!(commands.try_iter().map(|c|c["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>(),vec!["status"]);
+        assert!(commands.try_recv().is_err());
         events.send(json!({"type":"state","credential_loading":false,"enabled":true,"configured":true})).unwrap();
         companion.pump(&ctx);companion.pump(&ctx);
         assert_eq!(commands.try_iter().map(|c|c["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>(),vec!["voice_start"]);
         assert!(!companion.open);assert!(!companion.chat_selected);
+    }
+    #[test]
+    fn talk_starts_without_a_status_round_trip_when_credentials_are_ready() {
+        let (bridge, commands, _) = fake_bridge();
+        let mut companion = Companion {
+            bridge: Some(bridge), worker_ready: true,
+            snapshot: json!({"enabled":true,"configured":true,"credential_loading":false}),
+            ..Default::default()
+        };
+        companion.start_voice(&egui::Context::default());
+        assert_eq!(commands.try_recv().unwrap()["type"], "voice_start");
+        assert!(commands.try_recv().is_err());
     }
     #[test]
     fn stopping_during_saved_key_restore_revokes_the_pending_voice_start() {
