@@ -18,12 +18,14 @@ pub enum VoiceState {
     Setup,
     Heard,
     Connecting,
+    Capturing,
     Listening,
     Working,
     Speaking,
     Muted,
     Stopping,
     Unavailable,
+    Ended,
 }
 
 impl VoiceState {
@@ -33,19 +35,21 @@ impl VoiceState {
             Self::Setup => "Set up",
             Self::Heard => "Heard you",
             Self::Connecting => "Connecting",
+            Self::Capturing => "Capturing",
             Self::Listening => "Listening",
             Self::Working => "Working",
             Self::Speaking => "Speaking",
             Self::Muted => "Muted",
             Self::Stopping => "Stopping",
             Self::Unavailable => "Unavailable",
+            Self::Ended => "Ended",
         }
     }
 
     pub fn color(self, theme: &Theme) -> Color32 {
         match self {
-            Self::Ready | Self::Stopping => ui::SECONDARY,
-            Self::Heard | Self::Listening => MINT,
+            Self::Ready | Self::Stopping | Self::Ended => ui::SECONDARY,
+            Self::Heard | Self::Capturing | Self::Listening => MINT,
             Self::Working | Self::Connecting => VIOLET,
             Self::Speaking => ICE,
             Self::Muted | Self::Unavailable | Self::Setup => ui::CAUTION,
@@ -54,7 +58,7 @@ impl VoiceState {
     }
 
     fn moving(self) -> bool {
-        matches!(self, Self::Heard | Self::Connecting | Self::Listening | Self::Working | Self::Speaking)
+        matches!(self, Self::Heard | Self::Connecting | Self::Capturing | Self::Listening | Self::Working | Self::Speaking)
     }
 }
 
@@ -78,7 +82,7 @@ pub fn particles(ui: &mut Ui, theme: &Theme, height: f32, state: VoiceState, lev
     let pulse = 0.65 + 0.35 * (phase * 2.0).sin();
     let energy = if moving {
         match state {
-            VoiceState::Speaking | VoiceState::Listening => level,
+            VoiceState::Speaking | VoiceState::Capturing | VoiceState::Listening => level,
             _ => 0.35 * pulse,
         }
     } else {

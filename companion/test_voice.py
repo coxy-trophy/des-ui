@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 import threading
 import unittest
-from companion.voice import LiveVoice
+from companion.voice import LiveVoice, PipeWireAudio
 
 
 def until(predicate):
@@ -54,7 +54,7 @@ class VoiceTests(unittest.TestCase):
         tools = self.socket.sent[0]['session']['delegation']['responses']['tools']
         self.assertEqual(tools[0]['name'], 'desktop_actions')
         self.socket.event('session.started', session={'id':'test'})
-        until(lambda: self.audio and self.audio[0].started)
+        until(lambda: self.voice.session.ready)
         item = {'type':'function_call', 'name':'desktop_actions', 'call_id':'spoken',
                 'arguments':'{"actions":[{"action":"set_volume","app":null,"value":30}]}'}
         event = {'type':'response.output_item.done', 'item':item}
@@ -94,14 +94,56 @@ class VoiceTests(unittest.TestCase):
     def ready(self):
         self.start()
         self.socket.event('session.started', session={'id':'test'})
-        until(lambda: self.audio and self.audio[0].started)
+        until(lambda: self.voice.session.ready)
     def test_speaking_tracks_output_playback_and_drains_without_session_stop(self):
         self.ready()
         self.socket.event('session.output_audio.delta', delta=base64.b64encode(b'\x00\x00'*24000).decode())
+        until(lambda: sum(map(len, self.audio[0].played)) == 48000)
         until(lambda: any(e.get('state') == 'speaking' for e in self.events))
         self.now += 1.1
         until(lambda: next((e.get('state') for e in reversed(self.events) if e['type'] == 'voice'), None) == 'listening')
         self.assertFalse(self.audio[0].stopped)
+
+    def test_rapid_long_reply_plays_in_order_and_manual_talk_stays_open(self):
+        self.ready()
+        chunks = [bytes([index, 0]) * 2400 for index in range(80)]
+        for chunk in chunks:
+            self.socket.event('session.output_audio.delta', delta=base64.b64encode(chunk).decode())
+        until(lambda: len(self.audio[0].played) == len(chunks))
+        self.assertEqual(self.audio[0].played, chunks)
+        self.now += 9
+        until(lambda: not self.voice.session.speaking)
+        self.assertFalse(self.audio[0].stopped)
+
+    def test_stop_works_while_playback_queue_is_full(self):
+        self.ready()
+        # Use the real bounded playback queue with no consumer until Stop.
+        audio = PipeWireAudio(None, None)
+        audio.output = queue.Queue(maxsize=1)
+        self.voice.session.audio = audio
+        pcm = base64.b64encode(b'\x01\0' * 4800).decode()
+        self.socket.event('session.output_audio.delta', delta=pcm)
+        until(lambda: any(event.get('state') == 'speaking' for event in self.events))
+        self.assertTrue(audio.output.full())
+        self.voice.stop()
+        self.assertTrue(audio.done.is_set())
+        self.socket.event('session.closed', usage={'seconds': 2})
+        until(self.voice.session.done.is_set)
+        self.assertTrue(audio.output.empty())
+
+    def test_provider_close_drains_audio_without_capturing_more(self):
+        self.ready()
+        pcm = base64.b64encode(b'\x01\0' * 4800).decode()
+        self.socket.event('session.output_audio.delta', delta=pcm)
+        self.socket.event('session.closed', usage={'seconds': 2}, reason='expired')
+        until(lambda: any(event.get('draining') for event in self.events))
+        self.assertTrue(self.audio[0].muted)
+        self.assertFalse(self.audio[0].stopped)
+        self.assertEqual(len(self.audio[0].played), 2)
+        self.now += .21
+        until(lambda: self.events[-1].get('state') == 'stopped')
+        self.assertTrue(self.audio[0].stopped)
+        self.assertEqual(self.events[-1]['reason'], 'expired')
 
     def test_meter_emits_bounded_levels_for_the_current_audio_source(self):
         self.ready()
@@ -156,15 +198,42 @@ class VoiceTests(unittest.TestCase):
         time.sleep(.1)
         self.assertFalse(any(e.get('state') == 'speaking' for e in self.events))
 
-    def test_waits_for_ack_and_sends_documented_configuration(self):
+    def test_sends_documented_configuration(self):
         self.start()
-        self.assertFalse(self.audio)
         config = self.socket.sent[0]
         self.assertEqual(config['type'], 'session.start')
         self.assertEqual(config['session']['model'], 'gpt-live-1')
         self.assertEqual(config['session']['audio']['format'], {'type':'audio/pcm','rate':24000})
         self.assertEqual(config['session']['delegation']['responses']['tools'], [])
         self.assertEqual(config['session']['input'][0]['content'][0]['text'], 'Hello')
+    def test_talk_preserves_early_audio_and_sends_it_only_after_ack(self):
+        self.start()
+        until(lambda: any(e.get('capturing') for e in self.events))
+        opening = b'\x10\x10' * 7200
+        for offset in range(0, len(opening), 4800):
+            self.audio[0].capture(opening[offset:offset + 4800])
+        self.assertEqual([event['type'] for event in self.socket.sent], ['session.start'])
+        self.socket.event('session.started')
+        until(lambda: self.voice.session.ready)
+        live = b'next'
+        self.audio[0].capture(live)
+        until(lambda: len(self.socket.sent) == 5)
+        audio = [base64.b64decode(event['audio']) for event in self.socket.sent[1:]]
+        self.assertEqual(b''.join(audio), opening + live)
+        self.assertFalse(self.voice.session.startup_pcm)
+
+    def test_mute_discards_opening_audio_before_ack(self):
+        self.start()
+        until(lambda: any(e.get('capturing') for e in self.events))
+        self.audio[0].capture(b'opening!')
+        self.voice.mute(True)
+        self.socket.event('session.started')
+        until(lambda: self.voice.session.ready)
+        self.voice.mute(False)
+        self.audio[0].capture(b'live')
+        until(lambda: len(self.socket.sent) == 2)
+        self.assertEqual(base64.b64decode(self.socket.sent[-1]['audio']), b'live')
+
     def test_streams_pcm_and_exact_transcript_fragments(self):
         self.ready()
         self.audio[0].capture(b'\x01\x02\x03')
@@ -230,20 +299,24 @@ class VoiceTests(unittest.TestCase):
         until(lambda: self.events and self.events[-1]['state'] == 'stopped')
         self.assertEqual(self.events[-1]['reason'], 'expired')
         self.assertIn('Start voice again', self.events[-1]['message'])
-    def test_missing_start_acknowledgement_times_out_without_opening_microphone(self):
+    def test_missing_start_acknowledgement_stops_and_discards_local_audio(self):
         self.start()
-        self.now += 15
-        until(lambda: self.voice.session.closing)
+        until(lambda: any(e.get('capturing') for e in self.events))
+        self.audio[0].capture(b'opening!')
+        self.now += self.voice.STARTUP_TIMEOUT
+        until(lambda: self.voice.session.closing and self.audio[0].stopped)
         self.now += self.voice.FINALIZE_TIMEOUT
         until(lambda: self.events and self.events[-1]['state'] == 'stopped')
         self.assertEqual(self.events[-1]['reason'], 'startup_timeout')
-        self.assertFalse(self.audio)
+        self.assertIn('took too long', self.events[-1]['message'])
+        self.assertFalse(self.voice.session.startup_pcm)
+        self.assertEqual([event['type'] for event in self.socket.sent], ['session.start'])
 
     def test_followup_waits_for_playback_duration_and_keep_disables_idle(self):
         self.ready()
         self.voice.session.kept = False
         self.socket.event('session.output_audio.delta', delta=base64.b64encode(b'\x00\x00'*24000).decode())
-        until(lambda: self.audio[0].played)
+        until(lambda: sum(map(len, self.audio[0].played)) == 48000)
         self.now += 12
         time.sleep(.15)
         self.assertFalse(self.audio[0].stopped)
@@ -275,9 +348,8 @@ class VoiceTests(unittest.TestCase):
                 raise FileNotFoundError('private-provider-body')
         audio = FailedAudio(None, None)
         self.voice.audio_factory = lambda *args: audio
-        self.start()
-        self.socket.event('session.started', session={'id':'test'})
-        until(lambda: self.events and self.events[-1]['state'] == 'stopping')
+        self.voice.start([], 'Be kind', 'secret')
+        until(lambda: self.events and self.events[-1]['reason'] == 'audio_error')
         self.assertTrue(audio.stopped)
         self.assertEqual(self.events[-1]['reason'], 'audio_error')
         self.assertIn('PipeWire', self.events[-1]['message'])
@@ -299,7 +371,7 @@ class VoiceTests(unittest.TestCase):
         replacement = Socket()
         self.voice.connect = lambda key: replacement
         self.voice.start([], 'new identity', 'secret', 'gpt-5.6-luna')
-        until(lambda: replacement.sent)
+        until(lambda: replacement.sent and self.events[-1].get('capturing'))
         count = len(self.events)
         self.voice._receive(old, {'type':'session.closed', 'usage':{'seconds':99}})
         self.assertEqual(len(self.events), count)
@@ -329,12 +401,16 @@ class VoiceTests(unittest.TestCase):
         time.sleep(.05)
         self.assertEqual(self.voice.session.backend_usage['total_tokens'],12)
 
-    def test_late_started_after_stop_never_opens_microphone(self):
+    def test_late_started_after_stop_does_not_reopen_microphone_or_send_local_audio(self):
         self.start()
+        until(lambda: any(e.get('capturing') for e in self.events))
+        self.audio[0].capture(b'opening!')
         self.voice.stop('parent_closed')
         self.socket.event('session.started', session={'id':'late'})
         time.sleep(.1)
-        self.assertFalse(self.audio)
+        self.assertTrue(self.audio[0].stopped)
+        self.assertFalse(self.voice.session.ready)
+        self.assertEqual([event['type'] for event in self.socket.sent], ['session.start'])
 
     def test_blocked_ui_callback_cannot_prevent_explicit_stop(self):
         gate = threading.Event()
