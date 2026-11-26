@@ -40,6 +40,7 @@ import time
 argv = sys.argv[1:]
 os.chdir(argv[argv.index('-C') + 1])
 assert '--ignore-user-config' in argv
+assert any('trust_level="untrusted"' in arg for arg in argv)
 assert any('":root"="deny"' in arg for arg in argv)
 assert 'OPENAI_API_KEY' not in os.environ
 prompt = sys.stdin.read()
@@ -88,6 +89,8 @@ print(json.dumps({'type':'item.completed','item':{'type':'command_execution','ex
                 read_file(self.repo, path)
         with self.assertRaises(OSError):
             read_file(self.repo, 'jump.txt')
+        (self.repo / 'unicode.txt').write_text('x' * 2999 + 'é')
+        self.assertTrue(read_file(self.repo, 'unicode.txt').endswith('[Excerpt truncated]'))
 
     def test_continues_by_context_after_restarting_the_companion(self):
         self.projects.dispatch(request('start', project='DesOS', topic='voice timeout'), 'check voice')
@@ -104,6 +107,10 @@ print(json.dumps({'type':'item.completed','item':{'type':'command_execution','ex
         self.assertEqual(len(notices), 1)
         self.assertIn('Changed files in its worktree: 1', notices[0])
         self.assertEqual(self.projects.pending_notices(), [])
+        with self.projects.db:
+            self.projects.db.execute('UPDATE jobs SET session=NULL WHERE id=?', (job,))
+        with self.assertRaisesRegex(ProjectError, 'did not save'):
+            self.projects.dispatch(request('continue'), 'also check this')
 
     def test_multiple_independent_jobs_prompt_only_when_topic_is_ambiguous(self):
         self.projects.dispatch(request('start', project='DesOS', topic='voice timeout'), 'voice work')

@@ -1,4 +1,5 @@
 """Registered project files and resumable Codex jobs owned by Des."""
+import codecs
 import contextlib
 import fcntl
 import json
@@ -112,7 +113,9 @@ def read_file(root, path):
             data = file.read(FILE_LIMIT + 1)
     if b'\0' in data:
         raise ProjectError('That file is binary.')
-    return data[:FILE_LIMIT].decode('utf-8', errors='strict') + ('\n[Excerpt truncated]' if len(data) > FILE_LIMIT else '')
+    truncated = len(data) > FILE_LIMIT
+    text = codecs.getincrementaldecoder('utf-8')().decode(data[:FILE_LIMIT], final=not truncated)
+    return text + ('\n[Excerpt truncated]' if truncated else '')
 
 
 class Projects:
@@ -349,6 +352,8 @@ class Projects:
                     raise ProjectError('The job’s queued follow-up is full.')
                 self.db.execute('UPDATE jobs SET next_prompt=? WHERE id=?', (queued, identifier))
                 return 'I queued that follow-up for the same job.'
+            if not row['session']:
+                raise ProjectError('Codex did not save a conversation for this job. Its worktree is available in Companion Settings.')
             if self.active_count() >= RUN_LIMIT:
                 raise ProjectError('Des already has four active jobs. Stop one or wait for it to finish.')
             self.db.execute(
@@ -457,11 +462,11 @@ class Projects:
                 self.finish(identifier, 'failed', 'Des could not prepare or run the project worktree.')
 
     def turn(self, row, executable, tree):
-        git_dir = json.dumps(str(Path(row['root']) / '.git'))
-        binary = json.dumps(str(Path(executable).resolve(strict=True)))
+        git_dir = json.dumps(str(Path(row['root']) / '.git'), ensure_ascii=False)
+        binary = json.dumps(str(Path(executable).resolve(strict=True)), ensure_ascii=False)
         scratch = tree.parent / 'tmp'
         scratch.mkdir(mode=0o700, exist_ok=True)
-        scratch_rule = json.dumps(str(scratch))
+        scratch_rule = json.dumps(str(scratch), ensure_ascii=False)
         profile = (
             'permissions.des-project={extends=":workspace",filesystem={":root"="deny",'
             '":minimal"="read",":slash_tmp"="deny",":workspace_roots"={"."="write","**/.env*"="deny",'
@@ -469,9 +474,10 @@ class Projects:
             '"~/.cargo/registry"="read","~/.cargo/bin"="read","~/.rustup/toolchains"="read",'
             f'{git_dir}="read",{binary}="read",{scratch_rule}="write"' + '},network={enabled=false}}'
         )
+        project_trust = 'projects={' + json.dumps(str(tree), ensure_ascii=False) + '={trust_level="untrusted"}}'
         command = [
             executable, '--ask-for-approval', 'never', 'exec', '--ignore-user-config',
-            '-c', 'default_permissions="des-project"', '-c', profile,
+            '-c', 'default_permissions="des-project"', '-c', profile, '-c', project_trust,
             '-c', 'web_search="disabled"', '--disable', 'hooks', '-C', str(tree),
         ]
         if row['session']:
@@ -497,10 +503,8 @@ class Projects:
         try:
             child.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            pass
-        # A command may still be alive after its Codex parent exits.
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
 
     def read_turn(self, identifier, child):
         failures = 0
