@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from pathlib import Path
@@ -5,6 +6,8 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
+import zipfile
 
 from filesystem import FileError, LocalFiles, READ_SIZE, TOOL
 from service import Responses, Service, Store
@@ -82,6 +85,135 @@ class FileTests(unittest.TestCase):
         with self.assertRaisesRegex(FileError, 'cancelled'):
             self.run_file('replace', path=str(path), expected='One', content='Three')
         self.assertEqual(path.read_text(), 'One')
+
+    def test_copy_move_and_rename_binary_files_and_folders(self):
+        source = self.home / 'Downloads'
+        source.mkdir()
+        image = source / 'image.bin'
+        image.write_bytes(b'\x00\xfffixture')
+        image.chmod(0o640)
+        (source / 'shortcut').symlink_to(image.name)
+        self.run_file('copy', path='~/Downloads', destination='~/Backup')
+        self.assertEqual((self.home / 'Backup/image.bin').read_bytes(), image.read_bytes())
+        self.assertEqual((self.home / 'Backup/image.bin').stat().st_mode & 0o777, 0o640)
+        self.assertEqual(os.readlink(self.home / 'Backup/shortcut'), image.name)
+        self.run_file('move', path='~/Downloads/image.bin', destination='~/Backup/moved.bin')
+        self.assertFalse(image.exists())
+        self.run_file('rename', path='~/Backup/moved.bin', destination='~/Backup/renamed.bin')
+        self.assertTrue((self.home / 'Backup/renamed.bin').is_file())
+        with self.assertRaisesRegex(FileError, 'already exists'):
+            self.run_file('move', path='~/Backup/image.bin', destination='~/Backup/renamed.bin')
+        self.assertTrue((self.home / 'Backup/image.bin').is_file())
+
+    def test_copy_into_itself_and_protected_nested_items_leave_no_partial_output(self):
+        source = self.home / 'Projects'
+        source.mkdir()
+        (source / 'safe.txt').write_text('Ordinary file')
+        (source / '.env').write_text('Secret fixture')
+        with self.assertRaisesRegex(FileError, 'outside the source'):
+            self.run_file('copy', path='~/Projects', destination='~/Projects/duplicate')
+        for action in ('copy', 'move'):
+            with self.assertRaisesRegex(FileError, 'protected items'):
+                self.run_file(action, path='~/Projects', destination='~/duplicate')
+            self.assertFalse((self.home / 'duplicate').exists())
+            self.assertTrue((source / '.env').is_file())
+            self.assertEqual(list(self.home.iterdir()), [source])
+
+    def test_cross_filesystem_file_move_only_unlinks_after_the_copy_commits(self):
+        original = self.home / 'audio.bin'
+        destination = self.home / 'copied.bin'
+        original.write_bytes(b'\x00fixture')
+        rename_new = self.files.rename_new
+
+        def rename(source_dir, source, target_dir, target):
+            if source == original.name:
+                raise OSError(errno.EXDEV, 'cross-device test')
+            return rename_new(source_dir, source, target_dir, target)
+
+        with patch.object(self.files, 'rename_new', side_effect=rename):
+            self.assertIn('Moved', self.run_file('move', path='~/audio.bin', destination='~/copied.bin'))
+        self.assertFalse(original.exists())
+        self.assertEqual(destination.read_bytes(), b'\x00fixture')
+
+    def test_office_edits_replace_text_across_runs_and_keep_other_parts(self):
+        word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+        odf_text = 'urn:oasis:names:tc:opendocument:xmlns:text:1.0'
+        odf_office = 'urn:oasis:names:tc:opendocument:xmlns:office:1.0'
+        documents = [
+            ('draft.docx', 'word/document.xml',
+             f'<w:document xmlns:w="{word}"><w:body><w:p>'
+             '<w:r><w:rPr><w:b/></w:rPr><w:t>Start old </w:t></w:r>'
+             '<w:r><w:t>title end.</w:t></w:r></w:p></w:body></w:document>',
+             '<w:b/>', 'Start new title'),
+            ('draft.odt', 'content.xml',
+             f'<office:document-content xmlns:office="{odf_office}" xmlns:text="{odf_text}">'
+             '<office:body><office:text><text:h><text:span text:style-name="Bold">Start old </text:span>'
+             'title end.</text:h></office:text></office:body></office:document-content>',
+             'text:style-name="Bold"', 'Start new title'),
+        ]
+        for name, member, xml, formatting, changed in documents:
+            with self.subTest(name=name):
+                path = self.home / name
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(member, xml)
+                    archive.writestr('extra.bin', b'\x00\xfffixture')
+                self.assertIn('Start old title end.', self.run_file('read', path=str(path)))
+                self.run_file('replace', path=str(path), expected='old title', content='new title')
+                self.assertIn('Start new title end.', self.run_file('read', path=str(path)))
+                with zipfile.ZipFile(path) as archive:
+                    after = archive.read(member).decode()
+                    self.assertIn(formatting, after)
+                    self.assertIn(changed, after)
+                    self.assertEqual(archive.read('extra.bin'), b'\x00\xfffixture')
+                before = path.read_bytes()
+                with self.assertRaisesRegex(FileError, 'not found'):
+                    self.run_file('replace', path=str(path), expected='missing', content='Foo')
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_voice_can_request_a_move_with_no_registered_projects(self):
+        source = self.home / 'sample.pdf'
+        source.write_bytes(b'%PDF-1.7')
+        (self.home / 'Documents').mkdir()
+
+        class Voice:
+            def __init__(self, emit, transcript):
+                self.transcript = transcript
+                self.outputs = []
+
+            def start(self, *args, **options):
+                self.options = options
+
+            def stop(self, reason):
+                pass
+
+            def desktop_result(self, call_id, summary, *, followup=False):
+                self.outputs.append((call_id, summary, followup))
+
+        events = []
+        service = Service(Store(self.state), events.append, environment_key='fixture', voice_factory=Voice)
+        self.addCleanup(service.close)
+        service.files = self.files
+        service.command({'type': 'configure', 'enabled': True, 'desktop_enabled': True})
+        service.command({'type': 'voice_start', 'id': 12})
+        draft = self.home / 'Documents' / source.name
+        service.voice.transcript('user', 'Move my sample PDF into Documents.')
+        service.voice.options['desktop']({
+            'name': TOOL['name'], 'call_id': 'move',
+            'arguments': json.dumps(operation('move', path=str(source), destination=str(draft.parent))),
+        })
+        service.pump()
+        event = next(e for e in events if e['type'] == 'project_request')
+        self.assertEqual(event['client_id'], 12)
+        self.assertTrue(source.is_file())
+        service.command({'type': 'project_authorized', 'task': event['task'], 'allowed': True})
+        deadline = time.monotonic() + 3
+        while not service.voice.outputs:
+            self.assertLess(time.monotonic(), deadline)
+            service.pump()
+            time.sleep(.005)
+        self.assertIn('Moved', service.voice.outputs[0][1])
+        self.assertFalse(source.exists())
+        self.assertEqual(draft.read_bytes(), b'%PDF-1.7')
 
     def test_chat_can_discover_and_edit_without_registration(self):
         path = self.home / 'draft.txt'
