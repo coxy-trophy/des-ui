@@ -385,6 +385,7 @@ class Service:
         self.busy = False
         self.desktop_task = None
         self.local_pending = None
+        self.browser_input_wait = None
         self.desktop_serial = 0
         self.voice_client_id = None
         self.wake_factory = wake_factory
@@ -663,6 +664,7 @@ class Service:
         self.snapshot()
 
     def cancel_desktop(self):
+        self.browser_input_wait = None
         if self.local_pending is not None:
             self.local_pending['cancel'].set()
             self.local_pending = None
@@ -752,6 +754,12 @@ class Service:
             elif kind == 'project_authorized':
                 self.authorize_local(command.get('task'), command.get('allowed') is True)
                 return
+            elif kind == 'browser_input_result':
+                if self.browser_input_wait and command.get('ticket') == self.browser_input_wait[0]:
+                    _, response = self.browser_input_wait
+                    self.browser_input_wait = None
+                    response.put_nowait(command.get('accepted') is True)
+                return
             elif kind == 'desktop_result':
                 self.finish_desktop(command.get('task'), command.get('summary'), command.get('stopped') is True)
                 return
@@ -839,12 +847,13 @@ class Service:
         followup = tool != PROJECT_TOOL['name']
         self.desktop_serial += 1
         self.local_pending = dict(task=self.desktop_serial, source=source, request=request,
-                                  user_text=user_text, call_id=call_id, followup=followup, turn=turn,
+                                  user_text=user_text, call_id=call_id, client_id=client_id, followup=followup, turn=turn,
                                   tool=tool, request_id=turn['request_id'] if turn else self.voice_user_request,
                                   cancel=threading.Event(), deadline=self.clock() + 5)
         self.busy = True
         self.emit(dict(type='project_request', task=self.desktop_serial, client_id=client_id,
-                       source=source, followup=followup))
+                       source=source, followup=followup,
+                       browser_input=tool == BROWSER_TOOL['name'] and request['action'] == 'fill'))
         return True
 
     def authorize_local(self, task, allowed):
@@ -865,7 +874,10 @@ class Service:
                 if pending['tool'] == TERMINAL_TOOL['name']:
                     summary = self.terminals.dispatch(pending['request'], pending['request_id'], pending['cancel'])
                 elif pending['tool'] == BROWSER_TOOL['name']:
-                    summary = self.browser.dispatch(pending['request'], pending['request_id'], pending['cancel'])
+                    summary = self.browser.dispatch(
+                        pending['request'], pending['request_id'], pending['cancel'],
+                        native_input=lambda phase, page, text: self.browser_input(pending, phase, page, text),
+                    )
                 else:
                     summary = self.files.dispatch(pending['request'], pending['cancel'])
                 summary, success = summary[:3600], True
@@ -880,11 +892,28 @@ class Service:
 
         threading.Thread(target=work, daemon=True, name='companion-local-tool').start()
 
+    def browser_input(self, pending, phase, page, text):
+        ticket = int(uuid.uuid4().hex[:15], 16)
+        reply = queue.Queue(maxsize=1)
+        event = {'type':'browser_input', 'ticket':ticket, 'task':pending['task'], 'source':pending['source'],
+                 'client_id':pending['client_id'], 'pid':page.pid, 'title':page.window_title,
+                 'expires':int(time.time()*1000) + 1400,
+                 'text':text if phase == 'text' else None}
+        deadline = time.monotonic() + 1.4
+        self.results.put(('browser_input', (pending, event, reply, deadline)))
+        while not pending['cancel'].is_set() and time.monotonic() < deadline:
+            try:
+                return reply.get(timeout=.05)
+            except queue.Empty:
+                pass
+        return False
+
     def finish_local(self, task, summary, success):
         pending = self.local_pending
         if pending is None or pending['task'] != task:
             return
         self.local_pending = None
+        self.browser_input_wait = None
         self.busy = False
         turn = pending['turn']
         if pending['source'] == 'voice':
@@ -984,6 +1013,12 @@ class Service:
                 self.snapshot()
             elif kind == 'local_result':
                 self.finish_local(*value)
+            elif kind == 'browser_input':
+                pending, event, response, deadline = value
+                if (self.local_pending is pending and not pending['cancel'].is_set()
+                        and time.monotonic() < deadline and self.config['desktop_enabled']):
+                    self.browser_input_wait = (event['ticket'], response)
+                    self.emit(event)
             elif kind == 'response':
                 turn, result, error = value
                 self.worker_running = False

@@ -1857,8 +1857,12 @@ impl DesComp {
             }
             // Lock requests remain idempotent and acknowledged while already locked.
             if !command_allowed(self.locked, self.picking, &command) {
-                if let Command::ShotRequest { id, .. } = command {
-                    self.tell(Event::shot_failed(Some(id), if self.locked { "screen is locked" } else { "a screenshot is being marked" }));
+                match command {
+                    Command::ShotRequest { id, .. } => {
+                        self.tell(Event::shot_failed(Some(id), if self.locked { "screen is locked" } else { "a screenshot is being marked" }));
+                    }
+                    Command::CompanionBrowserInput { ticket, .. } => self.tell(Event::companion_browser_result(ticket, false)),
+                    _ => {}
                 }
                 continue;
             }
@@ -1909,6 +1913,11 @@ impl DesComp {
                             }
                         }
                     }
+                }
+                Command::CompanionBrowserInput { ticket, expires, pid, title, text } => {
+                    let accepted = ipc.has_shell_client() && des_common::ipc::browser_input_current(expires)
+                        && self.companion_browser_input(pid, &title, text.as_deref());
+                    self.tell(Event::companion_browser_result(ticket, accepted));
                 }
                 Command::Workspace(workspace) => self.switch_workspace(workspace),
                 Command::SendTo(index, workspace) => self.send_to_workspace(index, workspace),

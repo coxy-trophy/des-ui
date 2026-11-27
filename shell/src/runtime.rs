@@ -989,6 +989,7 @@ impl eframe::App for App {
                 && !desktop.locked && !desktop.saver_active && !desktop.lock_requested && !desktop.idle_lock_requested);
         self.companion.sync_wake(wake_allowed);
         self.companion.authorize_project(wake_allowed);
+        self.companion.browser_input_tick(self.desktop.as_mut(), wake_allowed);
         if std::mem::take(&mut self.companion.settings_requested) {
             self.settings.open_at(&self.config, "companion");
             self.send(Command::Terminal);

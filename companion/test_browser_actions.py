@@ -11,7 +11,7 @@ from filesystem import FileError, LocalFiles, TOOL as FILE_TOOL
 from service import Responses, Service, Store
 
 
-INSPECT = {'action':'inspect', 'control':None, 'path':None}
+INSPECT = {'action':'inspect', 'control':None, 'path':None, 'value':None}
 
 
 class BrowserFixture:
@@ -25,16 +25,40 @@ class BrowserFixture:
         self.presses = 0
         self.result = None
         self.other_client_received = None
-        self.controls = [Control('/attachment', 'Attach files', 'New draft', None, 0)]
+        self.items = [Control('/attachment', 'Attach files', 'New draft', None, 0)]
+        self.field = 'old text'
 
     def page(self, cancel, deadline):
-        return Page(self.pid, '/window', '/document', self.uri, 'New draft', None)
+        return Page(self.pid, '/window', '/document', self.uri, 'New draft', None, 'New draft - Brave')
 
-    def labels(self, page, cancel, deadline, filename=None):
-        return int(self.result is not None and filename in self.result) if filename else self.controls
+    def controls(self, page, cancel, deadline):
+        return self.items
+
+    def attachment_count(self, page, cancel, deadline, filename):
+        return int(self.result is not None and filename in self.result)
+
+    def read(self, page, cancel, deadline, query):
+        return ['Office hours are 9 to 5.'] if query in 'office hours are 9 to 5.' else []
+
+    def field_text(self, control):
+        return self.field
+
+    def focus_field(self, control):
+        return True
+
+    def field_has_focus(self, control):
+        return True
+
+    def select_text(self, control):
+        return True
+
+    def selected_text(self, control):
+        return True
 
     def press(self, control):
         self.presses += 1
+        if control.operation != 'attach_file':
+            return True
 
         def choose():
             for pid in (self.pid + 1, self.pid):
@@ -68,7 +92,7 @@ class BrowserTests(unittest.TestCase):
         result = self.browser.dispatch(INSPECT, 'request', self.cancel)
         self.assertNotIn('session=private', result)
         return {'action':'attach_file', 'path':str(self.file),
-                'control':json.loads(result)['attachment_controls'][0]['control']}
+                'control':json.loads(result)['controls'][0]['control'], 'value':None}
 
     def test_attachment_checks_the_portal_client_and_confirms_the_filename(self):
         args = self.inspect()
@@ -81,7 +105,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_changed_draft_protected_file_and_stale_request_do_not_open_the_picker(self):
         args = self.inspect()
-        with self.assertRaisesRegex(BrowserError, 'Inspect the draft'):
+        with self.assertRaisesRegex(BrowserError, 'Inspect the page'):
             self.browser.dispatch(args, 'different-request', self.cancel)
         secret = self.root / '.env'
         secret.write_text('fixture')
@@ -94,13 +118,40 @@ class BrowserTests(unittest.TestCase):
 
     def test_indistinguishable_controls_are_withheld_and_invalidated(self):
         args = self.inspect()
-        self.backend.controls.append(Control('/different', 'Attach files', 'New draft', None, 0))
+        self.backend.items.append(Control('/different', 'Attach files', 'New draft', None, 0))
         with self.assertRaisesRegex(BrowserError, 'control changed'):
             self.browser.dispatch(args, 'request', self.cancel)
         snapshot = json.loads(self.browser.dispatch(INSPECT, 'request', self.cancel))
-        self.assertEqual(snapshot['attachment_controls'], [])
+        self.assertEqual(snapshot['controls'], [])
         self.assertEqual(snapshot['ambiguous_controls'], 2)
         self.assertEqual(self.backend.presses, 0)
+
+    def test_browser_read_navigation_and_text_use_the_observed_controls(self):
+        self.backend.items += [
+            Control('/link', 'Travel policy', '', None, 0, 'activate', 'link'),
+            Control('/field', 'Subject', '', None, None, 'fill', 'field'),
+        ]
+        result = self.browser.dispatch({**INSPECT, 'action':'read', 'value':'office'}, 'request', self.cancel)
+        self.assertEqual(json.loads(result)['visible_text'], ['Office hours are 9 to 5.'])
+        snapshot = json.loads(self.browser.dispatch(INSPECT, 'request', self.cancel))
+        refs = {item['action']:item['control'] for item in snapshot['controls']}
+        link = {**INSPECT, 'action':'activate', 'control':refs['activate']}
+        self.assertIn('Activated Travel policy', self.browser.dispatch(link, 'request', self.cancel))
+        with self.assertRaisesRegex(BrowserError, 'already received'):
+            self.browser.dispatch(link, 'request', self.cancel)
+
+        native_operations = []
+        def native(phase, page, text):
+            native_operations.append((phase, page.pid, page.window_title))
+            if phase == 'text':
+                self.backend.field = text
+            return True
+
+        field = {**INSPECT, 'action':'fill', 'control':refs['fill'], 'value':'Trip dates'}
+        self.assertIn('verified', self.browser.dispatch(field, 'request', self.cancel, native))
+        self.assertEqual(native_operations, [('focus',150,'New draft - Brave'), ('text',150,'New draft - Brave')])
+        with self.assertRaisesRegex(BrowserError, 'Choose a control for this action'):
+            self.browser.dispatch({**field, 'control':refs['activate']}, 'request', self.cancel, native)
 
     def test_voice_can_find_a_file_and_attach_it_in_one_authorized_request(self):
         class Voice:
@@ -151,5 +202,5 @@ class BrowserTests(unittest.TestCase):
         found = run(FILE_TOOL, fields, 'find')
         self.assertIn(str(self.file), found)
         result = run(TOOL, {'action':'attach_file', 'path':str(self.file),
-                            'control':inspection['attachment_controls'][0]['control']}, 'attach')
+                            'control':inspection['controls'][0]['control'], 'value':None}, 'attach')
         self.assertIn('Attached invoice.pdf', result)

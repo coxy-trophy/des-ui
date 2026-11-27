@@ -32,6 +32,7 @@ mod winit;
 mod displays;
 mod dnd;
 mod focus;
+mod browser_input;
 mod xwayland;
 
 use smithay::reexports::{
