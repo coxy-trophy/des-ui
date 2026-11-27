@@ -161,7 +161,7 @@ class RecallTransportTests(unittest.TestCase):
             self.assertEqual(service.store.personality_preference(),'Keep our conversations playful.')
             self.assertEqual(service.store.get_identity(),'I enjoy design puzzles.')
             self.assertEqual([t['name'] for t in Responses.body(args[1],args[2],args[3],**options)['tools']],
-                             ['recall_conversation'])
+                             ['memory_notes', 'recall_conversation'])
 
     def test_long_spoken_call_can_recall_approved_detail_with_desktop_off(self):
         import time
@@ -196,7 +196,7 @@ class RecallTransportTests(unittest.TestCase):
             config = socket.sent[0]['session']
             self.assertIn('Keep our conversations playful.', config['instructions'])
             self.assertEqual(config['delegation']['responses']['instructions'],config['instructions'])
-            self.assertEqual([t['name'] for t in config['delegation']['responses']['tools']], ['recall_conversation'])
+            self.assertEqual([t['name'] for t in config['delegation']['responses']['tools']], ['memory_notes', 'recall_conversation'])
             socket.event('session.started', session={'id':'fixture'})
             wait_for(lambda: service.voice.session.ready)
             for i in range(104):

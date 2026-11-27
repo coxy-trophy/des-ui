@@ -4,6 +4,7 @@
 //! The shell draws the frame; the compositor places application windows inside it.
 //! All geometry is in logical pixels.
 
+pub mod visual;
 pub mod frame;
 pub mod smear;
 pub mod input;
@@ -81,13 +82,44 @@ pub enum Panel {
     Bottom,
 }
 
-impl Panels {
-    pub fn toggle(&mut self, panel: Panel) {
-        match panel {
-            Panel::Left => self.left = !self.left,
-            Panel::Right => self.right = !self.right,
-            Panel::Bottom => self.bottom = !self.bottom,
+impl Panel {
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "bottom" => Some(Self::Bottom),
+            _ => None,
         }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
+impl Panels {
+    pub fn is_open(self, panel: Panel) -> bool {
+        match panel {
+            Panel::Left => self.left,
+            Panel::Right => self.right,
+            Panel::Bottom => self.bottom,
+        }
+    }
+
+    pub fn set_open(&mut self, panel: Panel, open: bool) {
+        match panel {
+            Panel::Left => self.left = open,
+            Panel::Right => self.right = open,
+            Panel::Bottom => self.bottom = open,
+        }
+    }
+
+    pub fn toggle(&mut self, panel: Panel) {
+        self.set_open(panel, !self.is_open(panel));
     }
 
     pub fn bits(&self) -> u8 {
@@ -210,6 +242,25 @@ mod tests {
         panels.toggle(Panel::Left);
         let rect = workspace(1920.0, 1080.0, panels);
         assert_eq!((rect.x, rect.width), (0.0, 1600.0));
+    }
+
+    #[test]
+    fn setting_a_panel_is_idempotent_and_preserves_its_neighbors() {
+        for bits in 0..8 {
+            let initial = Panels::from_bits(bits).unwrap();
+            for panel in [Panel::Left, Panel::Right, Panel::Bottom] {
+                for wanted in [false, true] {
+                    let mut state = initial;
+                    state.set_open(panel, wanted);
+                    let once = state;
+                    state.set_open(panel, wanted);
+                    assert_eq!(state, once);
+                    assert_eq!(state.is_open(panel), wanted);
+                    state.set_open(panel, initial.is_open(panel));
+                    assert_eq!(state, initial);
+                }
+            }
+        }
     }
 
     #[test]

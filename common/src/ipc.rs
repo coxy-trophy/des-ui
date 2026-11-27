@@ -1026,6 +1026,7 @@ pub enum Event {
     /// Pointer position relative to the primary shell surface, only during voice UI.
     CompanionPointer { x: i32, y: i32, screen: usize },
     CompanionBrowserResult { ticket: u64, accepted: bool },
+    CompanionShortcutResult { ticket: u64, accepted: bool },
     /// The music shortcut was pressed.
     Music,
     /// The notifications shortcut was pressed.
@@ -1061,6 +1062,9 @@ pub enum Event {
 
 impl Event {
     pub fn companion_pointer(x: i32, y: i32, screen: usize) -> String { format!("companion-pointer {x} {y} {screen}\n") }
+    pub fn companion_shortcut_result(ticket: u64, accepted: bool) -> String {
+        format!("companion-shortcut-result {ticket} {}\n", u8::from(accepted))
+    }
     pub fn companion_browser_result(ticket: u64, accepted: bool) -> String {
         format!("companion-browser-result {ticket} {}\n", u8::from(accepted))
     }
@@ -1121,6 +1125,12 @@ impl Event {
     }
 
     pub fn decode(line: &str) -> Option<Event> {
+        if let Some(rest) = line.trim_end().strip_prefix("companion-shortcut-result ") {
+            let (ticket, accepted) = rest.split_once(' ')?;
+            let ticket = ticket.parse::<u64>().ok().filter(|&id| id != 0)?;
+            let accepted = match accepted { "0" => false, "1" => true, _ => return None };
+            return Some(Event::CompanionShortcutResult { ticket, accepted });
+        }
         if let Some(rest) = line.trim_end().strip_prefix("companion-browser-result ") {
             let (ticket, accepted) = rest.split_once(' ')?;
             let ticket = ticket.parse().ok()?;
@@ -1230,6 +1240,9 @@ pub enum Command {
     /// Focus a stable window, optionally putting it on a specific display.
     CompanionWindow { id: u64, screen: Option<usize> },
     /// Focus the named browser window or enter literal text while it has focus.
+    VisualObserve { id: u64, screen: Option<usize> },
+    VisualInput { ticket: u64, expires: u64, view: u64, gesture: crate::visual::Gesture, points: [u16; 4] },
+    CompanionShortcut { ticket: u64, expires: u64, id: &'static str },
     CompanionBrowserInput { ticket: u64, expires: u64, pid: u32, title: String, text: Option<String> },
     /// Bring this workspace into view.
     Workspace(usize),
@@ -1243,6 +1256,8 @@ pub enum Command {
     Fullscreen,
     /// Open or collapse one of the frame's panels.
     TogglePanel(Panel),
+    /// Request a specific panel state even when another front end changed it concurrently.
+    SetPanel(Panel, bool),
     /// Drive the monitors this way, listed left to right. The change is undone
     /// unless [`Command::KeepDisplays`] follows in time.
     ApplyDisplays(Vec<DisplayChoice>),
@@ -1377,6 +1392,10 @@ impl Command {
                 let screen = screen.map_or_else(|| "-".to_owned(), |screen| screen.to_string());
                 format!("companion-window {id} {screen}\n")
             }
+            Command::VisualObserve { id, screen } => format!("visual-observe {id} {}\n", screen.map_or(0, |s| s + 1)),
+            Command::VisualInput { ticket, expires, view, gesture, points: [x,y,u,v] } =>
+                format!("visual-input {ticket} {expires} {view} {} {x} {y} {u} {v}\n", gesture.wire_name()),
+            Command::CompanionShortcut { ticket, expires, id } => format!("companion-shortcut {ticket} {expires} {id}\n"),
             Command::CompanionBrowserInput { ticket, expires, pid, title, text } => {
                 let payload = text.as_deref().map_or_else(|| "-".to_owned(), browser_hex);
                 format!("companion-browser-input {ticket} {expires} {pid} {} {payload}\n", browser_hex(title))
@@ -1386,9 +1405,8 @@ impl Command {
             Command::Terminal => "terminal\n".to_string(),
             Command::Split => "split\n".to_string(),
             Command::Fullscreen => "fullscreen\n".to_string(),
-            Command::TogglePanel(Panel::Left) => "panel left\n".to_string(),
-            Command::TogglePanel(Panel::Right) => "panel right\n".to_string(),
-            Command::TogglePanel(Panel::Bottom) => "panel bottom\n".to_string(),
+            Command::TogglePanel(panel) => format!("panel {}\n", panel.word()),
+            Command::SetPanel(panel, open) => format!("panel {} {}\n", panel.word(), if *open { "open" } else { "collapse" }),
             Command::KeepDisplays => "displays-keep\n".to_string(),
             Command::RevertDisplays => "displays-revert\n".to_string(),
             Command::ReloadInput => "reload-input\n".to_string(),
@@ -1451,6 +1469,23 @@ impl Command {
     }
 
     pub fn decode(line: &str) -> Option<Command> {
+        if let Some(rest) = line.strip_prefix("visual-observe ") {
+            let (id, screen) = rest.trim_end().split_once(' ')?;
+            let id = id.parse().ok().filter(|n| crate::visual::view_id(*n))?;
+            let screen = screen.parse::<usize>().ok().filter(|s| *s <= 32)?.checked_sub(1);
+            return Some(Command::VisualObserve { id, screen });
+        }
+        if let Some(rest) = line.strip_prefix("visual-input ") {
+            let mut words = rest.split_whitespace();
+            let ticket = words.next()?.parse().ok()?;
+            let expires = words.next()?.parse().ok()?;
+            let view = words.next()?.parse().ok().filter(|n| crate::visual::view_id(*n))?;
+            let gesture = crate::visual::Gesture::parse(words.next()?)?;
+            let mut points = [0;4];
+            for n in &mut points { *n = words.next()?.parse::<u16>().ok().filter(|n| *n <= 1000)?; }
+            if matches!(gesture, crate::visual::Gesture::Shortcut(_)) && points != [0;4] { return None; }
+            return words.next().is_none().then_some(Command::VisualInput {ticket, expires, view, gesture, points});
+        }
         if let Some(rest) = line.strip_prefix("keyboard-height ") {
             let height = rest.trim_end().parse::<u16>().ok().filter(|height| *height <= 1024)?;
             return Some(Command::KeyboardHeight(height));
@@ -1495,6 +1530,13 @@ impl Command {
         }
 
         let mut words = line.split_whitespace();
+        if let Some(rest) = line.trim_end().strip_prefix("companion-shortcut ") {
+            let mut fields = rest.split(' ');
+            let ticket = fields.next()?.parse::<u64>().ok().filter(|&id| id != 0)?;
+            let expires = fields.next()?.parse().ok()?;
+            let action = crate::shortcuts::companion_action(fields.next()?)?;
+            return fields.next().is_none().then_some(Command::CompanionShortcut { ticket, expires, id: action.id });
+        }
         if let Some(rest) = line.trim_end().strip_prefix("companion-browser-input ") {
             let mut fields = rest.split(' ');
             let ticket = fields.next()?.parse::<u64>().ok().filter(|&id| id != 0)?;
@@ -1624,9 +1666,15 @@ impl Command {
             ("companion-speaking", Some("off")) => Command::CompanionSpeaking(false),
             ("hold-idle", Some("on")) => Command::HoldIdle(true),
             ("hold-idle", Some("off")) => Command::HoldIdle(false),
-            ("panel", Some("left")) => Command::TogglePanel(Panel::Left),
-            ("panel", Some("right")) => Command::TogglePanel(Panel::Right),
-            ("panel", Some("bottom")) => Command::TogglePanel(Panel::Bottom),
+            ("panel", Some(word)) => {
+                let panel = Panel::from_word(word)?;
+                match words.next() {
+                    None => Command::TogglePanel(panel),
+                    Some("open") => Command::SetPanel(panel, true),
+                    Some("collapse") => Command::SetPanel(panel, false),
+                    _ => return None,
+                }
+            }
             ("terminal", None) => Command::Terminal,
             ("split", None) => Command::Split,
             ("fullscreen", None) => Command::Fullscreen,
@@ -1647,6 +1695,20 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn companion_shortcuts_have_scoped_ids_and_correlated_acknowledgements() {
+        use super::{Command, Event};
+        let command = Command::CompanionShortcut { ticket: 7, expires: 123, id: "desktop.displays" };
+        assert_eq!(Command::decode(&command.encode()), Some(command));
+        for invalid in ["companion-shortcut 0 123 desktop.displays", "companion-shortcut 7 123 desktop.quit",
+            "companion-shortcut 7 123 shell.music", "companion-shortcut 7 123 desktop.displays extra"] {
+            assert!(Command::decode(invalid).is_none(), "{invalid}");
+        }
+        for accepted in [true, false] {
+            assert_eq!(Event::decode(&Event::companion_shortcut_result(7, accepted)),
+                Some(Event::CompanionShortcutResult { ticket: 7, accepted }));
+        }
+    }
     use super::*;
 
     fn layout() -> OverviewLayout {
@@ -2058,6 +2120,8 @@ mod tests {
             Command::TogglePanel(Panel::Left),
             Command::TogglePanel(Panel::Right),
             Command::TogglePanel(Panel::Bottom),
+            Command::SetPanel(Panel::Right, true),
+            Command::SetPanel(Panel::Left, false),
         ] {
             assert_eq!(Command::decode(command.encode().trim_end()), Some(command));
         }

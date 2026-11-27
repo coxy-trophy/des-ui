@@ -54,7 +54,7 @@ pub enum Request {
     Files { path: PathBuf, reveal: bool },
     CompanionTerminal(String),
     Music(MusicWord),
-    Panel(Panel),
+    Panel(Panel, Option<bool>),
     Screenshot(ShotMode),
     /// A screenshot whose saved file the client is told of: the answer is
     /// `{"uri": "file:///..."}` once the picture is on disk, or `error cancelled`.
@@ -159,12 +159,18 @@ pub fn parse(line: &str) -> Result<Request, String> {
             "prev" => Ok(Request::Music(MusicWord::Prev)),
             _ => Err("'music' takes toggle, next or prev".to_string()),
         },
-        "panel" => match rest {
-            "left" => Ok(Request::Panel(Panel::Left)),
-            "right" => Ok(Request::Panel(Panel::Right)),
-            "bottom" => Ok(Request::Panel(Panel::Bottom)),
-            _ => Err("'panel' takes left, right or bottom".to_string()),
-        },
+        "panel" => {
+            let mut words = rest.split_whitespace();
+            let panel = words.next().and_then(Panel::from_word)
+                .ok_or_else(|| "'panel' takes left, right or bottom".to_owned())?;
+            let state = match (words.next(), words.next()) {
+                (None, None) => None,
+                (Some("open"), None) => Some(true),
+                (Some("collapse"), None) => Some(false),
+                _ => return Err("Use open or collapse for the panel state.".into()),
+            };
+            Ok(Request::Panel(panel, state))
+        }
         "screenshot" => match rest {
             "" | "screen" => Ok(Request::Screenshot(ShotMode::Screen)),
             "window" => Ok(Request::Screenshot(ShotMode::Window)),
@@ -523,7 +529,10 @@ mod tests {
         assert!(parse(r#"reveal-file "/home/file\nname""#).is_err());
         assert_eq!(parse("settings date & region"), Ok(Request::Settings(Some("date & region".into()))));
         assert_eq!(parse("music next"), Ok(Request::Music(MusicWord::Next)));
-        assert_eq!(parse("panel bottom"), Ok(Request::Panel(Panel::Bottom)));
+        assert_eq!(parse("panel bottom"), Ok(Request::Panel(Panel::Bottom, None)));
+        assert_eq!(parse("panel right open"), Ok(Request::Panel(Panel::Right, Some(true))));
+        assert_eq!(parse("panel left collapse"), Ok(Request::Panel(Panel::Left, Some(false))));
+        assert!(parse("panel right open collapse").is_err());
         assert_eq!(parse("screenshot"), Ok(Request::Screenshot(ShotMode::Screen)));
         assert_eq!(parse("screenshot window"), Ok(Request::Screenshot(ShotMode::Window)));
         assert_eq!(parse("screenshot-file"), Ok(Request::ScreenshotFile(ShotMode::Screen)));

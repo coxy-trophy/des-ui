@@ -1,5 +1,6 @@
 """The named desktop operations shared by text and Live voice."""
 import json
+import re
 
 MAX_ACTIONS = 5
 TOOL = {
@@ -9,8 +10,13 @@ TOOL = {
         'Carry out the current user’s explicit desktop request in order. Batch related desktop steps. '
         'Use open_app to open an installed app and focus_app to focus an existing window. '
         'Use move_app with a display number starting at 1. Use set_volume with a whole percent '
-        'from 0 to 100. inspect_desktop reports the focused window, open apps, workspaces and displays. '
+        'from 0 to 100. inspect_desktop reports the focused window, open apps, workspaces, displays and which panels are open. '
         'Use find_apps with a partial name or category in app, and switch_workspace with a number from 1 to 4. '
+        'Use open_panel or collapse_panel with left, right or bottom in app. The right panel contains System/Connect; '
+        'the bottom panel contains Files/Chat. Include one step per requested panel. '
+        'Use list_shortcuts to discover current configured shortcuts by name, category or key in app '
+        '(null for all); value is the optional next offset. invoke_shortcut takes an invokable desktop ID in app, '
+        'and dispatches that registered desktop action. Prefer open_panel/collapse_panel for an explicit panel state. '
         'Set unused app and value fields to null. The desktop reports the actual outcome.'
     ),
     'strict': True,
@@ -20,7 +26,8 @@ TOOL = {
             'type': 'object', 'additionalProperties': False, 'required': ['action', 'app', 'value'],
             'properties': {
                 'action': {'type': 'string', 'enum': [
-                    'open_app', 'focus_app', 'move_app', 'set_volume', 'inspect_desktop', 'find_apps', 'switch_workspace']},
+                    'open_app', 'focus_app', 'move_app', 'set_volume', 'inspect_desktop', 'find_apps', 'switch_workspace',
+                    'open_panel', 'collapse_panel', 'list_shortcuts', 'invoke_shortcut']},
                 'app': {'type': ['string', 'null']},
                 'value': {'type': ['integer', 'null']},
             },
@@ -51,6 +58,20 @@ def actions_from(item):
         if not isinstance(action, dict) or set(action) != {'action', 'app', 'value'}:
             raise ValueError('Invalid desktop action')
         kind, app, value = action['action'], action['app'], action['value']
+        if kind == 'list_shortcuts':
+            if app is not None and (not isinstance(app, str) or not 1 <= len(app.strip()) <= 128 or not app.isprintable()):
+                raise ValueError('Invalid shortcut search')
+            if value is not None and (type(value) is not int or not 0 <= value <= 255):
+                raise ValueError('Invalid shortcut offset')
+            continue
+        if kind == 'invoke_shortcut':
+            if not isinstance(app, str) or not re.fullmatch(r'desktop\.[a-z0-9_]{1,64}', app) or value is not None:
+                raise ValueError('Choose an invokable action ID returned by list_shortcuts.')
+            continue
+        if kind in ('open_panel', 'collapse_panel'):
+            if app not in ('left', 'right', 'bottom') or value is not None:
+                raise ValueError('Choose the left, right or bottom panel.')
+            continue
         if kind in ('open_app', 'focus_app', 'move_app', 'find_apps'):
             if not isinstance(app, str) or not 1 <= len(app.strip()) <= 128 or any(ord(c) < 32 for c in app):
                 raise ValueError('Invalid application name')

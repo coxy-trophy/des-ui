@@ -5,7 +5,8 @@
 //! save and announce; a recording feeds one after another to `ffmpeg`.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
@@ -88,6 +89,22 @@ fn capture_when_unlocked<T>(locked: bool, capture: impl FnOnce() -> Result<T, St
     capture()
 }
 
+fn write_capture(runtime: Option<&Path>, prefix: &str, pixels: &[u8], visual: bool) -> std::io::Result<tempfile::TempPath> {
+    if visual {
+        // An automatically requested image must never be left in a shared directory.
+        let dir = runtime.filter(|dir| dir.is_absolute())
+            .ok_or_else(|| std::io::Error::other("visual capture requires a private runtime directory"))?;
+        let stat = std::fs::symlink_metadata(dir)?;
+        if !stat.is_dir() || stat.mode() & 0o077 != 0 || stat.uid() != smithay::reexports::rustix::process::geteuid().as_raw() {
+            return Err(std::io::Error::other("visual capture requires a private runtime directory"));
+        }
+    }
+    let dir = runtime.map(Path::to_owned).unwrap_or_else(std::env::temp_dir);
+    let mut file = tempfile::Builder::new().prefix(prefix).suffix(".rgba").tempfile_in(dir)?;
+    file.write_all(pixels)?;
+    Ok(file.into_temp_path())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +124,27 @@ mod tests {
     fn an_unlocked_screen_can_be_captured() {
         let frame = capture_when_unlocked(false, || Ok(Frame { width: 1, height: 1, rgba: vec![1, 2, 3, 4] })).unwrap();
         assert_eq!(frame.rgba, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn automatic_pixels_use_a_private_random_file_and_expire_with_its_owner() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = write_capture(Some(dir.path()), "des-shot-", b"first", true).unwrap();
+        let path = file.to_path_buf();
+        let other = write_capture(Some(dir.path()), "des-shot-", b"second", true).unwrap();
+        assert_ne!(path, other.to_path_buf());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        drop(file);
+        assert!(!path.exists());
+        assert!(write_capture(None, "des-shot-", b"pixels", true).is_err());
+        let alias = dir.path().join("alias");
+        symlink(dir.path(), &alias).unwrap();
+        assert!(write_capture(Some(&alias), "des-shot-", b"pixels", true).is_err());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_capture(Some(dir.path()), "des-shot-", b"pixels", true).is_err());
     }
 }
 
@@ -226,13 +264,16 @@ impl DesComp {
     }
 
     pub fn take_requested_shot(&mut self, mode: ShotMode, request: Option<u64>) {
+        self.capture_display(mode, request, self.focus_screen, false);
+    }
+
+    pub(crate) fn capture_display(&mut self, mode: ShotMode, request: Option<u64>, screen: usize, visual: bool) {
         self.cursors.set_speaking(false, std::time::Instant::now());
         self.companion_bubble = None;
         if self.locked {
             self.tell(Event::shot_failed(request, "screen is locked"));
             return;
         }
-        let screen = self.focus_screen;
         // Where the window in use lies on its display, if there is one.
         let window = self.focused_on(screen).and_then(|index| {
             let mut area = self.space.element_geometry(&self.apps[index].window)?;
@@ -262,13 +303,28 @@ impl DesComp {
             }
         };
         self.shots += 1;
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let path = runtime.join(format!("des-shot-{}-{}.rgba", std::process::id(), self.shots));
-        if let Err(e) = std::fs::write(&path, &frame.rgba) {
-            tracing::warn!("cannot hand over the screenshot: {e}");
-            self.tell(Event::shot_failed(request, &format!("cannot hand over the screenshot: {e}")));
-            return;
-        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let prefix = format!("des-shot-{}-{}-", std::process::id(), self.shots);
+        let file = write_capture(runtime.as_deref(), &prefix, &frame.rgba, visual);
+        let path = file.and_then(|file| {
+            if visual {
+                let id = request.ok_or_else(|| std::io::Error::other("visual capture requires a request"))?;
+                let path = file.to_path_buf();
+                // Keep cleanup ownership even if the shell disconnects before reading the file.
+                self.remember_visual(id, screen, &frame, file);
+                Ok(path)
+            } else {
+                file.keep().map_err(|error| error.error)
+            }
+        });
+        let path = match path {
+            Ok(path) => path,
+            Err(e) => {
+                tracing::warn!("cannot hand over the screenshot: {e}");
+                self.tell(Event::shot_failed(request, &format!("cannot hand over the screenshot: {e}")));
+                return;
+            }
+        };
         let mut window = window.map(|area| (area.loc.x.max(0), area.loc.y.max(0), area.size.w, area.size.h));
         if matches!(mode, ShotMode::Region | ShotMode::Pick) {
             // The rest happens in the shell's window, which has to be the one in view

@@ -56,6 +56,7 @@ class TerminalTests(unittest.TestCase):
             time.sleep(.08)
         self.fail(f'Waiting for {text!r}, got {reply!r}.')
 
+    @patch('terminal_sessions.QUICK_RESULT_SECONDS', 5)
     def test_command_survives_client_reconstruction_and_duplicate_runs_once(self):
         marker = self.home / 'runs'
         command = ['/usr/bin/python3', '-c',
@@ -71,6 +72,7 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(marker.read_text(), 'once\n')
         self.assertTrue(any('tests' in notice for notice in self.terminals.notices()))
 
+    @patch('terminal_sessions.QUICK_RESULT_SECONDS', 5)
     def test_dropped_launch_acknowledgement_uses_the_original_session(self):
         launch = self.terminals.launch
         applied = []
@@ -116,6 +118,7 @@ class TerminalTests(unittest.TestCase):
             self.play('input', text='do not send')
         self.assertIn('waiting for input', self.play('status'))
 
+    @patch('terminal_sessions.QUICK_RESULT_SECONDS', 5)
     def test_quick_command_output_does_not_include_previous_command(self):
         self.play('run', argv=['/usr/bin/printf', 'first output\n'])
         reply = self.play('run', argv=['/usr/bin/printf', 'second output\n'])

@@ -1101,6 +1101,7 @@ dependencies = [
  "chrono",
  "des-common",
  "smithay",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

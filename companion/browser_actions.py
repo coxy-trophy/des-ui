@@ -72,6 +72,10 @@ class BrowserError(ValueError):
     """An app-owned error safe to return to the model."""
 
 
+class AccessibilityUnavailable(BrowserError):
+    """The requested accessibility interface is absent. No operation is implied."""
+
+
 def call_arguments(call):
     raw = call.get('arguments')
     if not isinstance(raw, str) or len(raw) > 14000:
@@ -173,7 +177,7 @@ class AtspiBrowser:
             gi.require_version('Atspi', '2.0')
             from gi.repository import Atspi, GLib
         except (ImportError, ValueError):
-            raise BrowserError('Browser interaction needs Linux accessibility support.') from None
+            raise AccessibilityUnavailable('Linux accessibility support is unavailable.') from None
         if Atspi.init() not in (0, 1):
             raise BrowserError('Could not connect to Linux accessibility.')
         Atspi.set_timeout(350, 500)
@@ -216,16 +220,16 @@ class AtspiBrowser:
                 yield node, role, context
                 if page or role != self.roles.DOCUMENT_WEB:
                     if complete and (node.get_child_count() > 480 or len(pending) >= 1000):
-                        raise BrowserError('The browser tab strip could not be inspected completely.')
+                        raise BrowserError('The browser window could not be inspected completely.')
                     if len(pending) >= 1000:
                         continue
                     pending.extend((child, context) for child in self.children(node))
             except self.error:
                 if complete:
-                    raise BrowserError('The browser tab strip changed. List the tabs again.') from None
+                    raise BrowserError('The browser window changed. Inspect it again.') from None
                 continue
         if complete and pending:
-            raise BrowserError('The browser tab strip could not be inspected completely.')
+            raise BrowserError('The browser window could not be inspected completely.')
 
     def window(self, cancel, deadline):
         desktop = self.api.get_desktop(0)
@@ -268,16 +272,28 @@ class AtspiBrowser:
                 tabs.append(BrowserTab(node.path, title, self.selected(node), node, action))
         check_active(cancel, deadline)
         if not tabs:
-            raise BrowserError('The focused browser window did not expose its tab strip.')
+            if not self.has_states(window, self.states.ACTIVE):
+                raise BrowserError('Focus the intended browser window and try again.')
+            raise AccessibilityUnavailable('The focused browser window did not expose its tab strip.')
         return (pid, window.path), tabs
 
     def page(self, cancel, deadline):
         pid, window = self.window(cancel, deadline)
-        documents = [node for node, role, _ in self.walk(window, cancel, deadline)
-                     if role == self.roles.DOCUMENT_WEB
-                     and self.has_states(node, self.states.SHOWING, self.states.VISIBLE)]
+        def documents_in_window(complete):
+            return [node for node, role, _ in self.walk(window, cancel, deadline, complete=complete)
+                    if role == self.roles.DOCUMENT_WEB
+                    and self.has_states(node, self.states.SHOWING, self.states.VISIBLE)]
+        documents = documents_in_window(False)
         if not documents:
-            raise BrowserError('The browser window did not expose its page. In Chromium-based browsers, enable native and web accessibility or launch with --force-renderer-accessibility.')
+            # A transient bus error or an incomplete traversal is not evidence that
+            # the accessibility interface is missing.
+            check_active(cancel, deadline)
+            documents = documents_in_window(True)
+        check_active(cancel, deadline)
+        if not documents:
+            if not self.has_states(window, self.states.ACTIVE):
+                raise BrowserError('Focus the intended browser window and try again.')
+            raise AccessibilityUnavailable('The focused browser did not expose its page through Linux accessibility.')
         if len(documents) != 1:
             raise BrowserError('More than one page is visible in this browser window. Focus a single page.')
         doc = documents[0]

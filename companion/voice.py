@@ -21,6 +21,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
+if __package__:
+    from .workspace import MAX_LOCAL_STEPS
+    from .visual_desktop import image_item
+else:
+    from workspace import MAX_LOCAL_STEPS
+    from visual_desktop import image_item
+
 
 def _thread(function, *args):
     worker = threading.Thread(target=function, args=args, daemon=True)
@@ -261,7 +268,8 @@ class LiveVoice:
     TERMINAL_NOTICE_EVENT = 'des-terminal-notice-'
 
     def __init__(self, emit, transcript, *, connect=_connect,
-                 audio_factory=PipeWireAudio, clock=time.monotonic):
+                 audio_factory=PipeWireAudio, clock=time.monotonic, transcript_audio=False):
+        self.transcript_audio = transcript_audio
         self.emit, self.transcript = emit, transcript
         self.connect, self.audio_factory, self.clock = connect, audio_factory, clock
         self.lock = threading.RLock()
@@ -432,16 +440,16 @@ class LiveVoice:
             session.desktop_allowed = False
             session.last_activity = self.clock()
 
-    def desktop_result(self, call_id, summary, *, followup=False):
+    def desktop_result(self, call_id, summary, *, followup=False, image=None, status=None):
         session = self.session
         if session is None:
             raise ValueError('No active voice session')
         with session.lock:
             if session.closing or session.done.is_set() or call_id != session.desktop_call_id:
                 raise ValueError('Desktop request is no longer pending')
-            self._queue_desktop_result(session, call_id, summary)
+            self._queue_desktop_result(session, call_id, summary, image, status)
             session.desktop_call_id = ''
-            if followup and session.local_steps < 8:
+            if followup and session.local_steps < MAX_LOCAL_STEPS:
                 session.local_followup_until = self.clock() + 30
 
     def announce_terminal_attention(self, message):
@@ -481,11 +489,15 @@ class LiveVoice:
             return True
 
     @staticmethod
-    def _queue_desktop_result(session, call_id, summary):
+    def _queue_desktop_result(session, call_id, summary, image=None, status=None):
+        observation = ({'type':'response.item.create','item':{'type':'message', **image_item(image)}},) if image else ()
+        result = {'summary': summary}
+        if status:
+            result['status'] = status
         session.outgoing.put_nowait((
             {'type':'response.item.create', 'item':{'type':'function_call_output',
-             'call_id':call_id, 'output':json.dumps({'summary':summary}, ensure_ascii=False)}},
-            {'type':'response.create'},
+             'call_id':call_id, 'output':json.dumps(result, ensure_ascii=False)}},
+            *observation, {'type':'response.create'},
         ))
 
     def _desktop_tool_call(self, session, item):
@@ -832,8 +844,12 @@ class LiveVoice:
                     elif self.clock()-session.speech_at <= 30:
                         session.transcript_at = self.clock()
                 try:
-                    self.notifications.put_nowait(('transcript', session, (
-                        'user' if kind=='session.input_transcript.delta' else 'assistant', delta)))
+                    role = 'user' if kind == 'session.input_transcript.delta' else 'assistant'
+                    payload = (role, delta)
+                    if self.transcript_audio:
+                        heard = role == 'user' and not session.muted and self.clock() - session.speech_at <= 30
+                        payload += (heard,)
+                    self.notifications.put_nowait(('transcript', session, payload))
                 except queue.Full:
                     self._stop(session, 'callback_overflow')
 

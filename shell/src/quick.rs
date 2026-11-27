@@ -84,6 +84,10 @@ fn shown(held: Option<(u8, Instant)>, reading: Option<u8>, now: Instant) -> Opti
 }
 
 impl Quick {
+    pub fn private_controls_visible(&self) -> bool {
+        self.open && self.radio.as_ref().is_some_and(Radio::private_controls_visible)
+    }
+
     pub fn drawn_area(&self) -> Option<Rect> { self.open.then_some(self.drawn_area).flatten() }
 
     fn area(&self, screen: Rect, status_top: f32) -> Rect {

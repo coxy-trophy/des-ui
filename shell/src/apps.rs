@@ -326,7 +326,8 @@ pub fn launch(entry: &AppEntry) -> std::io::Result<()> {
     let executable = std::path::Path::new(program).file_name().and_then(|name| name.to_str());
     if matches!(executable, Some("brave" | "brave-browser" | "brave-browser-stable"
         | "chrome" | "google-chrome" | "google-chrome-stable" | "chromium"
-        | "chromium-browser" | "microsoft-edge" | "microsoft-edge-stable" | "vivaldi" | "vivaldi-stable"))
+        | "chromium-browser" | "microsoft-edge" | "microsoft-edge-stable" | "vivaldi" | "vivaldi-stable"
+        | "chatgpt" | "ChatGPT" | "codex-launcher"))
         && !args.iter().any(|arg| arg.starts_with("--disable-renderer-accessibility"))
     {
         if std::env::var_os("ACCESSIBILITY_ENABLED").is_none() {

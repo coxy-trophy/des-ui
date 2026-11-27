@@ -115,6 +115,7 @@ pub struct DesComp {
     pub last_frame: Instant,
     /// The recording under way, if any.
     pub recording: Option<crate::capture::Recording>,
+    pub visual_view: Option<crate::visual_input::View>,
     /// How many screenshots have been taken, to name each one's file.
     pub shots: u32,
     /// The shell is asking what to picture, and has the keyboard for it.
@@ -343,6 +344,7 @@ impl DesComp {
             unsaid: Vec::new(),
             last_frame: Instant::now(),
             recording: None,
+            visual_view: None,
             shots: 0,
             picking: false,
             screens_off: false,

@@ -99,6 +99,10 @@ fn desktop_shortcut(bindings: &des_common::shortcuts::Bindings, chord: &des_comm
     let lock=Chord::parse("Super+L").unwrap();
     if candidates.contains(&lock) { return Some(Action::Lock) }
     let id=DEFINITIONS.iter().find(|d|d.scope==Scope::Desktop && candidates.iter().any(|c|bindings.matches(d.id,c)))?.id;
+    registered_action(id)
+}
+
+fn registered_action(id: &str) -> Option<Action> {
     Some(match id {
         "desktop.cycle" => Action::Cycle,
         "desktop.close" => Action::Close,
@@ -277,6 +281,95 @@ const SWITCH_VT_1: u32 = 0x1008_FE01;
 const SWITCH_VT_12: u32 = 0x1008_FE0C;
 
 impl DesComp {
+    /// Runs a desktop policy action through the same path for a key press or a
+    /// named companion request. The caller owns the event-source and modal checks.
+    fn dispatch_shortcut(&mut self, action: Action) {
+        if self.overview_open() == Some(OverviewKind::Workspaces) && closes_overview(&action) {
+            self.close_overview_now();
+        }
+        if self.drag_session.is_some() && !matches!(action, Action::Ignore | Action::Media(_) | Action::CancelDrag) {
+            self.cancel_file_drag();
+        }
+        self.release_pointer_constraint();
+        match action {
+            Action::CancelDrag => self.cancel_file_drag(),
+            Action::Overview(key) => self.overview_key(key),
+            Action::Switch(key) => self.switcher_key(key),
+            Action::ToggleOverview => self.toggle_overview(),
+            Action::OpenSwitcher { forward, same_app } => self.open_switcher(forward, same_app),
+            Action::Cycle => self.cycle(),
+            Action::Workspace(workspace) => self.switch_workspace(workspace),
+            Action::SendTo(workspace) => self.send_active_to(workspace),
+            Action::Close => self.close_active(),
+            Action::MoveDisplay => self.move_active(),
+            Action::Dock if self.picking => {},
+            Action::Dock => {
+                let pointer = self.seat.get_pointer().unwrap().current_location();
+                let screen = self.screen_at(pointer);
+                // The shell routes the secondary Apps panel through its primary dock.
+                self.dock_keyboard_screen = 0;
+                self.dock_keyboard = screen == 0;
+                self.arrange();
+                self.tell(des_common::ipc::Event::dock_on(screen));
+            }
+            Action::Launcher => self.open_launcher(),
+            Action::Settings => self.open_settings(),
+            Action::VoiceCompanion => {
+                if let Some(line) = self.companion_pointer_event() { self.tell(line); }
+                self.tell(des_common::ipc::Event::VOICE_COMPANION.into());
+            }
+            Action::Companion => self.tell(des_common::ipc::Event::COMPANION.into()),
+            Action::CompanionControl(action) => self.tell(action.encode().into()),
+            Action::Shortcuts => self.tell(des_common::ipc::Event::SHORTCUTS.into()),
+            Action::Music => self.open_music(),
+            Action::Notifications => self.ask_notifications(),
+            Action::Quick => self.ask_quick(),
+            Action::DisplaySwitch => self.ask_display_switch(),
+            // Behind the lock there is no menu to show: the key puts the machine to sleep.
+            // Nothing behind the lock is to be pictured.
+            Action::Shot(_) if self.locked => {}
+            Action::Shot(mode) => self.take_shot(mode),
+            Action::Power if self.locked => run("systemctl", &["suspend"]),
+            Action::Power => self.open_power(),
+            Action::Lock => self.request_lock(),
+            Action::Ignore => {}
+            Action::RestartShell => self.restart_shell(),
+            Action::ToggleHands => self.toggle_hands(),
+            Action::Split => self.toggle_split(),
+            Action::Snap => self.toggle_snap(),
+            Action::CycleLayout => self.cycle_layout(),
+            Action::NudgeRatio(right) => self.nudge_ratio(right),
+            Action::SwapMaster => self.swap_master(),
+            Action::Fullscreen => self.toggle_fullscreen(),
+            Action::Pin => self.toggle_pin(),
+            Action::FocusHalf(right) => self.focus_half(right),
+            Action::Panel(panel) => self.toggle_panel(panel),
+            Action::Media(media) => media.apply(),
+            Action::SwitchVt(vt) => {
+                if let Some(udev) = self.udev.as_mut() {
+                    if let Err(e) = udev.session.change_vt(vt) {
+                        tracing::error!("cannot switch to VT {vt}: {e}");
+                    }
+                }
+            }
+            Action::Quit => self.loop_signal.stop(),
+        }
+    }
+
+    pub(crate) fn companion_shortcut(&mut self, id: &str) -> bool {
+        if self.locked || self.picking || self.saver.active() || self.idle_lock_asked
+            || self.screens.is_empty() || self.overview_open() == Some(OverviewKind::Switcher) {
+            return false;
+        }
+        let Some(action) = des_common::shortcuts::companion_action(id)
+            .and_then(|definition| registered_action(definition.id)) else { return false; };
+        if self.overview_open().is_none() && self.shortcuts_inhibited() && inhibitable(&action) {
+            return false;
+        }
+        self.dispatch_shortcut(action);
+        true
+    }
+
     /// Reads the input settings again and applies them to the keyboard and to every
     /// pointing device.
     pub fn reload_input(&mut self) {
@@ -540,7 +633,7 @@ impl DesComp {
     }
 
     /// Moves the pointer to an absolute position, as a tablet or touch does.
-    fn pointer_to(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>, time: u32) {
+    pub(crate) fn pointer_to(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>, time: u32) {
         if self.drag_view_open() { self.drag_motion(pos, time); return; }
         if self.resize.is_some() {
             self.drag_resize(pos);
@@ -567,6 +660,11 @@ impl DesComp {
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // The user may have changed widget focus even if the app paints the same pixels.
+        if matches!(&event, InputEvent::Keyboard { .. } | InputEvent::PointerButton { .. }
+            | InputEvent::PointerAxis { .. } | InputEvent::TouchDown { .. }) {
+            self.visual_view = None;
+        }
         let waking_saver = self.saver.active();
         if self.filter_saver_input(&event) {
             // The physical power button deliberately suspends an already locked
@@ -741,81 +839,8 @@ impl DesComp {
                 if std::mem::take(&mut self.switcher_released) {
                     self.switcher_key(SwitchKey::Choose);
                 }
-                // A shortcut that leads elsewhere closes the overview first; moving
-                // between workspaces is seen in it.
-                if self.overview_open() == Some(OverviewKind::Workspaces) && action.as_ref().is_some_and(closes_overview) {
-                    self.close_overview_now();
-                }
-                if self.drag_session.is_some() && action.as_ref().is_some_and(|action|!matches!(action,Action::Ignore|Action::Media(_)|Action::CancelDrag)) {
-                    self.cancel_file_drag();
-                }
-                // A compositor shortcut lets go of the pointer, so a game cannot keep it.
-                if action.is_some() {
-                    self.release_pointer_constraint();
-                }
-                match action {
-                    Some(Action::CancelDrag) => self.cancel_file_drag(),
-                    Some(Action::Overview(key)) => self.overview_key(key),
-                    Some(Action::Switch(key)) => self.switcher_key(key),
-                    Some(Action::ToggleOverview) => self.toggle_overview(),
-                    Some(Action::OpenSwitcher { forward, same_app }) => self.open_switcher(forward, same_app),
-                    Some(Action::Cycle) => self.cycle(),
-                    Some(Action::Workspace(workspace)) => self.switch_workspace(workspace),
-                    Some(Action::SendTo(workspace)) => self.send_active_to(workspace),
-                    Some(Action::Close) => self.close_active(),
-                    Some(Action::MoveDisplay) => self.move_active(),
-                    Some(Action::Dock) if self.picking => {},
-                    Some(Action::Dock) => {
-                        let pointer = self.seat.get_pointer().unwrap().current_location();
-                        let screen = self.screen_at(pointer);
-                        // The shell routes the secondary Apps panel through its primary dock.
-                        self.dock_keyboard_screen = 0;
-                        self.dock_keyboard = screen == 0;
-                        self.arrange();
-                        self.tell(des_common::ipc::Event::dock_on(screen));
-                    }
-                    Some(Action::Launcher) => self.open_launcher(),
-                    Some(Action::Settings) => self.open_settings(),
-                    Some(Action::VoiceCompanion) => {
-                        if let Some(line) = self.companion_pointer_event() { self.tell(line); }
-                        self.tell(des_common::ipc::Event::VOICE_COMPANION.into());
-                    }
-                    Some(Action::Companion) => self.tell(des_common::ipc::Event::COMPANION.into()),
-                    Some(Action::CompanionControl(action)) => self.tell(action.encode().into()),
-                    Some(Action::Shortcuts) => self.tell(des_common::ipc::Event::SHORTCUTS.into()),
-                    Some(Action::Music) => self.open_music(),
-                    Some(Action::Notifications) => self.ask_notifications(),
-                    Some(Action::Quick) => self.ask_quick(),
-                    Some(Action::DisplaySwitch) => self.ask_display_switch(),
-                    // Behind the lock there is no menu to show: the key puts the machine to sleep.
-                    // Nothing behind the lock is to be pictured.
-                    Some(Action::Shot(_)) if self.locked => {}
-                    Some(Action::Shot(mode)) => self.take_shot(mode),
-                    Some(Action::Power) if self.locked => run("systemctl", &["suspend"]),
-                    Some(Action::Power) => self.open_power(),
-                    Some(Action::Lock) => self.request_lock(),
-                    Some(Action::Ignore) => {}
-                    Some(Action::RestartShell) => self.restart_shell(),
-                    Some(Action::ToggleHands) => self.toggle_hands(),
-                    Some(Action::Split) => self.toggle_split(),
-                    Some(Action::Snap) => self.toggle_snap(),
-                    Some(Action::CycleLayout) => self.cycle_layout(),
-                    Some(Action::NudgeRatio(right)) => self.nudge_ratio(right),
-                    Some(Action::SwapMaster) => self.swap_master(),
-                    Some(Action::Fullscreen) => self.toggle_fullscreen(),
-                    Some(Action::Pin) => self.toggle_pin(),
-                    Some(Action::FocusHalf(right)) => self.focus_half(right),
-                    Some(Action::Panel(panel)) => self.toggle_panel(panel),
-                    Some(Action::Media(media)) => media.apply(),
-                    Some(Action::SwitchVt(vt)) => {
-                        if let Some(udev) = self.udev.as_mut() {
-                            if let Err(e) = udev.session.change_vt(vt) {
-                                tracing::error!("cannot switch to VT {vt}: {e}");
-                            }
-                        }
-                    }
-                    Some(Action::Quit) => self.loop_signal.stop(),
-                    None => {}
+                if let Some(action) = action {
+                    self.dispatch_shortcut(action);
                 }
             }
             // Mice and touchpads report movement; the pointer position is ours to keep.
@@ -994,6 +1019,21 @@ fn touch_pointer(owner: &mut Option<i32>, slot: i32, phase: TouchPhase) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_shortcuts_resolve_to_the_same_action_independent_of_binding() {
+        use des_common::shortcuts::{Bindings, Chord, Scope, DEFINITIONS, companion_action};
+        for def in DEFINITIONS.iter().filter(|d| d.scope == Scope::Desktop) {
+            assert!(registered_action(def.id).is_some(), "{}", def.id);
+        }
+        let mut bindings = Bindings::default();
+        bindings.set("desktop.workspace_3", "Super+Shift+F8").unwrap();
+        assert!(matches!(desktop_shortcut(&bindings, &Chord::parse("Super+Shift+F8").unwrap()), Some(Action::Workspace(2))));
+        assert!(matches!(registered_action(companion_action("desktop.workspace_3").unwrap().id), Some(Action::Workspace(2))));
+        for id in ["shell.quit", "desktop.lock", "desktop.switch_vt", "desktop.quit", "terminal.find", "desktop.restart_shell"] {
+            assert!(companion_action(id).is_none(), "{id}");
+        }
+    }
 
     #[test]
     fn the_first_finger_drives_the_pointer_until_it_lifts() {
