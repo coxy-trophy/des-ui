@@ -49,7 +49,8 @@ class Audio:
 class VoiceTests(unittest.TestCase):
     def test_desktop_voice_call_requires_fresh_speech_and_returns_the_verified_result(self):
         calls = []
-        self.voice.start([], 'Use eligible controls', 'secret', desktop=calls.append)
+        from desktop import TOOL
+        self.voice.start([], 'Use eligible controls', 'secret', desktop=calls.append, tools=[TOOL])
         until(lambda: self.socket.sent)
         tools = self.socket.sent[0]['session']['delegation']['responses']['tools']
         self.assertEqual(tools[0]['name'], 'desktop_actions')
@@ -74,31 +75,32 @@ class VoiceTests(unittest.TestCase):
         until(lambda: self.words[-1][1] == 'Pause here.')
         self.assertEqual(len(calls), 1)
 
-    def test_file_discovery_can_continue_into_a_second_voice_tool_call(self):
+    def test_voice_can_choose_a_different_tool_after_a_result(self):
+        from desktop import TOOL as DESKTOP_TOOL
         from filesystem import TOOL
 
         calls = []
-        self.voice.start([], 'Use file tools', 'secret', desktop=calls.append, file_tool=TOOL)
+        self.voice.start([], 'Use file tools', 'secret', desktop=calls.append, tools=[TOOL, DESKTOP_TOOL])
         until(lambda: self.socket.sent)
         tools = self.socket.sent[0]['session']['delegation']['responses']['tools']
         self.assertIn(TOOL, tools)
         self.socket.event('session.started', session={'id':'test'})
         until(lambda: self.voice.session.ready)
 
-        def file_call(call_id):
-            item = {'type':'function_call', 'name':TOOL['name'], 'call_id':call_id}
+        def call(call_id, tool=TOOL):
+            item = {'type':'function_call', 'name':tool['name'], 'call_id':call_id}
             self.socket.event('response.event', event={'type':'response.output_item.done', 'item':item})
 
         self.audio[0].capture(b'\x10\x10' * 240)
-        self.socket.event('session.input_transcript.delta', delta='Find my draft and read it.')
-        file_call('find')
+        self.socket.event('session.input_transcript.delta', delta='Find my draft and open Files.')
+        call('find')
         until(lambda: len(calls) == 1)
         self.voice.desktop_result('find', 'Found the draft.', followup=True)
-        file_call('read')
+        call('open', DESKTOP_TOOL)
         until(lambda: len(calls) == 2)
-        self.voice.desktop_result('read', 'Read the draft.', followup=True)
-        self.socket.event('session.output_transcript.delta', delta='Here is your draft.')
-        file_call('late')
+        self.voice.desktop_result('open', 'Opened Files.')
+        self.socket.event('session.output_transcript.delta', delta='Files is open.')
+        call('late')
         until(lambda: any(e.get('item', {}).get('call_id') == 'late' for e in self.socket.sent))
         self.assertEqual(len(calls), 2)
 
