@@ -52,9 +52,12 @@ for arg; do
             test -s "$arg/usr/share/des-ui/companion/office_documents.py" || { echo 'companion document support missing' >&2; exit 1; }
             test -s "$arg/usr/share/des-ui/companion/file_recovery.py" || { echo 'companion file recovery missing' >&2; exit 1; }
             test -s "$arg/usr/share/des-ui/companion/terminal_sessions.py" || { echo 'companion terminal sessions missing' >&2; exit 1; }
+            test -s "$arg/usr/share/des-ui/companion/browser_actions.py" || { echo 'companion browser actions missing' >&2; exit 1; }
+            grep -q '^org.freedesktop.impl.portal.FileChooser=des-ui;gtk$' "$arg/usr/share/xdg-desktop-portal/des-ui-portals.conf" || { echo 'desktop file chooser routing missing' >&2; exit 1; }
             grep -q '^Recommends: .*libpocketsphinx5, pocketsphinx-en-us' "$arg/DEBIAN/control" || { echo 'companion wake packages missing' >&2; exit 1; }
             test ! -e "$arg/usr/share/des-ui/companion/test_service.py" || { echo 'companion tests packaged' >&2; exit 1; }
             grep -q '^Depends: .*python3-websocket' "$arg/DEBIAN/control" || { echo 'companion websocket dependency missing' >&2; exit 1; }
+            grep -q '^Depends: .*gir1.2-atspi-2.0' "$arg/DEBIAN/control" || { echo 'companion accessibility dependency missing' >&2; exit 1; }
             grep -q '^Depends: .*xdg-utils' "$arg/DEBIAN/control" || { echo 'default document opener dependency missing' >&2; exit 1; }
             test -x "$arg/usr/bin/des-hands" || { echo 'hand control missing from package' >&2; exit 1; }
             test -s "$arg/usr/share/icons/DEs-UI/cursors/default" || { echo 'cursor theme missing from package' >&2; exit 1; }
