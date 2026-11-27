@@ -64,8 +64,8 @@ impl eframe::App for App {
         self.answer_control();
         self.clipboard.poll(self.launcher.open);
         self.companion.pump(ctx);
-        for message in self.companion.project_notices.drain(..) {
-            self.notices.post("Des", &message, false);
+        for (message, urgent) in self.companion.job_notices.drain(..) {
+            self.notices.post("Des", &message, urgent);
         }
         if std::mem::take(&mut self.companion.panel_requested) {self.toggle_companion(ctx);}
         let mut companion_requested = false;

@@ -49,7 +49,9 @@ class TerminalTests(unittest.TestCase):
         marker = self.home / 'runs'
         command = ['/usr/bin/python3', '-c',
                    'from pathlib import Path; p=Path("runs"); p.open("a").write("once\\n"); print("task output")']
-        self.play('run', topic='tests', argv=command)
+        result = self.play('run', topic='tests', argv=command)
+        self.assertIn('finished with exit status 0', result)
+        self.assertIn('task output', result)
         self.terminals = self.manager()
         duplicate = self.play('run', topic='tests', argv=command)
         self.assertIn('already recorded', duplicate)
@@ -68,7 +70,7 @@ class TerminalTests(unittest.TestCase):
             raise TerminalError('Synthetic lost reply')
 
         with patch.object(self.terminals, 'launch', side_effect=lost_reply):
-            self.assertIn('Queued', self.play('run', topic='one start', argv=['/usr/bin/true']))
+            self.assertIn('finished with exit status 0', self.play('run', topic='one start', argv=['/usr/bin/true']))
         self.wait('status', 'finished with exit status 0')
         self.assertEqual(len(applied), 1)
 
@@ -76,7 +78,7 @@ class TerminalTests(unittest.TestCase):
         command = ['/usr/bin/python3', '-c', 'print("got", input("Continue [y/n]? "), flush=True)']
         self.play('run', topic='review build', argv=command)
         self.wait('status', 'waiting for input')
-        self.assertTrue(any('needs terminal input' in notice for notice in self.terminals.notices()))
+        self.assertEqual([row['topic'] for row in self.terminals.attention()], ['review build'])
         original = subprocess.run
 
         def run(argv, **kwargs):
@@ -102,6 +104,59 @@ class TerminalTests(unittest.TestCase):
         with self.assertRaisesRegex(TerminalError, 'needs your input'):
             self.play('input', text='do not send')
         self.assertIn('waiting for input', self.play('status'))
+
+    def test_quick_command_output_does_not_include_previous_command(self):
+        self.play('run', argv=['/usr/bin/printf', 'first output\n'])
+        reply = self.play('run', argv=['/usr/bin/printf', 'second output\n'])
+        self.assertIn('finished with exit status 0', reply)
+        self.assertIn('second output', reply)
+        self.assertNotIn('first output', reply)
+
+    def test_coding_approval_notifies_desktop_and_voice_before_takeover(self):
+        class Voice:
+            def __init__(self, emit, transcript):
+                self.announcements = []
+                self.available = False
+
+            def start(self, *args, **kwargs):
+                pass
+
+            def stop(self, reason):
+                pass
+
+            def announce_terminal_attention(self, message):
+                if not self.available:
+                    return False
+                self.announcements.append(message)
+                return True
+
+        now = 5
+        events = []
+        service = Service(Store(self.home / 'state'), events.append, environment_key='fixture',
+                          voice_factory=Voice, clock=lambda: now)
+        self.addCleanup(service.close)
+        service.terminals = self.terminals
+        service.command({'type':'configure', 'enabled':True, 'desktop_enabled':True})
+        service.command({'type':'voice_start', 'id':12})
+        screen = 'Would you like to run the following command?\n1. Yes, proceed (y)\n2. No\n'
+        command = ['/usr/bin/python3', '-c', f'input({screen!r})']
+        self.assertIn('Queued', self.play('run', argv=command, topic='project tests'))
+        self.wait('status', 'Offer to open the live terminal')
+        service.pump()
+        notice = [event['text'] for event in events if event['type'] == 'terminal_attention']
+        self.assertEqual(len(notice), 1)
+        self.assertIn('project tests', notice[0])
+        self.assertIn('waiting for your approval', notice[0])
+        self.assertEqual(service.voice.announcements, [])
+        now += 1
+        service.voice.available = True
+        service.pump()
+        now += 1
+        service.pump()
+        self.assertEqual(len(service.voice.announcements), 1)
+        self.assertEqual(len([event for event in events if event['type'] == 'terminal_attention']), 1)
+        with self.assertRaisesRegex(TerminalError, 'needs your input'):
+            self.play('input', text='y')
 
     def test_installed_coding_tools_keep_independent_sessions(self):
         for name in ('codex', 'claude'):
@@ -181,7 +236,9 @@ class TerminalTests(unittest.TestCase):
         while not service.voice.outputs and time.monotonic() < deadline:
             service.pump()
             time.sleep(.05)
-        self.assertIn('Queued voice test', service.voice.outputs[0][1])
+        summary = service.voice.outputs[0][1]
+        self.assertIn('finished with exit status 0', summary)
+        self.assertIn('voice fixture', summary)
         service.command({'type':'voice_stop'})
         self.wait('output', 'voice fixture')
 
