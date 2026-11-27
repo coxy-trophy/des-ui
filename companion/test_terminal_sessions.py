@@ -282,4 +282,4 @@ class ToolTests(unittest.TestCase):
             {'type':'function_call', 'name':TOOL['name'], 'call_id':'fixture',
              'arguments':json.dumps(args('status'))}
         ]})
-        self.assertTrue(result['terminal'])
+        self.assertEqual(result['tool'], TOOL['name'])

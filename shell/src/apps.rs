@@ -321,6 +321,21 @@ pub fn launch(entry: &AppEntry) -> std::io::Result<()> {
         .split_first()
         .ok_or_else(|| std::io::Error::other("nothing to run"))?;
     let mut command = Command::new(program);
+    // Chromium exposes the rendered page to Linux accessibility clients when
+    // started with this flag. Respect any explicit accessibility override.
+    let executable = std::path::Path::new(program).file_name().and_then(|name| name.to_str());
+    if matches!(executable, Some("brave" | "brave-browser" | "brave-browser-stable"
+        | "chrome" | "google-chrome" | "google-chrome-stable" | "chromium"
+        | "chromium-browser" | "microsoft-edge" | "microsoft-edge-stable" | "vivaldi" | "vivaldi-stable"))
+        && !args.iter().any(|arg| arg.starts_with("--disable-renderer-accessibility"))
+    {
+        if std::env::var_os("ACCESSIBILITY_ENABLED").is_none() {
+            command.env("ACCESSIBILITY_ENABLED", "1");
+        }
+        if !args.iter().any(|arg| arg.starts_with("--force-renderer-accessibility")) {
+            command.arg("--force-renderer-accessibility");
+        }
+    }
     command.args(args).stdin(Stdio::null());
     // Qt 5 apps cannot follow the light/dark choice while running; they get the
     // matching style when they start.
