@@ -23,7 +23,7 @@ Asks the DEs-UI shell of this login session for one of these:
   reveal-file <JSON path>                select a file or folder in Files
   companion-terminal <session>           open a terminal owned by Des
   music toggle|next|prev                 control the music player
-  panel left|right|bottom                open or collapse a panel
+  panel left|right|bottom [open|collapse] set a panel state, or toggle it when omitted
   screenshot [screen|window|region]      take a screenshot
   screenshot-file [screen|window|region] take one and answer with its file, as JSON,
                                          once it is saved; the desktop portal uses it

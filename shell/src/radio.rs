@@ -477,6 +477,10 @@ pub struct Radio {
 }
 
 impl Radio {
+    pub fn private_controls_visible(&self) -> bool {
+        self.selected.is_some() || self.answer.is_some() || self.asking.lock().map_or(true, |ask| ask.is_some())
+    }
+
     pub fn new(ctx: egui::Context) -> Radio {
         Radio {
             wifi: Arc::default(),

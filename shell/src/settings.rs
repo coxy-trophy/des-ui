@@ -452,6 +452,10 @@ fn held(slot: &mut Option<(u8, Instant)>, reading: Option<u8>) -> Option<u8> {
 }
 
 impl Settings {
+    pub fn private_controls_visible(&self) -> bool {
+        self.open && (matches!(self.section, Section::Companion | Section::Users)
+            || self.radio.as_ref().is_some_and(Radio::private_controls_visible))
+    }
     /// Start once and poll from the shell's update, even while Settings is closed.
     /// The caller delivers these messages through the shared notification center.
     pub fn poll_devices(&mut self, ctx: &egui::Context, island: bool) -> Vec<String> {

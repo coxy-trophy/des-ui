@@ -337,6 +337,11 @@ pub struct Connect {
     no_spawn_service: bool,
 }
 impl Connect {
+    pub fn pairing_visible(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.devices.iter().any(|d|
+            matches!(d.pair_state.as_str(), "incoming" | "outgoing" | "accepting")))
+    }
+
     /// Drain results even when hidden, but only request state while the panel is visible.
     pub fn tick(&mut self, ctx: &egui::Context, visible: bool) {
         if let Some(pending) = &self.pending {

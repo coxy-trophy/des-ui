@@ -5,12 +5,17 @@ use crate::{
     sensors,
 };
 use des_common::ipc::{Command, DesktopState, Place, WORKSPACES};
+use des_common::Panel;
+use des_common::shortcuts::{Bindings, Chord, Definition, DEFINITIONS, companion_action};
 use eframe::egui;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_SHORTCUT: AtomicU64 = AtomicU64::new(1);
 
 const NO_WINDOW: &str = "No matching window is open.";
 const NO_DESKTOP: &str = "The desktop is unavailable.";
@@ -35,6 +40,10 @@ enum Kind {
     InspectDesktop,
     FindApps,
     SwitchWorkspace,
+    OpenPanel,
+    CollapsePanel,
+    ListShortcuts,
+    InvokeShortcut,
 }
 
 enum Step {
@@ -45,6 +54,9 @@ enum Step {
     Inspect,
     FindApps(String),
     Workspace(usize),
+    Panel(Panel, bool),
+    Shortcuts(String, usize),
+    Invoke(&'static Definition),
 }
 
 fn decode(value: &Value) -> Result<VecDeque<Step>, &'static str> {
@@ -73,6 +85,12 @@ fn decode(value: &Value) -> Result<VecDeque<Step>, &'static str> {
                 (Kind::SwitchWorkspace, None, Some(number)) if (1..=WORKSPACES).contains(&usize::from(number)) => {
                     Step::Workspace(usize::from(number) - 1)
                 }
+                (kind @ (Kind::OpenPanel | Kind::CollapsePanel), Some(name), None) => {
+                    Step::Panel(Panel::from_word(name).ok_or(bad)?, matches!(kind, Kind::OpenPanel))
+                }
+                (Kind::ListShortcuts, query, offset) => Step::Shortcuts(query.unwrap_or_default().to_owned(), usize::from(offset.unwrap_or(0))),
+                (Kind::InvokeShortcut, Some(id), None) => Step::Invoke(companion_action(id)
+                    .ok_or("That shortcut cannot be invoked here. Use list_shortcuts to see the available actions.")?),
                 (Kind::InspectDesktop, None, None) => Step::Inspect,
                 _ => return Err(bad),
             })
@@ -156,6 +174,8 @@ impl WindowCheck {
 }
 
 enum Wait {
+    Shortcut { ticket: u64, label: &'static str, deadline: Instant },
+    Panel { panel: Panel, open: bool, deadline: Instant },
     Workspace { index: usize, deadline: Instant },
     Open {
         name: String,
@@ -226,7 +246,7 @@ impl Task {
         let desktop = desktop.filter(|desktop| desktop.connected() && !desktop.locked);
         let advance = match desktop {
             Some(desktop) => match self.wait.take() {
-                Some(wait) => observe(wait, &desktop.state),
+                Some(wait) => observe(wait, &desktop.state, desktop.shortcut_result.take()),
                 None => {
                     let remaining = self.steps.len();
                     let step = self.steps.pop_front()?;
@@ -265,6 +285,21 @@ impl Task {
             Step::Open(name) => (name, Intent::Open),
             Step::Focus(name) => (name, Intent::Focus),
             Step::Move(name, screen) => (name, Intent::Move(screen)),
+            Step::Shortcuts(query, offset) => {
+                return Advance::Done(shortcuts(&crate::shortcuts::active(ctx), &query, offset));
+            }
+            Step::Invoke(action) => {
+                let ticket = NEXT_SHORTCUT.fetch_add(1, Ordering::Relaxed);
+                let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+                    return Advance::Failed("The desktop clock is unavailable.".into());
+                };
+                let expires = now.as_millis() as u64 + 1500;
+                desktop.shortcut_result = None;
+                if desktop.send(Command::CompanionShortcut { ticket, expires, id: action.id }).is_err() {
+                    return Advance::Failed(NO_DESKTOP.into());
+                }
+                return Advance::Wait(Wait::Shortcut { ticket, label: action.label, deadline: Instant::now() + WINDOW_TIMEOUT });
+            }
             Step::FindApps(query) => {
                 let entries = self.catalog.get_or_insert_with(apps::scan);
                 return Advance::Done(discover(entries, &query));
@@ -277,6 +312,13 @@ impl Task {
                     return Advance::Failed(NO_DESKTOP.into());
                 }
                 return Advance::Wait(Wait::Workspace { index, deadline: Instant::now() + WINDOW_TIMEOUT });
+            }
+            Step::Panel(panel, open) => {
+                // The compositor applies the requested state atomically, including repeated requests.
+                if desktop.send(Command::SetPanel(panel, open)).is_err() {
+                    return Advance::Failed(NO_DESKTOP.into());
+                }
+                return Advance::Wait(Wait::Panel { panel, open, deadline: Instant::now() + WINDOW_TIMEOUT });
             }
             Step::Inspect => return Advance::Done(inspect(&desktop.state)),
             Step::Volume(percent) => {
@@ -352,8 +394,26 @@ enum Intent {
     Move(usize),
 }
 
-fn observe(wait: Wait, state: &DesktopState) -> Advance {
+fn observe(wait: Wait, state: &DesktopState, shortcut_result: Option<(u64, bool)>) -> Advance {
     match &wait {
+        Wait::Shortcut { ticket, label, deadline } => {
+            if let Some((_, accepted)) = shortcut_result.filter(|(id, _)| id == ticket) {
+                return if accepted { Advance::Done(format!("Invoked {label}.")) }
+                    else { Advance::Failed(format!("The desktop declined {label} in its current state.")) };
+            }
+            if Instant::now() >= *deadline {
+                return Advance::Failed(format!("No acknowledgement for {label}. It may already have run."));
+            }
+        }
+        Wait::Panel { panel, open, deadline } => {
+            if state.panels.is_open(*panel) == *open {
+                let state = if *open { "open" } else { "collapsed" };
+                return Advance::Done(format!("The {} panel is {state}.", panel.word()));
+            }
+            if Instant::now() >= *deadline {
+                return Advance::Failed(format!("Could not confirm the state of the {} panel.", panel.word()));
+            }
+        }
         Wait::Workspace { index, deadline } => {
             if state.workspace == *index {
                 return Advance::Done(format!("Workspace {} is active.", index + 1));
@@ -404,6 +464,30 @@ fn observe(wait: Wait, state: &DesktopState) -> Advance {
     Advance::Wait(wait)
 }
 
+fn shortcuts(bindings: &Bindings, query: &str, offset: usize) -> String {
+    const PAGE: usize = 12;
+    let query = query.to_lowercase();
+    // The display order of modifiers can differ from the order used in speech.
+    let requested_chord = query.contains('+').then(|| Chord::parse(&query).ok()).flatten();
+    let matches: Vec<_> = DEFINITIONS.iter().filter_map(|definition| {
+        let binding = bindings.binding(definition.id);
+        let chord = if binding.is_empty() { "unbound" } else { &binding };
+        let available = if definition.companion_invokable() { "invokable" } else { "manual" };
+        let line = format!("{} | {} | {:?}/{} | {chord} | {available}",
+            definition.id, definition.label, definition.scope, definition.group);
+        let same_chord = requested_chord.as_ref().is_some_and(|wanted| Chord::parse(&binding).as_ref() == Ok(wanted));
+        (same_chord || line.to_lowercase().contains(&query)).then_some(line)
+    }).collect();
+    if matches.is_empty() { return "No matching shortcuts.".into(); }
+    if offset >= matches.len() { return format!("End of catalog ({} matching shortcuts).", matches.len()); }
+    let end = (offset + PAGE).min(matches.len());
+    let mut result = matches[offset..end].join("\n");
+    if end < matches.len() {
+        result.push_str(&format!("\nMore results: use offset {end} ({} matches).", matches.len()));
+    }
+    result
+}
+
 fn inspect(state: &DesktopState) -> String {
     let focused = state.focus.and_then(|index| state.apps.get(index));
     let safe_title = |title: &str| title.chars().filter(|c| !c.is_control()).take(100).collect::<String>();
@@ -426,7 +510,10 @@ fn inspect(state: &DesktopState) -> String {
     } else {
         apps.join(", ")
     };
-    format!("{displays}. Current workspace {}. Focused: {focus}. Open windows: {windows}", state.workspace + 1)
+    let panels = [Panel::Left, Panel::Right, Panel::Bottom].map(|panel| {
+        format!("{} {}", panel.word(), if state.panels.is_open(panel) { "open" } else { "collapsed" })
+    }).join(", ");
+    format!("{displays}. Current workspace {}. Focused: {focus}. Panels: {panels}. Open windows: {windows}", state.workspace + 1)
 }
 
 fn discover(entries: &[AppEntry], query: &str) -> String {
@@ -487,9 +574,61 @@ mod tests {
         assert!(decode(&action(WORKSPACES + 1)).is_err());
         assert!(matches!(decode(&action(2)).unwrap().front(), Some(Step::Workspace(1))));
         let wait = || Wait::Workspace { index: 1, deadline: Instant::now() + WINDOW_TIMEOUT };
-        assert!(matches!(observe(wait(), &DesktopState::default()), Advance::Wait(_)));
+        assert!(matches!(observe(wait(), &DesktopState::default(), None), Advance::Wait(_)));
         let switched = DesktopState {workspace: 1, ..Default::default()};
-        assert!(matches!(observe(wait(), &switched), Advance::Done(_)));
+        assert!(matches!(observe(wait(), &switched, None), Advance::Done(_)));
+    }
+
+    #[test]
+    fn panel_actions_validate_names_and_wait_for_the_observed_state() {
+        let action = |kind, app, value| json!([{"action":kind,"app":app,"value":value}]);
+        for panel in [Panel::Left, Panel::Right, Panel::Bottom] {
+            for (kind, open) in [("open_panel", true), ("collapse_panel", false)] {
+                let steps = decode(&action(kind, panel.word(), None::<u8>)).unwrap();
+                assert!(matches!(steps.front(), Some(Step::Panel(p, v)) if *p == panel && *v == open));
+                let mut desktop = DesktopState::default();
+                desktop.panels.set_open(panel, !open);
+                let wait = |deadline| Wait::Panel { panel, open, deadline };
+                assert!(matches!(observe(wait(Instant::now() + WINDOW_TIMEOUT), &desktop, None), Advance::Wait(_)));
+                assert!(matches!(observe(wait(Instant::now()), &desktop, None), Advance::Failed(_)));
+                desktop.panels.set_open(panel, open);
+                assert!(matches!(observe(wait(Instant::now()), &desktop, None), Advance::Done(_)));
+                assert!(inspect(&desktop).contains(&format!("{} {}", panel.word(), if open { "open" } else { "collapsed" })));
+            }
+        }
+        assert!(decode(&action("collapse_panel","all",None)).is_err());
+        assert!(decode(&action("open_panel","left",Some(1))).is_err());
+    }
+
+    #[test]
+    fn shortcut_catalog_uses_live_bindings_and_pages_matching_results() {
+        let mut bindings = Bindings::default();
+        bindings.set("desktop.displays", "Super+Shift+F8").unwrap();
+        bindings.set("desktop.help", "").unwrap();
+        let remap = shortcuts(&bindings, "super+shift+f8", 0);
+        assert!(remap.contains("desktop.displays") && remap.contains("invokable"));
+        assert!(shortcuts(&bindings, "desktop.help", 0).contains("unbound"));
+        assert!(shortcuts(&bindings, "Terminal", 0).contains("manual"));
+        let page = shortcuts(&bindings, "", 0);
+        assert!(page.contains("use offset 12"));
+        assert!(!shortcuts(&bindings, "", 12).contains("desktop.cycle |"));
+        assert!(shortcuts(&bindings, "impossible", 0).starts_with("No matching"));
+        let action = |id| json!([{"action":"invoke_shortcut","app":id,"value":null}]);
+        assert!(matches!(decode(&action("desktop.workspace_3")).unwrap().front(), Some(Step::Invoke(_))));
+        for id in ["shell.quit", "desktop.restart_shell", "desktop.companion_keep", "desktop.voice_companion", "desktop.unknown"] {
+            assert!(decode(&action(id)).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn shortcut_execution_waits_for_its_own_ack_and_does_not_retry_after_timeout() {
+        let state = DesktopState::default();
+        let wait = |deadline| Wait::Shortcut { ticket: 17, label: "Shortcut reference", deadline };
+        let later = Instant::now() + WINDOW_TIMEOUT;
+        assert!(matches!(observe(wait(later), &state, Some((16, true))), Advance::Wait(_)));
+        assert!(matches!(observe(wait(later), &state, Some((17, false))), Advance::Failed(_)));
+        assert!(matches!(observe(wait(later), &state, Some((17, true))), Advance::Done(_)));
+        assert!(matches!(observe(wait(Instant::now()), &state, None), Advance::Failed(_)));
     }
 
     #[test]

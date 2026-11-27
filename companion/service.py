@@ -7,6 +7,7 @@ Provider work runs off the command loop; only that loop mutates durable state.
 from collections import deque
 import agenda
 import workspace
+import visual_desktop
 import system_actions
 import app_view
 import document_text
@@ -31,7 +32,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from browser_actions import INSTRUCTIONS as BROWSER_INSTRUCTIONS, TOOL as BROWSER_TOOL, BrowserActions, BrowserError, call_arguments as browser_arguments
+from browser_actions import AccessibilityUnavailable, INSTRUCTIONS as BROWSER_INSTRUCTIONS, TOOL as BROWSER_TOOL, BrowserActions, BrowserError, call_arguments as browser_arguments
 from terminal_sessions import BATCH_TOOL, BATCH_INSTRUCTIONS, batch_arguments, PIPELINE_TOOL, PIPELINE_INSTRUCTIONS, pipeline_arguments
 from terminal_sessions import INSTRUCTIONS as TERMINAL_INSTRUCTIONS, TOOL as TERMINAL_TOOL, APPROVAL_REQUIRED, Terminals, TerminalError, call_arguments as terminal_arguments
 from filesystem import INSTRUCTIONS as FILE_INSTRUCTIONS, TOOL as FILE_TOOL, LocalFiles, FileError, call_arguments as file_arguments
@@ -41,6 +42,7 @@ from projects import INSTRUCTIONS as PROJECT_INSTRUCTIONS, TOOL as PROJECT_TOOL,
 # One catalog supplies the definitions and argument parsers for both transports.
 TOOLS = (
     (DESKTOP_TOOL, DESKTOP_INSTRUCTIONS, actions_from),
+    (visual_desktop.TOOL, visual_desktop.GUIDANCE, visual_desktop.arguments),
     (FILE_TOOL, FILE_INSTRUCTIONS, file_arguments),
     (TERMINAL_TOOL, TERMINAL_INSTRUCTIONS, terminal_arguments),
     (BATCH_TOOL, BATCH_INSTRUCTIONS, batch_arguments),
@@ -60,15 +62,17 @@ TOOLS = (
     (PROJECT_TOOL, PROJECT_INSTRUCTIONS, call_arguments),
 )
 TOOL_PARSERS = {tool['name']: parser for tool, _, parser in TOOLS}
-LOCAL_TOOL_LABELS = {DESKTOP_TOOL['name']:'Desktop', BATCH_TOOL['name']:'Background jobs',
-                     system_actions.TOOL['name']:'System', agenda.TOOL['name']:'Agenda',
+LOCAL_TOOL_LABELS = {visual_desktop.TOOL['name']:'Visual desktop control', DESKTOP_TOOL['name']:'Desktop', BATCH_TOOL['name']:'Background jobs',
+                     system_actions.TOOL['name']:'System', agenda.TOOL['name']:'Tasks and reminders',
                      PIPELINE_TOOL['name']:'Project pipeline',
                      workspace.CAPABILITIES['name']:'Capabilities', workspace.OVERVIEW['name']:'Workspace', workspace.ROUTINES['name']:'Routine',
-                     personal_apps.TOOL['name']:'Personal apps', spreadsheet_actions.TOOL['name']:'Spreadsheet',
-                     app_view.TOOL['name']:'App',
-                     recall.NOTES['name']:'Memory', document_text.TOOL['name']:'Document',
+                     personal_apps.TOOL['name']:'Mail and calendar', spreadsheet_actions.TOOL['name']:'Spreadsheet',
+                     app_view.TOOL['name']:'Native app controls',
+                     recall.NOTES['name']:'Memory', document_text.TOOL['name']:'PDF and image reading',
                      recall.TOOL['name']:'Memory', FILE_TOOL['name']:'File', TERMINAL_TOOL['name']:'Terminal',
                      BROWSER_TOOL['name']:'Browser', PROJECT_TOOL['name']:'Project'}
+READ_ONLY_OBSERVATIONS = {app_view.TOOL['name']: ('inspect', 'controls'),
+                          BROWSER_TOOL['name']: ('inspect', 'read', 'list_tabs')}
 TOOL_GUIDANCE = (
     'Understand the user’s goal from their words and the relevant conversation. '
     'Choose among the available tools by their descriptions and observed results. '
@@ -81,7 +85,7 @@ TOOL_GUIDANCE = (
 
 
 def available_tools(desktop, projects=False, journal=False):
-    return [entry for entry in TOOLS if (entry[0] is recall.TOOL and journal)
+    return [entry for entry in TOOLS if (journal and entry[0]['name'] in (recall.TOOL['name'], recall.NOTES['name']))
             or (desktop and (entry[0] is not PROJECT_TOOL or projects))]
 
 
@@ -92,7 +96,7 @@ class PublicError(ValueError):
 MAX_TEXT = 8000
 MAX_IMAGE_BYTES = 1_500_000
 MAX_LINE = 2_100_000
-MAX_LOCAL_STEPS = 8
+MAX_TOOL_SUMMARY = 3600
 DEFAULT_MODEL = 'gpt-5.6-luna'
 BASE_INSTRUCTIONS = (
     'You are Des, the AI companion in the DesOS System panel. Speak naturally with the user '
@@ -120,7 +124,7 @@ def limited_text(value, limit=MAX_TEXT, allow_empty=False):
 
 
 def tool_summary(text):
-    if len(text) <= 3600:
+    if len(text) <= MAX_TOOL_SUMMARY:
         return text
     return text[:1700] + '\n[Some results omitted. Ask for a narrower view.]\n' + text[-1800:]
 
@@ -173,7 +177,11 @@ class Store:
           CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
           CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, requests INTEGER, voice REAL);
         ''')
-        self.db.commit()
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            if 'origin' not in {row[1] for row in self.db.execute('PRAGMA table_info(memories)')}:
+                self.db.execute("ALTER TABLE memories ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'")
+        self.memory_revision = 0
 
     def message(self, role, text, preserve_spacing=False):
         if role not in ('user', 'assistant'):
@@ -239,15 +247,18 @@ class Store:
             self.db.execute('DELETE FROM identities')
             self.db.execute("DELETE FROM settings WHERE key='_personality_preference'")
 
-    def remember(self, text):
+    def remember(self, text, *, origin='manual'):
         text = limited_text(text, 1000)
         if len(self.memories()) >= 128 or sum(len(m['text']) for m in self.memories())+len(text)>32000:
             raise PublicError('Memory is full. Forget an entry before adding another.')
         with self.db:
-            self.db.execute('INSERT INTO memories(text) VALUES (?)', (text,))
+            self.db.execute('INSERT INTO memories(text,origin) VALUES (?,?)', (text,origin))
+        if origin == 'manual':
+            self.memory_revision += 1
 
     def memories(self):
-        return [{'id':i,'text':t} for i,t in self.db.execute('SELECT id,text FROM memories ORDER BY id')]
+        return [dict(id=i, text=t, **({'origin':source} if source != 'manual' else {}))
+                for i,t,source in self.db.execute('SELECT id,text,origin FROM memories ORDER BY id')]
 
     def edit_memory(self, identifier, text):
         text = limited_text(text, 1000)
@@ -260,15 +271,18 @@ class Store:
             total = sum(len(memory['text']) for memory in self.memories()) - len(row[0]) + len(text)
             if total > 32000:
                 raise PublicError('Memory is full. Shorten this entry before saving.')
-            self.db.execute('UPDATE memories SET text=? WHERE id=?', (text, identifier))
+            self.db.execute("UPDATE memories SET text=?,origin='manual' WHERE id=?", (text, identifier))
+        self.memory_revision += 1
 
     def forget(self, identifier):
         with self.db:
             self.db.execute('DELETE FROM memories WHERE id=?', (int(identifier),))
+        self.memory_revision += 1
 
     def clear(self):
         with self.db:
             self.db.execute('DELETE FROM messages')
+        self.memory_revision += 1
 
     def settings(self):
         return {k:json.loads(v) for k,v in self.db.execute('SELECT key,value FROM settings')}
@@ -356,8 +370,18 @@ class Responses:
         return value
 
     def request(self, key, model, instructions, context, **options):
-        body = json.dumps(self.body(model, instructions, context, **options)).encode()
-        request = urllib.request.Request('https://api.openai.com/v1/responses', data=body,
+        body = self.body(model, instructions, context, **options)
+        return self.extract(self.post(key, body))
+
+    def memory_candidates(self, key, model, text):
+        return recall.extract_quotes(self.post(key, recall.extraction_body(model, text)))
+
+    def memory_mode(self, key, model, utterance):
+        result = recall.classifier_object(self.post(key, recall.mode_body(model, utterance)))
+        return result['mode'] if set(result) == {'mode'} and result['mode'] in ('on','off') else 'unclear'
+
+    def post(self, key, body):
+        request = urllib.request.Request('https://api.openai.com/v1/responses', data=json.dumps(body).encode(),
             headers={'Authorization':'Bearer '+key, 'Content-Type':'application/json'})
         try:
             # No redirects: never forward a credential to an unexpected endpoint.
@@ -369,7 +393,7 @@ class Responses:
                 data = response.read(1024*1024+1)
                 if len(data)>1024*1024:
                     raise PublicError('The provider response exceeded the size limit.')
-                return self.extract(json.loads(data))
+                return json.loads(data)
         except urllib.error.HTTPError as error:
             # Read only a bounded body; recognize fixed codes, never echo payloads.
             known_codes = {'insufficient_quota', 'rate_limit_exceeded', 'model_not_found'}
@@ -441,6 +465,7 @@ class Service:
         self.spoken_updates_enabled = True
         self.voice_user_request = None
         self.voice_journal_allowed = False
+        self.voice_tools = ()
         self.project_poll_at = float('-inf')
         self.terminal_alerted = set()
         self.terminal_announced = set()
@@ -448,14 +473,27 @@ class Service:
         self.clock = clock
         self.environment_key = environment_key if environment_key is not None else os.environ.get('OPENAI_API_KEY','')
         self.key = self.environment_key
-        self.config = {'enabled':False, 'social':False, 'desktop_enabled':False, 'wake_enabled':False, 'model':DEFAULT_MODEL,
+        self.config = {'enabled':False, 'social':False, 'desktop_enabled':False, 'visual_enabled':False, 'wake_enabled':False, 'model':DEFAULT_MODEL,
                        'daily_requests':100}
-        self.config.update({k:v for k,v in store.settings().items() if k in self.config})
+        saved = store.settings()
+        if 'auto_memory' not in saved:
+            saved['auto_memory'] = recall.legacy_opt_in(store.memories())
+            store.save_settings({'auto_memory':saved['auto_memory']})
+        self.config['auto_memory'] = saved['auto_memory'] is True
+        self.config.update({k:v for k,v in saved.items() if k in self.config and k != 'auto_memory'})
+        self.memory_jobs = deque(maxlen=8)
+        self.memory_working = False
+        self.memory_status = ''
+        self.mode_working = False
+        self.mode_checked_turn = None
+        self.mode_version = 0
+
         self.generation = 0
         self.worker_running = False
         self.busy = False
         self.desktop_task = None
         self.local_pending = None
+        self.visual_view = None
         self.browser_input_wait = None
         self.desktop_serial = 0
         self.voice_client_id = None
@@ -476,6 +514,7 @@ class Service:
         self.voice_generation = 0
         self.voice_transcripts = deque(maxlen=200)
         self.voice_message = None
+        self.voice_turn_heard = False
         self.closed = False
         self.remember_key = bool(store.settings().get('remember_key', True))
         self.credential_generation = 0
@@ -503,7 +542,7 @@ class Service:
                    'voice_active':self.voice_active,
                    'wake_state':self.wake_state,
                    'credential_status':self.credential_status, 'credential_loading':self.credential_loading,
-                   'remember_key':self.remember_key,
+                   'remember_key':self.remember_key, 'auto_memory_status':self.memory_status,
                    'messages':self.store.messages(), 'identity':self.store.get_identity(),
                    'identities':self.store.identities(), 'memories':self.store.memories(),
                    'used_requests':self.store.request_count(), 'projects':self.projects.list_projects(),
@@ -517,8 +556,18 @@ class Service:
     def instructions(self, desktop=False, projects=False, *, query=None, journal=False):
         tools = available_tools(desktop, projects, journal)
         guidance = [BASE_INSTRUCTIONS]
+        if self.config['auto_memory']:
+            guidance.append('Automatic memory is on. Eligible ordinary personal facts from the user’s own Chat and voice turns can be saved after the turn. User-approved and automatic notes can be corrected or forgotten in Settings. Never promise every detail was saved. Check recall for a specific fact.')
+        else:
+            guidance.append('Automatic memory is off. Only save a memory when the user explicitly requests it.')
         if tools:
-            guidance.extend([TOOL_GUIDANCE, *(instructions for _, instructions, _ in tools)])
+            catalog = workspace.catalog(tools, LOCAL_TOOL_LABELS)
+            areas = ', '.join(dict.fromkeys(entry['area'] for entry in catalog.values()))
+            guidance.extend([f'Capabilities available in this conversation: {areas}.', TOOL_GUIDANCE,
+                             *(instructions for _, instructions, _ in tools)])
+        if desktop:
+            guidance.append('On-demand picture sharing for visual_desktop is ' + ('enabled.' if self.config['visual_enabled']
+                            else 'off. Named desktop and native controls are still available.'))
         if not desktop:
             guidance.append('Desktop actions are unavailable in this turn.')
         guidance.append('Local time: ' + datetime.datetime.now().astimezone().isoformat(timespec='minutes'))
@@ -531,7 +580,9 @@ class Service:
         identity = self.store.get_identity()
         if identity and identity != preference:
             sources.append(('Conversational identity', [identity[:1200]], 1500))
-        sources.append(('User-approved memories', self.store.context_memories(query), 2200))
+        memory_label = ('Saved memories' if any('origin' in note for note in self.store.memories())
+                        else 'User-approved memories')
+        sources.append((memory_label, self.store.context_memories(query), 2200))
         if query:
             sources.append(('Relevant earlier discussion', self.store.recall(query, include_recent=False), 2000))
         if desktop:
@@ -581,7 +632,8 @@ class Service:
         self.store.charge_request()
         turn = dict(generation=self.generation, request_id=uuid.uuid4().hex,
                     proactive=proactive, client_id=client_id if desktop else None,
-                    user_text=text if desktop else None, context=context, file_items=[], file_call_ids=set(),
+                    user_text=text if desktop or journal else None, context=context, file_items=[], file_call_ids=set(),
+                    memory_revision=self.store.memory_revision if journal and self.config['auto_memory'] else None,
                     file_summary=None, key=self.key, model=self.config['model'],
                     instructions=instructions, projects=project_access, journal=journal)
         self.request_response(turn)
@@ -634,16 +686,20 @@ class Service:
         if self.voice_factory is None:
             from voice import LiveVoice
             factory = LiveVoice
+            transport_options = {'transcript_audio':True}
         else:
             factory = self.voice_factory
+            transport_options = {}
         self.voice_generation += 1
         generation = self.voice_generation
         self.voice = factory(lambda e:self.enqueue_voice(generation,'voice',e),
-                             lambda role,text:self.enqueue_voice(generation,'transcript',(role,text)))
+                             lambda role,text,heard=False:self.enqueue_voice(generation,'transcript',(role,text,heard)),
+                             **transport_options)
         self.voice_active = True
         self.voice_client_id = client_id if self.config['desktop_enabled'] and type(client_id) is int else None
         self.voice_transcripts = deque(maxlen=200)
         self.voice_message = None
+        self.voice_turn_heard = False
         self.voice_user_request = None
         self.terminal_announced.clear()
         self.spoken_updates.clear()
@@ -652,8 +708,9 @@ class Service:
             project_access = desktop and bool(self.projects.list_projects())
             journal = type(client_id) is int
             self.voice_journal_allowed = journal
+            self.voice_tools = available_tools(desktop, project_access, journal)
             options = {'desktop': lambda call: self.enqueue_voice(generation, 'desktop_call', call),
-                       'tools': [tool for tool, _, _ in available_tools(desktop, project_access, journal)]} if (desktop or journal) else {}
+                       'tools': [tool for tool, _, _ in self.voice_tools]} if (desktop or journal) else {}
             instructions = self.instructions(desktop, project_access, journal=journal)
             if wake_audio is not None:
                 options['wake_audio'] = wake_audio
@@ -666,8 +723,17 @@ class Service:
             raise PublicError('Voice could not start. Check PipeWire and python3-websocket installation.') from None
         self.snapshot()
 
+    def finish_spoken_memory(self):
+        if self.voice_journal_allowed and self.voice_turn_heard and self.voice_transcripts:
+            role, text = self.voice_transcripts[-1]
+            if role == 'user' and text.rstrip().endswith(('.', '!')):
+                self.queue_memory(text, 'voice')
+
     def stop_voice(self, reason):
+        if reason == 'stopped':
+            self.finish_spoken_memory()
         self.voice_journal_allowed = False
+        self.voice_tools = ()
         self.voice_client_id = None
         if any(pending is not None and pending['source'] == 'voice'
                for pending in (self.desktop_task, self.local_pending)):
@@ -677,6 +743,7 @@ class Service:
 
     def finish_voice(self):
         self.voice_journal_allowed = False
+        self.voice_tools = ()
         self.spoken_updates.clear()
         self.voice_client_id = None
         if any(pending is not None and pending['source'] == 'voice'
@@ -757,6 +824,7 @@ class Service:
         self.snapshot()
 
     def cancel_desktop(self):
+        self.visual_view = None
         self.browser_input_wait = None
         if self.local_pending is not None:
             self.local_pending['cancel'].set()
@@ -806,7 +874,7 @@ class Service:
             elif kind == 'configure':
                 values = dict(self.config)
                 old_key = self.key
-                for name in ('enabled','social','desktop_enabled','wake_enabled'):
+                for name in ('enabled','social','desktop_enabled','wake_enabled','auto_memory','visual_enabled'):
                     if name in command:
                         if not isinstance(command[name],bool):
                             raise PublicError('Expected an on/off setting.')
@@ -830,9 +898,17 @@ class Service:
                     self.key = key or self.environment_key
                     self.credential_generation += 1
                     self.credential_loading = False
+                if 'auto_memory' in command:
+                    self.mode_version += 1
+                if values['auto_memory'] != self.config['auto_memory']:
+                    self.set_auto_memory(values['auto_memory'])
                 if values != self.config or self.key != old_key:
                     if values['wake_enabled'] != self.config['wake_enabled']:
                         self.wake_fault = False
+                    if not values['enabled'] or old_key != self.key:
+                        self.memory_jobs.clear()
+                        self.store.memory_revision += 1
+                        self.memory_status = ''
                     self.cancel(discard_voice=True)
                     self.config = values
                     self.store.save_settings(values)
@@ -841,6 +917,8 @@ class Service:
                     self.store.save_settings({'remember_key':self.remember_key})
                     self.credentials(('save' if self.key else 'load') if self.remember_key else 'remove', self.key)
             elif kind == 'remove_saved_key':
+                self.store.memory_revision += 1
+                self.memory_jobs.clear()
                 self.cancel(discard_voice=True)
                 self.key = self.environment_key
                 self.remember_key = False
@@ -866,6 +944,8 @@ class Service:
             elif kind == 'project_authorized':
                 self.authorize_local(command.get('task'), command.get('allowed') is True)
                 return
+            elif kind == 'visual_result':
+                self.visual_result(command)
             elif kind == 'browser_input_result':
                 if self.browser_input_wait and command.get('ticket') == self.browser_input_wait[0]:
                     _, response = self.browser_input_wait
@@ -903,6 +983,7 @@ class Service:
                 except (ValueError, queue.Full):
                     raise PublicError('Voice is not ready for another screen. Try again shortly.') from None
                 self.voice_journal_allowed = False
+                self.voice_tools = ()
                 self.emit({'type':'voice_screen_queued'})
             elif kind == 'wake_gate':
                 self.wake_allowed = command.get('allowed') is True
@@ -972,8 +1053,9 @@ class Service:
                                   cancel=threading.Event(), deadline=self.clock() + 5)
         self.busy = True
         self.emit(dict(type='project_request', task=self.desktop_serial, client_id=client_id,
-                       source=source, followup=followup,
-                       browser_input=tool == BROWSER_TOOL['name'] and request['action'] == 'fill'))
+                       source=source, followup=followup, visual=tool == visual_desktop.TOOL['name'],
+                       browser_input=(tool == BROWSER_TOOL['name'] and request['action'] == 'fill'
+                                      or tool == app_view.TOOL['name'] and request.get('action') in ('draft','append'))))
         return True
 
     def authorize_local(self, task, allowed):
@@ -988,6 +1070,24 @@ class Service:
             self.finish_local(task, self.project_result(pending['request'], pending['user_text']), True)
             return
         pending['deadline'] = None
+        if pending['tool'] == visual_desktop.TOOL['name']:
+            if pending['source'] == 'voice' and (not pending['request_id'] or pending['request_id'] != self.voice_user_request):
+                self.finish_local(task, 'The spoken request changed. Ask for the intended visual action again.', False)
+                return
+            if not self.config['visual_enabled']:
+                self.finish_local(task, 'Visual control needs Share screen for visual control in Companion Settings.', False)
+                return
+            previous, self.visual_view = self.visual_view, None
+            observe = pending['request']['action'] == 'observe'
+            if not observe and (not previous or previous[0] != pending['request_id'] or self.clock() >= previous[2]):
+                self.finish_local(task, 'Observe the intended display again before using a gesture.', True)
+                return
+            ticket = int(uuid.uuid4().hex[:15], 16)
+            pending['visual_ticket'] = ticket
+            pending['visual_until'] = self.clock() + 6
+            self.emit(dict(type='visual_request', task=task, ticket=ticket, source=pending['source'],
+                           client_id=pending['client_id'], view=None if observe else previous[1], **pending['request']))
+            return
         if pending['tool'] == PROJECT_TOOL['name']:
             try:
                 summary = self.projects.dispatch(pending['request'], pending['user_text'])
@@ -1000,11 +1100,16 @@ class Service:
                 if pending['tool'] == agenda.TOOL['name']:
                     result = self.agenda.dispatch(pending['request'], pending['request_id'])
                 elif pending['tool'] == recall.NOTES['name']:
-                    result = recall.change_note(self.store, pending['request'], pending['user_text'])
+                    if pending['request']['action'] in ('automatic_on','automatic_off'):
+                        raise recall.NoteError('Change automatic memory in a direct conversation or Companion Settings.')
+                    result = self.journal_result(recall.NOTES['name'], pending['request'], pending['user_text'])
                 elif pending['tool'] == workspace.ROUTINES['name']:
                     result = self.routines.dispatch(pending['request'])
                 else:
-                    result = self.capabilities()
+                    turn = pending['turn']
+                    offered = (available_tools(True, turn['projects'], turn['journal']) if turn is not None
+                               else self.voice_tools)
+                    result = self.capabilities(tools=offered, offset=pending['request']['offset'])
             except (agenda.AgendaError, workspace.RoutineError, recall.NoteError, PublicError) as error:
                 self.finish_local(task, str(error), False)
             except sqlite3.Error:
@@ -1027,7 +1132,10 @@ class Service:
                 elif pending['tool'] == system_actions.TOOL['name']:
                     summary = self.system.dispatch(pending['request'], pending['cancel'], request_id=pending['request_id'])
                 elif pending['tool'] == app_view.TOOL['name']:
-                    summary = self.app_view.dispatch(pending['request'], pending['cancel'])
+                    summary = self.app_view.dispatch(
+                        pending['request'], pending['cancel'], request_id=pending['request_id'],
+                        native_input=lambda phase, page, text: self.browser_input(pending, phase, page, text),
+                    )
                 elif pending['tool'] == document_text.TOOL['name']:
                     summary = document_text.dispatch(self.files, pending['request'], pending['cancel'])
                 elif pending['tool'] == personal_apps.TOOL['name']:
@@ -1046,6 +1154,8 @@ class Service:
                 else:
                     raise ValueError('Unknown executor')
                 success = True
+            except AccessibilityUnavailable as error:
+                summary, success = error, False
             except (FileError, TerminalError, BrowserError, app_view.AppViewError, system_actions.SystemActionError, personal_apps.PersonalAppError) as error:
                 summary, success = str(error), False
             except (OSError, ValueError, RuntimeError, OverflowError, sqlite3.Error) as error:
@@ -1073,11 +1183,48 @@ class Service:
                 pass
         return False
 
-    def finish_local(self, task, summary, success):
+    def visual_result(self, command):
+        pending = self.local_pending
+        if (not pending or pending['tool'] != visual_desktop.TOOL['name'] or 'visual_ticket' not in pending
+                or type(command.get('ticket')) is not int or command['ticket'] != pending['visual_ticket']):
+            return
+        task = pending['task']
+        if (not self.config['visual_enabled'] or not self.config['desktop_enabled']
+                or self.clock() >= pending['visual_until']
+                or pending['source'] == 'voice' and pending['request_id'] != self.voice_user_request):
+            self.finish_local(task, 'The visual request ended. Observe the desktop again.', False)
+            return
+        if command.get('accepted') is not True:
+            self.finish_local(task, 'Des could not confirm that visual request. Observe the desktop to check the outcome before deciding whether any action is still needed.', True)
+            return
+        if pending['request']['action'] != 'observe':
+            self.finish_local(task, 'Gesture delivered. Inspect the resulting desktop before reporting the outcome.', True)
+            return
+        image = command.get('image')
+        try:
+            validate_image(image)
+        except PublicError:
+            self.finish_local(task, 'The desktop picture was unavailable.', False)
+            return
+        self.visual_view = (pending['request_id'], command['ticket'], self.clock() + 45)
+        self.finish_local(task, 'Current display observed. Coordinates run from 0 to 1000 on each axis. Solid dark regions may cover a protected terminal.', True, image=image)
+
+    def finish_local(self, task, summary, success, *, image=None):
         pending = self.local_pending
         if pending is None or pending['task'] != task:
             return
-        summary = tool_summary(summary)
+        # Only a missing interface on a read-only observation can continue a failed
+        # tool call. A change may already have taken effect even if readback failed.
+        unavailable = (isinstance(summary, AccessibilityUnavailable)
+                       and pending['request'].get('action') in READ_ONLY_OBSERVATIONS.get(pending['tool'], ())
+                       and self.config['desktop_enabled'] and not pending['cancel'].is_set()
+                       and pending['request_id'] is not None
+                       and (pending['source'] != 'voice' or pending['request_id'] == self.voice_user_request))
+        summary = tool_summary(str(summary))
+        if unavailable:
+            summary += ' Verify the intended target and use an applicable named shortcut'
+            summary += ' or an authorized visual observation.' if self.config['visual_enabled'] else '.'
+        result_status = {'status':'observation_unavailable'} if unavailable else {}
         self.local_pending = None
         self.browser_input_wait = None
         self.busy = False
@@ -1085,15 +1232,20 @@ class Service:
         if pending['source'] == 'voice':
             try:
                 if pending['followup']:
-                    self.voice.desktop_result(pending['call_id'], summary, followup=success)
+                    self.voice.desktop_result(pending['call_id'], summary, followup=success or unavailable,
+                                              **result_status, **({'image':image} if image else {}))
                 else:
                     self.voice.desktop_result(pending['call_id'], summary)
                     self.emit({'type':'desktop_voice_result','summary':summary})
             except (ValueError, queue.Full):
                 self.store.message('assistant', summary)
-        elif turn is not None and success:
+        elif turn is not None and (success or unavailable):
             turn['file_items'].append({'type': 'function_call_output', 'call_id': pending['call_id'],
-                                       'output': json.dumps({'summary': summary}, ensure_ascii=False)})
+                                       'output': json.dumps({'summary': summary, **result_status}, ensure_ascii=False)})
+            if image:
+                turn['file_items'] = [item for item in turn['file_items'] if not (item.get('role') == 'user'
+                                     and any(c.get('type') == 'input_image' for c in item.get('content', []) if isinstance(c, dict)))]
+                turn['file_items'].append(visual_desktop.image_item(image))
             turn['file_summary'] = summary
             self.request_response(turn)
         else:
@@ -1111,17 +1263,23 @@ class Service:
         except (ValueError, TypeError, OSError, sqlite3.Error):
             return 'Des could not access that project file or background job.'
 
-    def capabilities(self):
-        programs = ('codex', 'claude', 'tmux', 'pdftotext', 'tesseract', 'wpctl', 'nmcli', 'powerprofilesctl')
-        found = {name: bool(shutil.which(name) or
-                            (name in ('codex','claude') and shutil.which(name, path=str(Path.home()/'.local/bin'))))
-                 for name in programs}
-        tools = available_tools(True, bool(self.projects.list_projects()))
-        return json.dumps({'offered_tools':[tool['name'] for tool, _, _ in tools],
-                           'installed_programs':found,
-                           'account':'signed-in Linux user',
-                           'administration':'Native authorization for installed system services and time zone changes.',
-                           'coding_sign_in':'Checked by the coding program when used.'})
+    def capabilities(self, *, tools=None, offset=0):
+        # Use the resolution policy of the corresponding executor. Discovering a
+        # similarly named executable elsewhere on PATH would overstate its availability.
+        helpers = {'pdftotext': document_text.PDFTOTEXT, 'tesseract': document_text.TESSERACT,
+                   'prlimit': document_text.PRLIMIT,
+                   **{name: '/usr/bin/' + name for name in ('wpctl', 'nmcli', 'powerprofilesctl')}}
+        found = {name: bool(shutil.which(path)) for name, path in helpers.items()}
+        found['tmux'] = bool(shutil.which('tmux'))
+        for name in ('codex', 'claude'):
+            found[name] = bool(shutil.which(name) or shutil.which(name, path=str(Path.home()/'.local/bin')))
+        if tools is None:
+            tools = available_tools(True, bool(self.projects.list_projects()))
+        return workspace.capability_page(workspace.catalog(tools, LOCAL_TOOL_LABELS),
+            {'installed_programs': found, 'visual_screen_sharing': self.config['visual_enabled'],
+             'account': 'signed-in Linux user',
+             'administration': 'Native authorization for installed system services and time zone changes.',
+             'coding_sign_in': 'Checked by the coding program when used.'}, offset, MAX_TOOL_SUMMARY)
 
     def work_overview(self, project_jobs, tasks):
         terminals = self.terminals.describe(include_lost=True)
@@ -1133,6 +1291,152 @@ class Service:
                  for job in terminals]
         items.extend(f"Project · {job['topic']} ({job['project']}) · {job['state']}" for job in project_jobs)
         return '\n'.join([*(items or ['No recent jobs.']), 'Personal agenda:', tasks])[:10000]
+
+    def set_auto_memory(self, enabled):
+        if self.config['auto_memory'] != enabled:
+            self.store.save_settings({'auto_memory':enabled})
+            self.config['auto_memory'] = enabled
+            self.memory_jobs.clear()
+            self.store.memory_revision += 1
+            self.memory_status = ''
+
+    def journal_result(self, name, request, utterance, checked_mode=None):
+        if name == recall.TOOL['name']:
+            records = self.store.recall(request['query'])
+            return json.dumps(records, ensure_ascii=False) if records else 'No matching conversation or saved memory was found.'
+        if request['action'] in ('automatic_on', 'automatic_off'):
+            enabled = request['action'] == 'automatic_on'
+            if (not utterance or request['text'].strip().casefold() != utterance.strip().casefold()
+                    or not recall.direct_mode_text(utterance)
+                    or not (recall.mode_requested(utterance, enabled) or checked_mode == ('on' if enabled else 'off'))):
+                raise recall.NoteError('Ask to turn automatic memory on or off, or use the switch in Companion Settings.')
+            self.mode_version += 1
+            self.set_auto_memory(enabled)
+            return 'Automatic memory is on.' if enabled else 'Automatic memory is off. Existing notes are still available.'
+        return recall.change_note(self.store, request, utterance)
+
+    def answer_journal(self, name, request, utterance, call_id, turn=None):
+        mode = name == recall.NOTES['name'] and request['action'] in ('automatic_on','automatic_off')
+        if mode and turn is None and not self.voice_turn_heard:
+            self.reply_journal('Ask Des directly to change automatic memory.', call_id, turn)
+            return
+        fresh = turn['request_id'] if turn else self.voice_user_request
+        if (mode and fresh and recall.direct_mode_text(utterance) and request['text'].strip().casefold() == utterance.strip().casefold()
+                and not any(recall.mode_requested(utterance, choice) for choice in (True, False))
+                and not self.mode_working and self.mode_checked_turn != fresh
+                and (not turn or self.store.request_count() < self.config['daily_requests'])):
+            # Ask a second, independent reader only when the conversation model selects this setting
+            # and the phrasing is unfamiliar. The proposed answer, history, and tools stay out.
+            self.mode_working = True
+            self.mode_checked_turn = fresh
+            if turn:
+                self.busy = True
+                self.store.charge_request()
+            version = self.mode_version
+            generation = self.generation if turn else self.voice_generation
+            key, model = self.key, self.config['model']
+            def check():
+                try:
+                    choice = self.provider.memory_mode(key, model, utterance)
+                except Exception:
+                    choice = 'unclear'
+                self.results.put(('memory_mode', (generation, version, turn, fresh, name, request, utterance, call_id, choice)))
+            threading.Thread(target=check, daemon=True, name='companion-memory-setting').start()
+        else:
+            self.complete_journal(name, request, utterance, call_id, turn)
+
+    def finish_memory_mode(self, generation, version, turn, fresh, name, request, utterance, call_id, choice):
+        self.mode_working = False
+        if self.closed or (turn and self.generation != generation) or (not turn and (
+                not self.voice_active or self.voice_generation != generation or not self.voice_journal_allowed)):
+            return
+        if turn:
+            self.busy = False
+        current_words = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None) if not turn else None
+        if self.mode_version != version or (not turn and (self.voice_user_request != fresh
+                or not self.voice_turn_heard or current_words != utterance)):
+            self.reply_journal('That memory setting request is no longer current.', call_id, turn)
+        else:
+            self.complete_journal(name, request, utterance, call_id, turn, choice)
+
+    def complete_journal(self, name, request, utterance, call_id, turn, choice=None):
+        try:
+            summary = self.journal_result(name, request, utterance, choice)
+        except (PublicError, recall.NoteError) as error:
+            summary = str(error)
+        except sqlite3.Error:
+            summary = 'The journal is unavailable.'
+        self.reply_journal(summary, call_id, turn)
+
+    def reply_journal(self, summary, call_id, turn):
+        if turn:
+            turn['file_items'].append({'type':'function_call_output','call_id':call_id,
+                                       'output':json.dumps({'summary':summary}, ensure_ascii=False)})
+            self.request_response(turn)
+        else:
+            try:
+                self.voice.desktop_result(call_id, summary, followup=True)
+            except (ValueError, queue.Full):
+                pass
+            self.snapshot()
+
+    def queue_memory(self, text, origin):
+        if (self.config['enabled'] and self.config['auto_memory'] and self.key
+                and recall.eligible_turn(text)):
+            if len(self.memory_jobs) == self.memory_jobs.maxlen:
+                self.memory_status = 'Automatic memory was busy and skipped a turn.'
+                return
+            self.memory_jobs.append((self.store.memory_revision, origin, text))
+            self.start_memory_job()
+
+    def start_memory_job(self):
+        if self.memory_working or self.closed or not self.config['auto_memory']:
+            return
+        while self.memory_jobs:
+            revision, origin, text = self.memory_jobs.popleft()
+            if revision != self.store.memory_revision:
+                continue
+            if origin == 'chat' and self.store.request_count() >= self.config['daily_requests']:
+                self.memory_status = 'Automatic memory skipped a Chat check at your daily text limit.'
+                continue
+            break
+        else:
+            return
+        self.memory_working = True
+        if origin == 'chat':
+            self.store.charge_request()
+        key, model = self.key, self.config['model']
+        def work():
+            try:
+                quotes = self.provider.memory_candidates(key, model, text)
+            except Exception:
+                quotes = None
+            self.results.put(('automatic_memory', (revision, origin, text, quotes)))
+        threading.Thread(target=work, daemon=True, name='companion-memory').start()
+
+    def finish_memory_job(self, revision, origin, text, quotes):
+        self.memory_working = False
+        if (not self.closed and self.config['enabled'] and self.config['auto_memory']
+                and revision == self.store.memory_revision):
+            status = '' if quotes is not None else 'The most recent memory check was unavailable.'
+            previous = self.memory_status
+            saved = False
+            try:
+                known = {note['text'].casefold().rstrip('.!') for note in self.store.memories()}
+                for quote in recall.grounded_quotes(text, quotes):
+                    key = quote.casefold().rstrip('.!')
+                    if key not in known:
+                        self.store.remember(quote, origin=origin)
+                        known.add(key)
+                        saved = True
+            except PublicError as error:
+                status = str(error)
+            except sqlite3.Error:
+                status = 'The most recent memory could not be saved.'
+            self.memory_status = status
+            if saved or previous != status:
+                self.snapshot()
+        self.start_memory_job()
 
     def notify_terminal_attention(self):
         if not (self.config['enabled'] and self.config['desktop_enabled']):
@@ -1181,6 +1485,8 @@ class Service:
                         self.snapshot()
             except (OSError, sqlite3.Error):
                 pass
+        if self.local_pending and self.clock() >= self.local_pending.get('visual_until', float('inf')):
+            self.finish_local(self.local_pending['task'], 'The visual request timed out. Inspect the desktop again.', False)
         if (self.local_pending is not None and self.local_pending['deadline'] is not None
                 and self.clock() >= self.local_pending['deadline']):
             self.authorize_local(self.local_pending['task'], False)
@@ -1198,7 +1504,11 @@ class Service:
                 kind,value = self.results.get_nowait()
             except queue.Empty:
                 break
-            if kind == 'wake':
+            if kind == 'automatic_memory':
+                self.finish_memory_job(*value)
+            elif kind == 'memory_mode':
+                self.finish_memory_mode(*value)
+            elif kind == 'wake':
                 self.on_wake(*value)
             elif kind == 'credential':
                 generation,operation,key,status = value
@@ -1226,6 +1536,12 @@ class Service:
                     continue
                 proactive, client_id, user_text = turn['proactive'], turn['client_id'], turn['user_text']
                 self.busy = False
+                # Let a request about memory itself have priority over implicit extraction of these words.
+                # Only the first response for a turn can start a background save.
+                revision = turn.pop('memory_revision', None)
+                if (revision == self.store.memory_revision and not error
+                        and not (isinstance(result, dict) and result.get('tool') in (recall.NOTES['name'], recall.TOOL['name']))):
+                    self.queue_memory(user_text, 'chat')
                 if error:
                     if turn['file_summary'] is not None:
                         self.store.message('assistant', turn['file_summary'], preserve_spacing=True)
@@ -1233,18 +1549,14 @@ class Service:
                     self.error(error)
                 elif isinstance(result, dict) and set(result) == {'local', 'call_id', 'replay', 'tool'}:
                     call_id = result['call_id']
-                    journal_lookup = result['tool'] == recall.TOOL['name'] and turn['journal']
-                    if ((client_id is not None and user_text or journal_lookup) and len(turn['file_call_ids']) < MAX_LOCAL_STEPS
+                    journal_lookup = turn['journal'] and result['tool'] in (recall.TOOL['name'], recall.NOTES['name'])
+                    if ((client_id is not None and user_text or journal_lookup) and len(turn['file_call_ids']) < workspace.MAX_LOCAL_STEPS
                             and call_id not in turn['file_call_ids']
                             and not self.local_pending and not self.desktop_task):
                         turn['file_call_ids'].add(call_id)
                         turn['file_items'].extend(result['replay'])
                         if journal_lookup:
-                            records = self.store.recall(result['local']['query'])
-                            summary = json.dumps(records, ensure_ascii=False) if records else 'No matching conversation or approved memory was found.'
-                            turn['file_items'].append({'type':'function_call_output','call_id':call_id,
-                                                       'output':json.dumps({'summary':summary}, ensure_ascii=False)})
-                            self.request_response(turn)
+                            self.answer_journal(result['tool'], result['local'], user_text, call_id, turn)
                         elif result['tool'] == DESKTOP_TOOL['name']:
                             self.begin_desktop(result['local'], client_id, 'text', call_id, turn)
                         else:
@@ -1253,7 +1565,10 @@ class Service:
                             self.snapshot()
                         continue
                     kind = LOCAL_TOOL_LABELS[result['tool']]
-                    summary = turn['file_summary'] or f'{kind} access is unavailable for this request.'
+                    if len(turn['file_call_ids']) >= workspace.MAX_LOCAL_STEPS:
+                        summary = 'The desktop task paused at its step limit. ' + (turn['file_summary'] or 'Ask Des to continue.')
+                    else:
+                        summary = turn['file_summary'] or f'{kind} access is unavailable for this request.'
                     self.store.message('assistant', summary, preserve_spacing=True)
                     self.emit({'type':'reply','text':summary,'proactive':False})
                 elif isinstance(result, dict) and set(result) == {'project'}:
@@ -1289,18 +1604,23 @@ class Service:
                 if generation != self.voice_generation or not self.voice_active:
                     continue
                 name = call.get('name')
-                if name == recall.TOOL['name'] and self.voice_journal_allowed:
-                    # Journal reads use the same retained conversation the user opened.
+                if name in (recall.TOOL['name'], recall.NOTES['name']) and self.voice_journal_allowed:
+                    utterance = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None)
                     try:
-                        query = recall.call_arguments(call)['query']
-                        rows = self.store.recall(query)
-                        summary = json.dumps(rows, ensure_ascii=False) if rows else 'No matching conversation or approved memory was found.'
+                        args = TOOL_PARSERS[name](call)
+                        if not utterance and name == recall.NOTES['name']:
+                            raise recall.NoteError('Ask Des directly before changing memory.')
+                        self.answer_journal(name, args, utterance, call['call_id'])
+                        continue
+                    except (PublicError, recall.NoteError) as error:
+                        summary = str(error)
+                    except (ValueError, sqlite3.Error):
+                        summary = 'The journal lookup was unavailable.'
+                    try:
                         self.voice.desktop_result(call['call_id'], summary, followup=True)
-                    except (ValueError, sqlite3.Error, queue.Full):
-                        try:
-                            self.voice.desktop_result(call['call_id'], 'The journal lookup was unavailable.')
-                        except (ValueError, queue.Full):
-                            pass
+                    except (ValueError, queue.Full):
+                        pass
+                    self.snapshot()
                     continue
                 if self.voice_client_id is None:
                     continue
@@ -1336,9 +1656,11 @@ class Service:
                     continue
                 self.emit({'type':'voice',**event})
                 if event.get('state') in ('stopped','expired','error','closed','idle'):
+                    if event.get('state') != 'error' and event.get('reason') in ('closed','stopped','idle','expired','provider_closed'):
+                        self.finish_spoken_memory()
                     self.finish_voice()
             elif kind == 'transcript':
-                generation,(role,text) = value
+                generation,(role,text,heard) = value
                 if generation != self.voice_generation or not self.voice_active or role not in ('user','assistant'):
                     continue
                 if not isinstance(text,str) or len(text)>MAX_TEXT:
@@ -1348,9 +1670,14 @@ class Service:
                     old = self.voice_transcripts[-1][1]
                     self.voice_transcripts[-1] = (role,(old+text)[:MAX_TEXT])
                     self.store.append_message(self.voice_message,text)
+                    if role == 'user' and text.strip():
+                        self.voice_turn_heard = self.voice_turn_heard and heard
                 else:
+                    if role == 'assistant' and self.voice_journal_allowed and self.voice_turn_heard and self.voice_transcripts:
+                        self.queue_memory(self.voice_transcripts[-1][1], 'voice')
                     self.voice_transcripts.append((role,text))
                     if role == 'user':
+                        self.voice_turn_heard = heard
                         self.voice_user_request = uuid.uuid4().hex
                     self.voice_message = self.store.message(role,text,preserve_spacing=True)
                 self.emit({'type':'transcript','role':role,'text':text,'is_new':is_new})
@@ -1362,6 +1689,8 @@ class Service:
         # Device shutdown cannot depend on successful persistence or UI output.
         self.wake_allowed = False
         self.stop_wake()
+        self.memory_jobs.clear()
+        self.store.memory_revision += 1
         self.stop_voice('shutdown')
         self.generation += 1
         try:

@@ -990,6 +990,19 @@ impl eframe::App for App {
         self.companion.allow_spoken_updates(wake_allowed && !self.notices.quiet_now());
         self.companion.sync_wake(wake_allowed);
         self.companion.authorize_project(wake_allowed);
+        let terminal_mask = state.as_ref().and_then(|state| {
+            if self.settings.open || self.files_browser.is_some() || self.music.open || self.calculator.open
+                || self.power_menu.open || self.notices.open || self.launcher.open || self.connect.expanded
+                || (!state.terminal_split && state.covering().is_some()) { return None; }
+            let rect = if state.terminal_split { frame_layout.workspace.halves().0 } else { frame_layout.workspace };
+            Some([(1000.0 * rect.x / screen.width()).floor() as u16,
+                  (1000.0 * rect.y / screen.height()).floor() as u16,
+                  (1000.0 * (rect.x + rect.width) / screen.width()).ceil().min(1000.0) as u16,
+                  (1000.0 * (rect.y + rect.height) / screen.height()).ceil().min(1000.0) as u16])
+        });
+        let visual_allowed = wake_allowed && !self.settings.private_controls_visible() && !self.quick.private_controls_visible()
+            && !self.connect.pairing_visible() && !self.scratchpad.visible();
+        self.companion.visual_tick(self.desktop.as_mut(), visual_allowed, terminal_mask);
         self.companion.browser_input_tick(self.desktop.as_mut(), wake_allowed);
         if std::mem::take(&mut self.companion.settings_requested) {
             self.settings.open_at(&self.config, "companion");
@@ -1095,7 +1108,7 @@ impl App {
                 }
                 _ if locked => Answer::Error("locked".into()),
                 Request::Dock | Request::Screenshot(_) | Request::ScreenshotFile(_) | Request::PickColor if self.capture.marking() => Answer::Error("a screenshot is being marked".into()),
-                Request::Workspace(_) | Request::Panel(_) | Request::Screenshot(_) | Request::ScreenshotFile(_) | Request::PickColor | Request::Overview if !compositor => Answer::Error("no compositor".into()),
+                Request::Workspace(_) | Request::Panel(..) | Request::Screenshot(_) | Request::ScreenshotFile(_) | Request::PickColor | Request::Overview if !compositor => Answer::Error("no compositor".into()),
                 Request::Screenshot(_) | Request::ScreenshotFile(_) | Request::PickColor
                     if !self.pending_shot_replies.is_empty() || self.pending_color.is_some() => Answer::Error("busy".into()),
                 // These two are answered once the user has chosen, so the reply is held.
@@ -1165,7 +1178,11 @@ impl App {
                 Request::Quick => { self.quick.toggle(); Answer::Ok }
                 Request::Calculator => { if !self.calculator.open { self.toggle_calculator(); } Answer::Ok }
                 Request::Music(word) => { self.music.command(word.word()); Answer::Ok }
-                Request::Panel(panel) => { self.send(Command::TogglePanel(panel)); Answer::Ok }
+                Request::Panel(panel, state) => {
+                    let command = state.map_or(Command::TogglePanel(panel), |open| Command::SetPanel(panel, open));
+                    self.send(command);
+                    Answer::Ok
+                }
                 Request::Screenshot(mode) => { self.send(Command::Shot(mode)); Answer::Ok }
             };
             reply.send(answer);

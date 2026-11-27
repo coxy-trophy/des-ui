@@ -4,6 +4,19 @@ use std::{collections::BTreeMap, fmt};
 pub enum Scope { Desktop, Shell, Terminal }
 #[derive(Clone, Copy, Debug)]
 pub struct Definition { pub id: &'static str, pub label: &'static str, pub group: &'static str, pub scope: Scope, pub default: &'static str }
+impl Definition {
+    /// Starting or extending voice capture requires the user's own control. A shell
+    /// restart would tear down the requesting worker before it could receive a result.
+    pub fn companion_invokable(&self) -> bool {
+        self.scope == Scope::Desktop && !matches!(self.id,
+            "desktop.restart_shell" | "desktop.voice_companion" | "desktop.companion_keep")
+    }
+}
+
+pub fn companion_action(id: &str) -> Option<&'static Definition> {
+    DEFINITIONS.iter().find(|definition| definition.id == id && definition.companion_invokable())
+}
+
 pub const DEFINITIONS: &[Definition] = &[
     Definition { id: "desktop.cycle", label: "Next application", group: "Windows", scope: Scope::Desktop, default: "Super+Tab" },
     Definition { id: "desktop.close", label: "Close application", group: "Windows", scope: Scope::Desktop, default: "Super+Q" },
@@ -33,7 +46,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition { id: "desktop.hands", label: "Hand control on or off", group: "Desktop", scope: Scope::Desktop, default: "Super+H" },
     Definition { id: "desktop.overview", label: "Workspace overview", group: "Workspaces", scope: Scope::Desktop, default: "Super+W" },
     Definition { id: "desktop.voice_companion", label: "Summon companion voice", group: "Desktop", scope: Scope::Desktop, default: "Super+Ctrl+J" },
-    Definition { id: "desktop.companion", label: "Cursor companion", group: "Desktop", scope: Scope::Desktop, default: "Super+J" },
+    Definition { id: "desktop.companion", label: "Open Companion Chat", group: "Desktop", scope: Scope::Desktop, default: "Super+J" },
     Definition { id: "desktop.companion_keep", label: "Keep companion talking", group: "Desktop", scope: Scope::Desktop, default: "Super+Shift+J" },
     Definition { id: "desktop.companion_mute", label: "Mute companion voice", group: "Desktop", scope: Scope::Desktop, default: "Super+Alt+J" },
     Definition { id: "desktop.companion_stop", label: "Stop companion voice", group: "Desktop", scope: Scope::Desktop, default: "Super+Ctrl+Shift+J" },
@@ -64,7 +77,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition { id: "shell.focus_up", label: "Focus pane up", group: "Shell", scope: Scope::Shell, default: "Ctrl+Shift+Up" },
     Definition { id: "shell.focus_down", label: "Focus pane down", group: "Shell", scope: Scope::Shell, default: "Ctrl+Shift+Down" },
     Definition { id: "shell.voice_companion", label: "Summon companion voice", group: "Shell", scope: Scope::Shell, default: "Ctrl+Shift+U" },
-    Definition { id: "shell.companion", label: "Cursor companion", group: "Shell", scope: Scope::Shell, default: "Ctrl+Shift+J" },
+    Definition { id: "shell.companion", label: "Open Companion Chat", group: "Shell", scope: Scope::Shell, default: "Ctrl+Shift+J" },
     Definition { id: "shell.help", label: "Shortcut reference", group: "Shell", scope: Scope::Shell, default: "Ctrl+Shift+H" },
     Definition { id: "shell.next_tab", label: "Next tab", group: "Shell", scope: Scope::Shell, default: "Ctrl+Tab" },
     Definition { id: "shell.previous_tab", label: "Previous tab", group: "Shell", scope: Scope::Shell, default: "Ctrl+Shift+Tab" },

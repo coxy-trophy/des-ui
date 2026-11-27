@@ -1,6 +1,9 @@
 """A fresh overview of the user's work and routines the user has taught Des."""
 import json
 
+# A graphical task can require a fresh observation between successive gestures.
+MAX_LOCAL_STEPS = 24
+
 
 def function(name, description, properties):
     return {'type':'function', 'name':name, 'description':description, 'strict':True,
@@ -8,8 +11,52 @@ def function(name, description, properties):
                           'properties':properties, 'required':list(properties)}}
 
 
-CAPABILITIES = function('capability_status', 'Check tools offered in this conversation, installed helper programs and the current account scope.', {})
-CAPABILITY_GUIDANCE = 'Use capability_status when the user asks what you can actually do on this desktop. Report missing programs and distinguish installation from sign-in.'
+CAPABILITIES = function('capability_status', 'Check tools offered in this conversation, installed helper programs and the current account scope.',
+                        {'offset': {'type': ['integer', 'null'], 'description': 'Start at zero or null. Use next_offset when the catalog spans pages.'}})
+CAPABILITY_GUIDANCE = (
+    'For broad questions about your abilities, new tools, awareness or autonomy, consult capability_status. '
+    'Give a brief tour across the available areas and examples relevant to the user. '
+    'For a narrow question, describe that area. Distinguish a tool being offered from '
+    'a program being installed, signed in, or having successfully acted.'
+)
+
+
+def catalog(entries, labels):
+    """Describe the same definitions the model can actually call, including future registrations."""
+    result = {}
+    for tool, _, _ in entries:
+        fields = tool['parameters']['properties']
+        action = fields.get('action') or fields.get('actions', {}).get('items', {}).get('properties', {}).get('action', {})
+        name = tool['name']
+        result[name] = {'area': labels.get(name, name.replace('_', ' ')),
+                        'operations': action.get('enum') or tool['description'].split('. ')[0][:150]}
+    return result
+
+
+def capability_page(catalog, status, offset, budget):
+    """Always return valid JSON. Larger registries paginate at tool boundaries."""
+    entries = list(catalog.items())
+    page = {}
+    def encode(next_offset):
+        return json.dumps({**status, 'capabilities': page, 'next_offset': next_offset},
+                          ensure_ascii=False, separators=(',', ':'))
+
+    for index in range(offset, len(entries)):
+        name, details = entries[index]
+        page[name] = details
+        next_offset = index + 1 if index + 1 < len(entries) else None
+        if len(encode(next_offset)) <= budget:
+            continue
+        del page[name]
+        if page:
+            return encode(index)
+        # A tool with an unusually large operations enum still gets an entry.
+        # The model already has the complete parameter schema for every offered tool.
+        page[name] = {'area': details['area'][:120], 'operations': 'See the provided tool schema.'}
+        return encode(next_offset)
+    return encode(None)
+
+
 OVERVIEW = function('work_overview', 'See what is happening across terminals, coding projects and personal tasks right now.', {})
 OVERVIEW_GUIDANCE = ('Use work_overview when the conversation turns back to work or spans more than one job. '
                      'It gives live job states, context and commitments. Use the corresponding tool for details or changes.')
@@ -28,18 +75,24 @@ class RoutineError(ValueError):
     pass
 
 
-def arguments(tool, call):
+def arguments(tool, call, *, defaults=None):
     raw = call.get('arguments')
     if not isinstance(raw, str) or len(raw) > 16000:
         raise RoutineError('The workspace request was too large.')
     args = json.loads(raw)
+    if defaults and isinstance(args, dict):
+        args = {**defaults, **args}
     if not isinstance(args, dict) or set(args) != set(tool['parameters']['required']):
         raise RoutineError('Invalid workspace request.')
     return args
 
 
 def capability_arguments(call):
-    return arguments(CAPABILITIES, call)
+    args = arguments(CAPABILITIES, call, defaults={'offset': None})
+    offset = args['offset']
+    if offset is not None and (type(offset) is not int or not 0 <= offset <= 100000):
+        raise RoutineError('Use zero or the next catalog offset.')
+    return {'offset': offset or 0}
 
 
 def overview_arguments(call):

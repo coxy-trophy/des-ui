@@ -47,6 +47,7 @@ pub struct Desktop {
     /// Pending fixed companion controls, drained by the runtime each frame.
     pub companion_controls: Vec<des_common::ipc::CompanionAction>,
     pub browser_results: Vec<(u64, bool)>,
+    pub shortcut_result: Option<(u64, bool)>,
     /// Likewise for the music shortcut.
     pub music_requested: bool,
     /// Likewise for the notifications shortcut.
@@ -116,6 +117,7 @@ impl Desktop {
             island_away: false,
             companion_controls: Vec::new(),
             browser_results: Vec::new(),
+            shortcut_result: None,
             music_requested: false,
             notifications_requested: false,
             quick_requested: false,
@@ -147,6 +149,7 @@ impl Desktop {
                 Message::Ready => { self.heard = true; continue; }
                 Message::Disconnected => {
                     self.heard = false;
+                    self.shortcut_result = None;
                     self.overview = None;
                     self.window_shelf = false;
                     self.idle_lock_requested = false;
@@ -175,6 +178,7 @@ impl Desktop {
                 Event::CompanionBlur => self.companion_blur_requested = true,
                 Event::IslandAway => self.island_away = true,
                 Event::CompanionPointer { .. } => {},
+                Event::CompanionShortcutResult { ticket, accepted } => self.shortcut_result = Some((ticket, accepted)),
                 Event::CompanionBrowserResult { ticket, accepted } => {
                     if self.browser_results.len() < 8 { self.browser_results.push((ticket, accepted)); }
                 }

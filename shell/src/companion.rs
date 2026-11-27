@@ -1,4 +1,5 @@
 //! Private, bounded JSON worker bridge. No credentials enter desktop configuration.
+mod visual;
 use eframe::egui::{self, RichText};
 use serde_json::{Value, json};
 use std::{io::{BufRead, BufReader, Read, Write}, path::PathBuf, process::{Child, Command, Stdio}, sync::{mpsc::{self, Receiver, SyncSender}, Arc, atomic::{AtomicBool, Ordering}}};
@@ -97,6 +98,7 @@ pub struct Companion {
     project_path: String,
     pub job_notices: Vec<(String, bool)>,
     project_request: Option<Value>,
+    visual: visual::Visual,
     browser_input_request: Option<Value>,
     browser_input_task: Option<u64>,
     browser_input_ticket: Option<u64>,
@@ -120,37 +122,51 @@ fn browser_input_command(event: &Value, ticket: u64) -> Option<des_common::ipc::
     Some(Command::CompanionBrowserInput { ticket, expires, pid, title: title.to_owned(), text })
 }
 
+fn read_capture(shot: &crate::capture::Shot) -> Result<image::RgbImage, String> {
+    let size = (shot.width as usize).checked_mul(shot.height as usize).and_then(|v| v.checked_mul(4)).ok_or("Screenshot is too large")?;
+    if size == 0 || size > 64 * 1024 * 1024 { return Err("Screenshot is too large".into()); }
+    let file = std::fs::File::open(&shot.path).map_err(|_| "Could not read screenshot")?;
+    let mut data = Vec::with_capacity(size);
+    std::io::Read::take(file, size as u64 + 1).read_to_end(&mut data).map_err(|_| "Could not read screenshot")?;
+    if data.len() != size { return Err("Screenshot is incomplete".into()); }
+    let image = image::RgbaImage::from_raw(shot.width, shot.height, data).ok_or("Screenshot is invalid")?;
+    Ok(image::DynamicImage::ImageRgba8(image).resize(1280, 1280, image::imageops::FilterType::Triangle).to_rgb8())
+}
+
+fn encode_capture(resized: &image::RgbImage) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 75).encode_image(resized).map_err(|_| "Could not prepare screenshot")?;
+    if bytes.len() > 1_500_000 { return Err("Screenshot is too large to attach".into()); }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 impl Companion {
     pub fn take_capture_request(&mut self) -> bool { std::mem::take(&mut self.capture_requested) }
     pub fn begin_capture(&mut self) -> u64 {
-        self.capture_sequence = self.capture_sequence.wrapping_add(1) & (u64::MAX >> 1);
+        self.capture_sequence = self.capture_sequence.wrapping_add(1) & (u64::MAX >> 2);
         let id = (1u64 << 63) | self.capture_sequence;
         self.capture_pending = Some(id);
         id
     }
     pub fn capture_failed(&mut self, id: u64, message: &str) {
+        if des_common::visual::view_id(id) { self.visual.receive(id, None); return; }
         if self.capture_pending == Some(id) { self.capture_pending = None; self.error = message.into(); }
     }
     pub fn accepts_capture(id: Option<u64>) -> bool { id.is_some_and(|id| id & (1u64 << 63) != 0) }
     pub fn receive_capture(&mut self, ctx: &egui::Context, shot: crate::capture::Shot) {
+        if let Some(id) = shot.request.filter(|id| des_common::visual::view_id(*id)) {
+            self.visual.receive(id, Some(shot));
+            return;
+        }
         let pending = shot.request == self.capture_pending && self.capture_pending.is_some();
         if pending { self.capture_pending = None; }
         let path = std::path::Path::new(&shot.path);
         let result = if pending { (|| -> Result<ScreenAttachment, String> {
-            let size = (shot.width as usize).checked_mul(shot.height as usize).and_then(|v| v.checked_mul(4)).ok_or("Screenshot is too large")?;
-            if size == 0 || size > 64 * 1024 * 1024 { return Err("Screenshot is too large".into()); }
-            let file = std::fs::File::open(path).map_err(|_| "Could not read screenshot")?;
-            let mut data = Vec::with_capacity(size);
-            std::io::Read::take(file, size as u64 + 1).read_to_end(&mut data).map_err(|_| "Could not read screenshot")?;
-            if data.len() != size { return Err("Screenshot is incomplete".into()); }
-            let image = image::RgbaImage::from_raw(shot.width, shot.height, data).ok_or("Screenshot is invalid")?;
-            let resized = image::DynamicImage::ImageRgba8(image).resize(1280, 1280, image::imageops::FilterType::Triangle).to_rgb8();
-            let mut bytes = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 75).encode_image(&resized).map_err(|_| "Could not prepare screenshot")?;
-            if bytes.len() > 1_500_000 { return Err("Screenshot is too large to attach".into()); }
+            let resized = read_capture(&shot)?;
+            let jpeg = encode_capture(&resized)?;
             let preview = image::imageops::thumbnail(&resized, 160, 90);
             let texture = ctx.load_texture("companion-screen-preview", egui::ColorImage::from_rgb([preview.width() as usize, preview.height() as usize], preview.as_raw()), egui::TextureOptions::LINEAR);
-            Ok(ScreenAttachment { jpeg: base64::engine::general_purpose::STANDARD.encode(bytes), texture })
+            Ok(ScreenAttachment { jpeg, texture })
         })() } else { Err(String::new()) };
         let _ = std::fs::remove_file(path);
         if pending { match result { Ok(image) => { self.attachment = Some(image); self.error.clear(); }, Err(message) => self.error = message } }
@@ -209,6 +225,12 @@ impl Companion {
                     if !desktop_enabled { self.stop_desktop(); }
                     self.send(json!({"type":"configure","desktop_enabled":desktop_enabled}));
                 }
+                let mut visual = self.snapshot["visual_enabled"] == true;
+                if ui.add_enabled(desktop_enabled, egui::Checkbox::new(&mut visual,"Share screen for visual control"))
+                    .on_hover_text("When a requested task needs a picture, send the selected display to your AI provider and allow Des to operate visible controls.").changed() {
+                    if !visual { self.visual = visual::Visual::default(); }
+                    self.send(json!({"type":"configure","visual_enabled":visual}));
+                }
                 let mut wake_enabled = self.snapshot["wake_enabled"].as_bool().unwrap_or(false);
                 if ui.checkbox(&mut wake_enabled, "Listen for Des").changed() {
                     if !wake_enabled { self.set_wake_gate(false); }
@@ -235,6 +257,14 @@ impl Companion {
                     ui.label("Identity journal");if ui.add(egui::TextEdit::multiline(&mut self.identity).desired_rows(3).desired_width(ui.available_width())).changed(){self.identity_dirty=true;}if ui.button("Save identity").clicked(){self.send(json!({"type":"identity","text":self.identity}));self.identity_dirty=false;}
                     let identities=self.snapshot["identities"].as_array().cloned().unwrap_or_default();
                     ui.collapsing("Previous identity versions",|ui|{for identity in identities {ui.horizontal_wrapped(|ui|{ui.label(identity["text"].as_str().unwrap_or(""));if ui.button("Restore version").clicked(){self.send(json!({"type":"restore_identity","version":identity["id"]}));self.identity=identity["text"].as_str().unwrap_or("").into();}});}});
+                    let mut auto_memory = self.snapshot["auto_memory"].as_bool().unwrap_or(false);
+                    if ui.checkbox(&mut auto_memory, "Remember useful details automatically").changed() {
+                        self.send(json!({"type":"configure","auto_memory":auto_memory}));
+                    }
+                    ui.label("Des can use an additional AI request to save everyday preferences and project details from your words in Chat and voice.");
+                    if let Some(status) = self.snapshot["auto_memory_status"].as_str().filter(|s| !s.is_empty()) {
+                        ui.label(status);
+                    }
                     ui.label("Saved memories can be included in AI requests.");
                     ui.label("Remember an approved fact or preference");ui.add(egui::TextEdit::singleline(&mut self.memory).margin(eframe::egui::vec2(10.0, 4.0)).vertical_align(eframe::egui::Align::Center).desired_width(ui.available_width()));if ui.button("Remember").clicked()&&!self.memory.trim().is_empty(){self.send(json!({"type":"remember","text":self.memory}));self.memory.clear();}
                     let memories=self.snapshot["memories"].as_array().cloned().unwrap_or_default();
@@ -254,6 +284,11 @@ impl Companion {
                         } else {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(memory["text"].as_str().unwrap_or(""));
+                                match memory["origin"].as_str() {
+                                    Some("voice") => { ui.small("From voice"); }
+                                    Some("chat") => { ui.small("From Chat"); }
+                                    _ => {}
+                                }
                                 if ui.button("Edit").clicked() { self.memory_edit=Some((id,memory["text"].as_str().unwrap_or("").to_owned())); }
                                 if ui.button("Forget").clicked() { self.send(json!({"type":"forget","memory_id":id})); }
                             });
@@ -353,6 +388,7 @@ impl Companion {
         self.snapshot["voice_active"]=json!(false);
         self.snapshot["busy"]=json!(false);
         self.desktop_task = None;
+        self.visual = visual::Visual::default();
         self.browser_input_task = None;
         self.browser_input_request = None;
         self.browser_input_ticket = None;
@@ -486,6 +522,7 @@ impl Companion {
         let allowed = desktop_available && self.desktop_task.is_none()
             && self.desktop_request_eligible(&event)
             && (event["source"] != "voice" || self.voice["muted"] != true);
+        self.visual.task = (allowed && event["visual"] == true).then_some(task);
         self.browser_input_task = (allowed && event["browser_input"] == true).then_some(task);
         self.browser_input_ticket = None;
         if allowed && event["source"] == "text" && event["followup"] != true {
@@ -543,6 +580,7 @@ impl Companion {
     fn stop_desktop(&mut self) {
         self.desktop_text_request = None;
         self.desktop_voice_request = None;
+        self.visual = visual::Visual::default();
         self.browser_input_task = None;
         self.browser_input_request = None;
         self.browser_input_ticket = None;
@@ -607,6 +645,7 @@ impl Companion {
                 }
             },
             Some("project_request") => self.project_request = Some(event),
+            Some("visual_request") => self.visual.request = Some(event),
             Some("browser_input") => self.browser_input_request = Some(event),
             Some("project_notice" | "terminal_attention") => {
                 if let Some(message) = event["text"].as_str() {

@@ -1,4 +1,4 @@
-//! Literal input for the browser field Des selected through accessibility.
+//! Literal input for an accessible browser field or the focused desktop composer.
 
 use crate::{
     DesComp,
@@ -47,9 +47,15 @@ impl DesComp {
             return false;
         }
         let mut candidates = self.apps.iter().enumerate().filter_map(|(index, app)| {
+            let app_id = window_app_id(&app.window).to_ascii_lowercase();
+            // The desktop composer is targeted only after an AT-SPI focus check.
+            // It cannot be raised or focused through this keyboard route.
+            let composer = text.is_some() && matches!(
+                app_id.as_str(), "chatgpt" | "codex" | "com.openai.chatgpt" | "com.openai.codex"
+            );
             if app.workspace != self.workspace
                 || app.dialog_of.is_some()
-                || !supported_browser(&window_app_id(&app.window))
+                || !(composer || supported_browser(&app_id))
             {
                 return None;
             }

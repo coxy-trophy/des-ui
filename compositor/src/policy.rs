@@ -1714,14 +1714,12 @@ impl DesComp {
         if self.modes.is_empty() || self.locked || self.picking {
             return;
         }
-        if let Some(ipc) = self.ipc.as_mut() {
-            ipc.send(Event::QUICK);
-        }
+        self.tell(Event::QUICK.into());
     }
 
     pub fn ask_display_switch(&mut self) {
-        if !self.locked && !self.picking && let Some(ipc) = self.ipc.as_mut() {
-            ipc.send(Event::DISPLAY_SWITCH);
+        if !self.locked && !self.picking {
+            self.tell(Event::DISPLAY_SWITCH.into());
         }
     }
 
@@ -1731,9 +1729,7 @@ impl DesComp {
             return;
         }
         self.show_terminal();
-        if let Some(ipc) = self.ipc.as_mut() {
-            ipc.send(event);
-        }
+        self.tell(event.into());
     }
 
     /// Only the chat editor opts into outside-click dismissal. Other overlays
@@ -1846,6 +1842,8 @@ impl DesComp {
             self.companion_bubble = None;
             self.cursors.set_speaking(false, std::time::Instant::now());
         }
+        if self.locked || self.picking || !ipc.has_shell_client()
+            || self.visual_view.as_ref().is_some_and(|view| view.expired()) { self.visual_view = None; }
         for command in commands {
             if self.modes.is_empty() {
                 break;
@@ -1858,10 +1856,11 @@ impl DesComp {
             // Lock requests remain idempotent and acknowledged while already locked.
             if !command_allowed(self.locked, self.picking, &command) {
                 match command {
-                    Command::ShotRequest { id, .. } => {
+                    Command::ShotRequest { id, .. } | Command::VisualObserve { id, .. } => {
                         self.tell(Event::shot_failed(Some(id), if self.locked { "screen is locked" } else { "a screenshot is being marked" }));
                     }
-                    Command::CompanionBrowserInput { ticket, .. } => self.tell(Event::companion_browser_result(ticket, false)),
+                    Command::CompanionShortcut { ticket, .. } => self.tell(Event::companion_shortcut_result(ticket, false)),
+                    Command::VisualInput { ticket, .. } | Command::CompanionBrowserInput { ticket, .. } => self.tell(Event::companion_browser_result(ticket, false)),
                     _ => {}
                 }
                 continue;
@@ -1914,6 +1913,11 @@ impl DesComp {
                         }
                     }
                 }
+                Command::CompanionShortcut { ticket, expires, id } => {
+                    let accepted = ipc.has_shell_client() && des_common::ipc::browser_input_current(expires)
+                        && self.companion_shortcut(id);
+                    self.tell(Event::companion_shortcut_result(ticket, accepted));
+                }
                 Command::CompanionBrowserInput { ticket, expires, pid, title, text } => {
                     let accepted = ipc.has_shell_client() && des_common::ipc::browser_input_current(expires)
                         && self.companion_browser_input(pid, &title, text.as_deref());
@@ -1925,6 +1929,12 @@ impl DesComp {
                 Command::Split => self.toggle_split(),
                 Command::Fullscreen => self.toggle_fullscreen(),
                 Command::TogglePanel(panel) => self.toggle_panel(panel),
+                Command::SetPanel(panel, open) => {
+                    if self.panels.is_open(panel) != open {
+                        self.panels.set_open(panel, open);
+                        self.arrange();
+                    }
+                }
                 Command::ApplyDisplays(choices) => self.apply_displays(choices),
                 Command::KeepDisplays => self.keep_displays(),
                 Command::RevertDisplays => self.revert_displays(),
@@ -1962,6 +1972,20 @@ impl DesComp {
                     }
                 }
                 Command::HideSaver => self.dismiss_saver(),
+                Command::VisualObserve {id, screen} => {
+                    self.visual_view = None;
+                    let screen = screen.unwrap_or(self.focus_screen);
+                    if ipc.has_shell_client() && self.visual_available(screen) {
+                        self.capture_display(des_common::ipc::ShotMode::Screen, Some(id), screen, true);
+                    } else {
+                        self.tell(Event::shot_failed(Some(id), "Visual control is unavailable on that display."));
+                    }
+                }
+                Command::VisualInput { ticket, expires, view, gesture, points } => {
+                    let accepted = ipc.has_shell_client() && des_common::ipc::browser_input_current(expires)
+                        && self.visual_input(view, gesture, points);
+                    self.tell(Event::companion_browser_result(ticket, accepted));
+                }
                 Command::Shot(mode) => self.take_shot(mode),
                 Command::ShotRequest { id, mode } => self.take_requested_shot(mode, Some(id)),
                 Command::Record(path) => self.start_recording(&path),
