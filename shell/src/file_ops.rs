@@ -5,12 +5,23 @@ pub enum Operation {
     Rename { source: PathBuf, name: String },
     Copy { source: PathBuf, directory: PathBuf, conflict: Conflict },
     Move { source: PathBuf, directory: PathBuf, conflict: Conflict },
+    /// A file clipboard operation bound to the selection and inode seen at copy/cut.
+    Paste { operation: Box<Operation>, expected: Identity, generation: String },
     Trash { source: PathBuf },
     Restore { source: PathBuf },
+    Undo { source: PathBuf, expected: Identity, target: UndoTarget },
     /// Packs items of one folder into a new .zip or .tar.gz named like `archive`.
     Compress { sources: Vec<PathBuf>, archive: PathBuf },
     /// Unpacks an archive into a new folder beside it.
     Extract { archive: PathBuf },
+}
+impl Operation {
+    pub fn inner(&self) -> &Operation {
+        match self { Self::Paste { operation, .. } => operation, _ => self }
+    }
+    pub fn inner_mut(&mut self) -> &mut Operation {
+        match self { Self::Paste { operation, .. } => operation, _ => self }
+    }
 }
 /// What a copy or move does when its name is already taken where it goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -25,12 +36,146 @@ pub enum Conflict {
     /// Leave both where they are.
     Skip,
 }
+#[derive(Clone, Debug, PartialEq)]
+pub enum UndoTarget {
+    Trash, Restore, Relocate(PathBuf),
+    Replace { backup: PathBuf, previous: Identity, original: Option<PathBuf> },
+}
+
+#[derive(Clone, Debug)]
+pub struct Identity {
+    stamp: FileStamp,
+    undo_tree: Option<Result<[u8;32], String>>,
+    // On file systems without birth times, hold the inode so it cannot be reused.
+    _pin: Option<std::sync::Arc<File>>,
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FileStamp {
+    dev: u64,
+    ino: u64,
+    born: Option<std::time::SystemTime>,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    mode: u32,
+    size: u64,
+}
+impl FileStamp {
+    // rename changes ctime on Linux. Compare ctime as well when verifying a
+    // clipboard item before a transfer, but ignore it when following a rename.
+    pub fn same_after_rename(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.born, self.modified, self.mode, self.size) ==
+            (other.dev, other.ino, other.born, other.modified, other.mode, other.size)
+    }
+}
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        self.stamp.same_after_rename(&other.stamp)
+    }
+}
+impl Identity {
+    pub fn stamp(&self) -> &FileStamp { &self.stamp }
+    pub fn read(path: &Path) -> Result<Self,String> {
+        let fd = rustix::fs::open(path, rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty()).map_err(|e|e.to_string())?;
+        let handle = File::from(fd);
+        let m = handle.metadata().map_err(|e|e.to_string())?;
+        let born = m.created().ok();
+        Ok(Self { undo_tree: None, stamp:FileStamp {dev:m.dev(), ino:m.ino(), born, modified:(m.mtime(),m.mtime_nsec()), changed:(m.ctime(),m.ctime_nsec()),
+            mode:m.mode(), size:m.size()}, _pin:born.is_none().then(||std::sync::Arc::new(handle)) })
+    }
+    /// An undo that trashes or exchanges a directory also binds its descendants.
+    /// A large or unreadable tree can still be copied; its undo fails closed.
+    fn capture_tree(mut self, path: &Path, cancelled: &AtomicBool) -> Self {
+        if self.is_directory() {
+            self.undo_tree = Some(tree_digest(path, cancelled));
+        }
+        self
+    }
+    fn is_directory(&self) -> bool { self.stamp.mode & 0o170000 == 0o040000 }
+    fn verify_tree(&self, path: &Path, cancelled: &AtomicBool) -> Result<(),String> {
+        self.verify(path)?;
+        if !self.is_directory() { return Ok(()) }
+        let expected = self.undo_tree.as_ref().ok_or("No directory fingerprint was recorded for undo")?
+            .as_ref().map_err(|why|format!("Cannot safely undo {}: {why}",path.display()))?;
+        let observed = tree_digest(path, cancelled)?;
+        if *expected == observed { Ok(()) } else { Err(format!("Contents of {} have changed; undo stopped.",path.display())) }
+    }
+    fn verify(&self, path: &Path) -> Result<(),String> {
+        if Self::read(path).as_ref() == Ok(self) { Ok(()) } else {
+            Err(format!("{} changed or was moved. The item no longer matches this operation.",path.display()))
+        }
+    }
+}
+
+/// Traverse through pinned directory descriptors and never follow symlinks.
+fn tree_digest(root: &Path, cancelled: &AtomicBool) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 8192;
+    fn visit(dir: &Path, depth: usize, items: &mut usize, remaining: &mut u64,
+             hash: &mut Sha256, cancelled: &AtomicBool) -> Result<(), String> {
+        check(cancelled)?;
+        if depth > 64 { return Err("Directory exceeds the undo depth limit".into()); }
+        use rustix::fs::{open, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = open(dir, flags | OFlags::DIRECTORY, Mode::empty()).map_err(|e| e.to_string())?;
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&pinned).map_err(|e| e.to_string())? {
+            *items += 1;
+            if *items > MAX_ENTRIES { return Err("Directory exceeds the undo entry limit".into()); }
+            names.push(entry.map_err(|e|e.to_string())?.file_name());
+        }
+        names.sort_unstable();
+        hash.update((names.len() as u64).to_le_bytes());
+        for name in names {
+            check(cancelled)?;
+            let path = pinned.join(&name);
+            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update(meta.mode().to_le_bytes());
+            for word in [meta.dev(), meta.ino(), meta.size(), meta.mtime() as u64, meta.mtime_nsec() as u64,
+                         meta.ctime() as u64, meta.ctime_nsec() as u64] {
+                hash.update(word.to_le_bytes());
+            }
+            if meta.is_dir() {
+                visit(&path, depth+1, items, remaining, hash, cancelled)?;
+            } else if meta.is_file() {
+                if meta.len() > *remaining { return Err("Directory exceeds the 64 MiB undo verification limit".into()); }
+                let fd = open(&path, flags | OFlags::NONBLOCK, Mode::empty()).map_err(|e|e.to_string())?;
+                let mut input = File::from(fd);
+                let actual = input.metadata().map_err(|e|e.to_string())?;
+                if !actual.is_file() || actual.ino() != meta.ino() || actual.dev() != meta.dev() {
+                    return Err("Directory changed while checking it for undo".into());
+                }
+                let mut buffer = [0; 16384];
+                loop {
+                    check(cancelled)?;
+                    let n = input.read(&mut buffer).map_err(|e|e.to_string())?;
+                    if n == 0 {break;}
+                    *remaining = remaining.checked_sub(n as u64).ok_or("Directory exceeds the undo verification limit")?;
+                    hash.update(&buffer[..n]);
+                }
+            } else if meta.is_symlink() {
+                let target = fs::read_link(&path).map_err(|e|e.to_string())?;
+                hash.update((target.as_os_str().len() as u64).to_le_bytes());
+                hash.update(target.as_os_str().as_bytes());
+            }
+        }
+        Ok(())
+    }
+    let mut hash = Sha256::new();
+    let mut remaining = MAX_BYTES;
+    visit(root, 0, &mut 0, &mut remaining, &mut hash, cancelled)?;
+    Ok(hash.finalize().into())
+}
+
 pub struct Completed {
     pub path: PathBuf,
     pub message: String,
-    /// What a replacement moved to Trash, in Trash.
-    pub replaced: Option<PathBuf>,
-    /// Nothing was done, by choice.
+    pub(crate) identity: Option<Identity>,
+    replaced: Option<(PathBuf, Identity)>,
     pub skipped: bool,
 }
 use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, Component}, os::{fd::AsRawFd, unix::{ffi::OsStrExt, fs::{OpenOptionsExt, PermissionsExt, MetadataExt, DirBuilderExt}}}, sync::atomic::Ordering};
@@ -51,10 +196,26 @@ fn rename_safe(source: &Path, target: &Path) -> Result<(), String> {
     rustix::fs::renameat_with(rustix::fs::CWD, source, rustix::fs::CWD, target, rustix::fs::RenameFlags::NOREPLACE)
         .map_err(|e| if e == rustix::io::Errno::XDEV { "Cannot move across filesystems; source was preserved. Copy the item first.".into() } else { format!("Cannot move item (source preserved): {e}") })
 }
-fn done(path: PathBuf, message: &str) -> Completed { Completed {path,message:message.into(),replaced:None,skipped:false} }
+fn done(path: PathBuf, message: &str, identity: Identity) -> Completed {
+    Completed { path, message: message.into(), identity: Some(identity), replaced: None, skipped: false }
+}
+
+// No Linux rename accepts an expected inode. Verify both sides of the rename
+// and put a concurrently substituted object back without overwriting anything.
+fn rename_checked(source: &Path, target: &Path, expected: &Identity) -> Result<(),String> {
+    expected.verify(source)?;
+    rename_safe(source, target)?;
+    if let Err(error) = expected.verify(target) {
+        return match rename_safe(target, source) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(format!("{error} Could not return the item from {}: {rollback}",target.display())),
+        };
+    }
+    Ok(())
+}
 /// Where a copy or move would put its item.
 pub fn target_of(operation: &Operation) -> Option<PathBuf> {
-    match operation {
+    match operation.inner() {
         Operation::Copy { source, directory, .. } | Operation::Move { source, directory, .. } => source.file_name().map(|name| directory.join(name)),
         _ => None,
     }
@@ -72,50 +233,164 @@ pub fn free_name(directory: &Path, name: &std::ffi::OsStr) -> PathBuf {
     };
     (2..).map(|n| directory.join(format!("{stem} ({n}){extension}"))).find(|candidate| fs::symlink_metadata(candidate).is_err()).unwrap()
 }
-/// Settles where a copy or move goes: the planned place, a free name, or the
-/// planned place after what was there went to Trash. `None` means skip.
-fn settle(source: &Path, directory: &Path, conflict: Conflict, cancelled: &AtomicBool) -> Result<Option<(PathBuf, Option<PathBuf>)>, String> {
+/// For replace, the incoming object is staged at its reserved Trash path. The
+/// exchange publishes the new object and gives the old one its final Trash name
+/// in one operation. Errors before publication leave the destination in place.
+fn publish(incoming: &Path, source: &Path, directory: &Path, conflict: Conflict,
+           cancelled: &AtomicBool, message: &str, expected: Option<Identity>) -> Result<Completed, String> {
     let name = source.file_name().ok_or("Missing source name")?;
-    let target = directory.join(name);
-    if fs::symlink_metadata(&target).is_err() { return Ok(Some((target, None))); }
-    match conflict {
-        Conflict::Ask => Err("Destination already exists".into()),
-        Conflict::Skip => Ok(None),
-        Conflict::KeepBoth => Ok(Some((free_name(directory, name), None))),
-        Conflict::Replace => {
-            if fs::canonicalize(&target).ok() == fs::canonicalize(source).ok() { return Err("An item cannot replace itself".into()); }
-            let root = trash_root().ok_or("Home directory is unavailable")?;
-            let trashed = trash_at(&target, &root, cancelled).map_err(|e| format!("Could not move the existing item to Trash: {e}"))?;
-            Ok(Some((target, Some(trashed.path))))
-        },
+    let mut target = directory.join(name);
+    check(cancelled)?;
+    let exists = match fs::symlink_metadata(&target) {
+        Ok(_) => true, Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    if exists && conflict == Conflict::Skip { return Ok(skipped(source.to_owned())); }
+    let identity = match expected { Some(identity) => identity, None => Identity::read(incoming)? };
+    if exists {
+        match conflict {
+            Conflict::Ask => return Err("Destination already exists".into()),
+            Conflict::KeepBoth => target = free_name(directory, name),
+            Conflict::Replace => {
+                let root = trash_root().ok_or("Home directory is unavailable")?;
+                return publish_replacement(incoming, source, &target, &root, cancelled, message, identity);
+            },
+            Conflict::Skip => unreachable!(),
+        }
     }
+    let identity = if incoming != source { identity.capture_tree(incoming, cancelled) } else { identity };
+    check(cancelled)?;
+    rename_checked(incoming, &target, &identity)?;
+    Ok(done(target, message, identity))
 }
-fn skipped(source: PathBuf) -> Completed { Completed { path: source, message: "Item skipped".into(), replaced: None, skipped: true } }
+
+fn publish_replacement(incoming: &Path, source: &Path, target: &Path, root: &Path,
+                       cancelled: &AtomicBool, message: &str, identity: Identity) -> Result<Completed,String> {
+    let old = Identity::read(target)?.capture_tree(target, cancelled);
+    let identity = identity.capture_tree(incoming, cancelled);
+    let original = Identity::read(source)?;
+    if original.stamp.dev == old.stamp.dev && original.stamp.ino == old.stamp.ino { return Err("An item cannot replace itself".into()); }
+    // Moving into an ancestor of the source would otherwise pull the source into Trash.
+    if fs::symlink_metadata(target).map_err(|e|e.to_string())?.is_dir() {
+        let parent = fs::canonicalize(source.parent().ok_or("Missing parent")?).map_err(|e|e.to_string())?;
+        if parent.starts_with(fs::canonicalize(target).map_err(|e|e.to_string())?) {
+            return Err("Cannot replace a folder containing the source".into());
+        }
+    }
+    protect_trash_storage(incoming, root)?;
+    let (backup, record) = reserve_trash(target, root)?;
+    let stage = check(cancelled).and_then(|()|rename_checked(incoming, &backup, &identity));
+    if let Err(error) = stage { let _ = fs::remove_file(record); return Err(error); }
+    let result = check(cancelled).and_then(|()|exchange_checked(&backup, &identity, target, &old));
+    if let Err(error) = result {
+        return match rename_checked(&backup, incoming, &identity) {
+            Ok(()) => { let _ = fs::remove_file(record); Err(error) },
+            Err(why) => Err(format!("{error} The incoming item was retained at {}: {why}", backup.display())),
+        };
+    }
+    Ok(Completed { replaced: Some((backup, old)), ..done(target.to_owned(), message, identity) })
+}
+
+fn exchange_checked(a:&Path, first:&Identity, b:&Path, second:&Identity)->Result<(),String> {
+    first.verify(a)?;
+    second.verify(b)?;
+    let swap = || rustix::fs::renameat_with(rustix::fs::CWD,a,rustix::fs::CWD,b,
+        rustix::fs::RenameFlags::EXCHANGE).map_err(|e|format!("Cannot exchange {} and {}: {e}",a.display(),b.display()));
+    swap()?;
+    if let Err(changed) = first.verify(b).and_then(|()|second.verify(a)) {
+        // Restore only while the incoming item still occupies its published location.
+        first.verify(b).and_then(|()|swap()).map_err(|e|format!("{changed} Both paths require review: {e}"))?;
+        return Err(changed);
+    }
+    Ok(())
+}
+
+fn undo_replacement(source:&Path, expected:&Identity, backup:&Path, previous:&Identity,
+                    original:Option<&Path>, root:&Path, cancelled:&AtomicBool)->Result<Completed,String> {
+    let (backup,record,recorded_target) = read_trash_entry(backup,root)?;
+    let actual = fs::canonicalize(source.parent().ok_or("Missing source parent")?).map_err(|e|e.to_string())?
+        .join(source.file_name().ok_or("Missing source name")?);
+    if actual != recorded_target {return Err("The replacement’s Trash record changed.".into());}
+    if original.is_some_and(|path|fs::symlink_metadata(path).is_ok()) {
+        return Err("The original name is occupied. Neither item was moved.".into());
+    }
+    check(cancelled)?;
+    expected.verify_tree(source,cancelled)?;
+    previous.verify_tree(&backup,cancelled)?;
+    exchange_checked(source,expected,&backup,previous)?;
+    if let Err(error) = expected.verify_tree(&backup,cancelled).and_then(|()| previous.verify_tree(source,cancelled)) {
+        exchange_checked(&backup,expected,source,previous).map_err(|e|format!("{error}. Recovery needed: {e}"))?;
+        return Err(error);
+    }
+    let path = if let Some(original) = original {
+        if let Err(error) = rename_checked(&backup,original,expected) {
+            exchange_checked(&backup,expected,source,previous).map_err(|e|format!("{error}. Recovery needed: {e}"))?;
+            return Err(error);
+        }
+        let _ = fs::remove_file(record);
+        original.to_owned()
+    } else {
+        // The copied item is now in Trash. The same record refers to its original name.
+        backup
+    };
+    Ok(done(path,"Replacement undone",expected.clone()))
+}
+
+fn skipped(source: PathBuf) -> Completed {
+    Completed { path: source, message: "Item skipped".into(), identity: None, replaced: None, skipped: true }
+}
 pub fn execute(operation: Operation, cancelled: &AtomicBool, progress: &AtomicU64) -> Result<Completed, String> {
     progress.store(0,Ordering::Relaxed); check(cancelled)?;
+    let (operation, expected) = match operation {
+        Operation::Paste {operation, expected, ..} => {
+            let source = match operation.as_ref() {
+                Operation::Copy { source, .. } | Operation::Move { source, .. } => source,
+                _ => return Err("Unsupported clipboard operation".into()),
+            };
+            if Identity::read(source)?.stamp() != expected.stamp() {
+                return Err(format!("{} changed after it was copied or cut", source.display()));
+            }
+            (*operation, Some(expected))
+        }
+        other => (other, None),
+    };
     match operation {
+        Operation::Paste {..} => unreachable!(),
         Operation::CreateFolder {parent,name} => {
             name_valid(&name)?; if !parent.is_absolute() { return Err("Folder must be absolute".into()); }
-            let target=parent.join(name); fs::create_dir(&target).map_err(|e|e.to_string())?; Ok(done(target,"Folder created"))
+            let target=parent.join(name); fs::create_dir(&target).map_err(|e|e.to_string())?; let identity=Identity::read(&target)?.capture_tree(&target,cancelled); Ok(done(target,"Folder created",identity))
         },
         Operation::Rename {source,name} => {
             safe_path(&source)?; name_valid(&name)?;
-            let target=source.parent().unwrap().join(name); check(cancelled)?; rename_safe(&source,&target)?; Ok(done(target,"Item renamed"))
+            let target=source.parent().unwrap().join(name); check(cancelled)?; let identity=Identity::read(&source)?; rename_checked(&source,&target,&identity)?; Ok(done(target,"Item renamed",identity))
         },
         Operation::Move {source,directory,conflict} => {
             safe_path(&source)?; if !directory.is_absolute() { return Err("Destination must be absolute".into()); }
             check(cancelled)?;
-            let Some((target, replaced)) = settle(&source, &directory, conflict, cancelled)? else { return Ok(skipped(source)) };
-            rename_safe(&source,&target)?; Ok(Completed { replaced, ..done(target,"Item moved") })
+            publish(&source, &source, &directory, conflict, cancelled, "Item moved", expected)
         },
-        Operation::Copy {source,directory,conflict} => copy_staged(&source,&directory,conflict,cancelled,progress),
+        Operation::Copy {source,directory,conflict} => copy_staged(&source,&directory,conflict,cancelled,progress,expected.as_ref()),
         Operation::Trash {source} => trash_at(&source,&trash_root().ok_or("Home directory is unavailable")?,cancelled),
         Operation::Compress {sources,archive} => compress(&sources,&archive,cancelled),
         Operation::Extract {archive} => extract(&archive,cancelled),
         Operation::Restore {source} => restore_at(&source,&trash_root().ok_or("Home directory is unavailable")?,cancelled),
+        Operation::Undo {source, expected, target} => match target {
+            UndoTarget::Trash => {
+                expected.verify_tree(&source,cancelled)?;
+                trash_checked(&source,&trash_root().ok_or("Home directory is unavailable")?,cancelled,&expected)
+            },
+            UndoTarget::Restore => restore_checked(&source,&trash_root().ok_or("Home directory is unavailable")?,cancelled,&expected),
+            UndoTarget::Replace {backup, previous, original} => undo_replacement(&source,&expected,&backup,&previous,
+                original.as_deref(),&trash_root().ok_or("Home directory is unavailable")?,cancelled),
+            UndoTarget::Relocate(original) => {
+                check(cancelled)?;
+                rename_checked(&source,&original,&expected)?;
+                Ok(done(original,"Item returned to its original location",expected))
+            }
+        },
     }
 }
-fn copy_staged(source:&Path,directory:&Path,conflict:Conflict,cancelled:&AtomicBool,progress:&AtomicU64)->Result<Completed,String> {
+fn copy_staged(source:&Path,directory:&Path,conflict:Conflict,cancelled:&AtomicBool,progress:&AtomicU64,expected:Option<&Identity>)->Result<Completed,String> {
     safe_path(source)?; if !directory.is_absolute() { return Err("Destination must be absolute".into()); }
     let directory=fs::canonicalize(directory).map_err(|e|e.to_string())?;
     let name = source.file_name().ok_or("Missing source name")?;
@@ -127,13 +402,29 @@ fn copy_staged(source:&Path,directory:&Path,conflict:Conflict,cancelled:&AtomicB
     }
     let stage=tempfile::Builder::new().prefix(".desui-copy-").tempdir_in(&directory).map_err(|e|e.to_string())?;
     let payload=stage.path().join("payload"); let mut count=0;
-    copy_node(source,&payload,0,&mut count,cancelled,progress)?;
-    check(cancelled)?;
-    // Settle the name only once the copy is whole, so a replacement happens last.
-    let Some((target, replaced)) = settle(source, &directory, conflict, cancelled)? else { return Ok(skipped(source.to_path_buf())) };
-    rename_safe(&payload,&target)?; Ok(Completed { replaced, ..done(target,"Item copied") })
+    let mut modes = Vec::new();
+    copy_node(source,&payload,0,&mut count,cancelled,progress,&mut modes)?;
+    // Children first: a read-only parent is sealed only after its children.
+    // Restore write/traverse access before TempDir cleanup on any failed publish.
+    let result = (|| {
+        for (path,mode) in &modes {
+            check(cancelled)?;
+            fs::set_permissions(path,fs::Permissions::from_mode(*mode)).map_err(|e|e.to_string())?;
+        }
+        if let Some(expected) = expected {
+            if Identity::read(source)?.stamp() != expected.stamp() { return Err("The clipboard source changed during the copy".into()); }
+        }
+        publish(&payload,source,&directory,conflict,cancelled,"Item copied",None)
+    })();
+    if payload.exists() {
+        for (path,_) in modes.iter().rev() {
+            let _ = fs::set_permissions(path,fs::Permissions::from_mode(0o700));
+        }
+    }
+    result
 }
-fn copy_node(source:&Path,target:&Path,depth:usize,count:&mut usize,cancelled:&AtomicBool,progress:&AtomicU64)->Result<(),String> {
+fn copy_node(source:&Path,target:&Path,depth:usize,count:&mut usize,cancelled:&AtomicBool,progress:&AtomicU64,
+             modes:&mut Vec<(PathBuf,u32)>)->Result<(),String> {
     check(cancelled)?; *count+=1;
     if depth>128 || *count>100_000 { return Err("Copy exceeds the folder depth or entry limit".into()); }
     let meta=fs::symlink_metadata(source).map_err(|e|e.to_string())?;
@@ -147,9 +438,9 @@ fn copy_node(source:&Path,target:&Path,depth:usize,count:&mut usize,cancelled:&A
         let pinned=PathBuf::from(format!("/proc/self/fd/{}",fd.as_raw_fd()));
         for entry in fs::read_dir(&pinned).map_err(|e|e.to_string())? {
             let entry=entry.map_err(|e|e.to_string())?;
-            copy_node(&pinned.join(entry.file_name()),&target.join(entry.file_name()),depth+1,count,cancelled,progress)?;
+            copy_node(&pinned.join(entry.file_name()),&target.join(entry.file_name()),depth+1,count,cancelled,progress,modes)?;
         }
-        // Keep copied directories private and writable so failed staging can always be cleaned.
+        modes.push((target.to_owned(),meta.permissions().mode() & 0o777));
     } else if meta.is_file() {
         let fd=rustix::fs::open(source,rustix::fs::OFlags::RDONLY|rustix::fs::OFlags::NOFOLLOW|rustix::fs::OFlags::NONBLOCK|rustix::fs::OFlags::CLOEXEC,rustix::fs::Mode::empty()).map_err(|e|e.to_string())?;
         let mut input=File::from(fd); if !input.metadata().map_err(|e|e.to_string())?.is_file() { return Err("Source changed to an unsupported file type".into()); }
@@ -190,21 +481,38 @@ fn protect_trash_storage(source:&Path,root:&Path)->Result<(),String> {
     }
     Ok(())
 }
-fn trash_at(source:&Path,root:&Path,cancelled:&AtomicBool)->Result<Completed,String> {
-    safe_path(source)?; check(cancelled)?; protect_trash_storage(source,root)?; private_dir(root)?; let files=root.join("files");let info=root.join("info");private_dir(&files)?;private_dir(&info)?;
+fn reserve_trash(source:&Path, root:&Path)->Result<(PathBuf,PathBuf),String> {
+    safe_path(source)?; protect_trash_storage(source,root)?; private_dir(root)?;
+    let files=root.join("files");let info=root.join("info");private_dir(&files)?;private_dir(&info)?;
     let original=fs::canonicalize(source.parent().ok_or("Missing source parent")?).map_err(|e|e.to_string())?.join(source.file_name().ok_or("Missing source name")?);
     let mut record=tempfile::Builder::new().prefix("desui-").suffix(".trashinfo").tempfile_in(&info).map_err(|e|e.to_string())?;
     let encoded=original.as_os_str().as_bytes().iter().map(|&b|if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) { (b as char).to_string() } else {format!("%{b:02X}")}).collect::<String>();
     write!(record,"[Trash Info]\nPath={}\nDeletionDate={}\n",encoded,chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")).map_err(|e|e.to_string())?;
     record.as_file().sync_all().map_err(|e|e.to_string())?;
     let name=record.path().file_name().unwrap().to_string_lossy().trim_end_matches(".trashinfo").to_string(); let target=files.join(name);
-    check(cancelled)?;
-    // Persist metadata before touching the source: even metadata setup failures preserve it.
     let (_,metadata_path)=record.keep().map_err(|e|format!("Cannot save Trash metadata: {e}"))?;
-    if let Err(error)=check(cancelled).and_then(|()|rename_safe(source,&target)) {
+    Ok((target,metadata_path))
+}
+
+fn trash_at(source:&Path,root:&Path,cancelled:&AtomicBool)->Result<Completed,String> {
+    trash_checked(source,root,cancelled,&Identity::read(source)?)
+}
+
+fn trash_checked(source:&Path,root:&Path,cancelled:&AtomicBool,expected:&Identity)->Result<Completed,String> {
+    check(cancelled)?;
+    expected.verify(source)?;
+    let (target, metadata_path) = reserve_trash(source,root)?;
+    if let Err(error)=check(cancelled).and_then(|()|rename_checked(source,&target,expected)) {
         let _=fs::remove_file(metadata_path); return Err(error);
     }
-    Ok(done(target,"Item moved to Trash"))
+    if expected.undo_tree.is_some() {
+        if let Err(error) = expected.verify_tree(&target,cancelled) {
+            rename_checked(&target,source,expected).map_err(|e|format!("{error}. Recovery needed: {e}"))?;
+            let _ = fs::remove_file(metadata_path);
+            return Err(error);
+        }
+    }
+    Ok(done(target,"Item moved to Trash",expected.clone()))
 }
 /// The archive formats Files makes and opens.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -227,23 +535,56 @@ impl Archive {
 }
 /// Runs a packing tool, stopping it when cancelled.
 fn run_tool(mut command: std::process::Command, cancelled: &AtomicBool) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
+    let mut child = command.process_group(0).stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
         .spawn().map_err(|e| format!("{program} could not run: {e}. Install it to use this format."))?;
-    loop {
-        if cancelled.load(Ordering::Relaxed) { let _ = child.kill(); let _ = child.wait(); return Err("Operation cancelled".into()); }
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) if status.success() => return Ok(()),
-            Some(status) => {
-                let mut error = String::new();
-                if let Some(mut stderr) = child.stderr.take() { let _ = stderr.read_to_string(&mut error); }
-                let line = error.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-                return Err(if line.is_empty() { format!("{program} failed ({status})") } else { format!("{program}: {line}") });
-            },
-            None => std::thread::sleep(std::time::Duration::from_millis(40)),
+    let mut stderr = child.stderr.take().expect("requested piped stderr");
+    let result = (|| {
+        rustix::fs::fcntl_setfl(&stderr, rustix::fs::OFlags::NONBLOCK).map_err(|e| e.to_string())?;
+        let mut tail = Vec::new();
+        let mut buf = [0;8192];
+        let mut status = None;
+        loop {
+            check(cancelled)?;
+            match stderr.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    let excess = (tail.len() + n).saturating_sub(buf.len());
+                    tail.drain(..excess);
+                    tail.extend_from_slice(&buf[..n]);
+                    continue;
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.to_string()),
+                _ => {},
+            }
+            // Drain once more after observing exit; the last write may have
+            // happened between a nonblocking read and the exit notification.
+            if let Some(code) = status { break Ok((code,tail)); }
+            status = child.try_wait().map_err(|e|e.to_string())?;
+            if status.is_none() { std::thread::sleep(std::time::Duration::from_millis(12)); }
         }
-    }
+    })();
+    let (status,tail) = match result {
+        Ok(value) => value,
+        Err(error) => {
+            if child.try_wait().ok().flatten().is_none() {
+                if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
+                    let _ = rustix::process::kill_process_group(group,rustix::process::Signal::KILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(error);
+        }
+    };
+    if status.success() { return Ok(()); }
+    let text = String::from_utf8_lossy(&tail);
+    let last = text.lines().rev().map(str::trim).find(|line|!line.is_empty()).unwrap_or("");
+    Err(if last.is_empty() {format!("{program} failed ({status})")} else {format!("{program}: {last}")})
 }
+
 fn compress(sources: &[PathBuf], archive: &Path, cancelled: &AtomicBool) -> Result<Completed, String> {
     let directory = archive.parent().ok_or("Missing archive folder")?;
     if sources.is_empty() { return Err("Nothing to compress".into()); }
@@ -270,8 +611,8 @@ fn compress(sources: &[PathBuf], archive: &Path, cancelled: &AtomicBool) -> Resu
     run_tool(command, cancelled)?;
     let made = packed;
     let target = free_name(directory, archive.file_name().ok_or("Missing archive name")?);
-    check(cancelled)?; rename_safe(&made, &target)?;
-    Ok(done(target, "Archive created"))
+    check(cancelled)?; let identity = Identity::read(&made)?; rename_checked(&made, &target, &identity)?;
+    Ok(done(target, "Archive created", identity))
 }
 fn extract(archive: &Path, cancelled: &AtomicBool) -> Result<Completed, String> {
     safe_path(archive)?;
@@ -288,50 +629,43 @@ fn extract(archive: &Path, cancelled: &AtomicBool) -> Result<Completed, String> 
     check(cancelled)?;
     // One folder inside comes out as itself; anything else goes in a folder named for the archive.
     let inside: Vec<_> = fs::read_dir(stage.path()).map_err(|e| e.to_string())?.flatten().collect();
-    let target = match inside.as_slice() {
+    let (target,identity) = match inside.as_slice() {
         [only] if only.file_type().is_ok_and(|t| t.is_dir()) => {
             let target = free_name(directory, &only.file_name());
-            rename_safe(&only.path(), &target)?;
-            target
+            let identity = Identity::read(&only.path())?.capture_tree(&only.path(),cancelled);
+            check(cancelled)?;
+            rename_checked(&only.path(), &target, &identity)?;
+            (target,identity)
         },
         _ => {
             let target = free_name(directory, std::ffi::OsStr::new(&Archive::stem(archive)));
-            let kept = stage.keep();
-            if let Err(error) = rename_safe(&kept, &target) { let _ = fs::remove_dir_all(&kept); return Err(error); }
-            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
-            target
+            let _ = fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o755));
+            let identity = Identity::read(stage.path())?.capture_tree(stage.path(),cancelled);
+            check(cancelled)?;
+            rename_checked(stage.path(), &target, &identity)?;
+            (target,identity)
         },
     };
-    Ok(done(target, "Archive extracted"))
+    Ok(done(target, "Archive extracted", identity))
 }
 /// What puts a finished operation back as it was, in the order to run it; empty
 /// when there is nothing to put back.
 pub fn reverse(operation: &Operation, completed: &Completed) -> Vec<Operation> {
-    if completed.skipped { return Vec::new(); }
-    let mut steps = match operation {
-        Operation::CreateFolder { .. } => vec![Operation::Trash { source: completed.path.clone() }],
-        Operation::Rename { source, .. } => match source.file_name() {
-            Some(name) => vec![Operation::Rename { source: completed.path.clone(), name: name.to_string_lossy().into_owned() }],
-            None => Vec::new(),
-        },
-        Operation::Copy { .. } => vec![Operation::Trash { source: completed.path.clone() }],
-        Operation::Move { source, .. } => {
-            let Some(parent) = source.parent() else { return Vec::new() };
-            let mut steps = vec![Operation::Move { source: completed.path.clone(), directory: parent.to_path_buf(), conflict: Conflict::Ask }];
-            if completed.path.file_name() != source.file_name() {
-                if let (Some(moved), Some(name)) = (completed.path.file_name(), source.file_name()) {
-                    steps.push(Operation::Rename { source: parent.join(moved), name: name.to_string_lossy().into_owned() });
-                }
-            }
-            steps
-        },
-        Operation::Trash { .. } => vec![Operation::Restore { source: completed.path.clone() }],
-        Operation::Restore { .. } => vec![Operation::Trash { source: completed.path.clone() }],
-        Operation::Compress { .. } | Operation::Extract { .. } => vec![Operation::Trash { source: completed.path.clone() }],
+    let operation = operation.inner();
+    let Some(identity) = &completed.identity else { return Vec::new(); };
+    let target = match operation {
+        Operation::Rename {source,..} | Operation::Move {source,..} => UndoTarget::Relocate(source.clone()),
+        Operation::Trash {..} => UndoTarget::Restore,
+        Operation::Paste {..} | Operation::Undo {..} => return Vec::new(),
+        Operation::Copy {..} | Operation::CreateFolder {..} | Operation::Restore {..}
+            | Operation::Compress {..} | Operation::Extract {..} => UndoTarget::Trash,
     };
-    // What a replacement sent to Trash comes back once its place is free again.
-    if let Some(trashed) = &completed.replaced { steps.push(Operation::Restore { source: trashed.clone() }); }
-    steps
+    let target = if let Some((backup,previous)) = &completed.replaced {
+        UndoTarget::Replace {backup:backup.clone(),previous:previous.clone(), original:match operation {
+            Operation::Move {source,..} => Some(source.clone()), _ => None,
+        }}
+    } else { target };
+    vec![Operation::Undo { source:completed.path.clone(), expected:identity.clone(), target }]
 }
 fn trash_root() -> Option<PathBuf> {
     std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p|p.is_absolute())
@@ -395,12 +729,16 @@ fn read_trash_entry(source:&Path,root:&Path)->Result<(PathBuf,PathBuf,PathBuf),S
     Ok((source,metadata_path,original))
 }
 fn restore_at(source:&Path,root:&Path,cancelled:&AtomicBool)->Result<Completed,String> {
+    restore_checked(source,root,cancelled,&Identity::read(source)?)
+}
+fn restore_checked(source:&Path,root:&Path,cancelled:&AtomicBool,expected:&Identity)->Result<Completed,String> {
     check(cancelled)?;
     let (source,metadata_path,original)=read_trash_entry(source,root)?;
     if !original.parent().ok_or("Missing original parent")?.is_dir() {return Err("The original parent folder no longer exists; restore it first".into());}
-    check(cancelled)?;rename_safe(&source,&original)?;
+    check(cancelled)?;rename_checked(&source,&original,expected)?;
     let message=if fs::remove_file(&metadata_path).is_ok() {"Item restored from Trash"} else {"Item restored; old Trash metadata could not be removed"};
-    Ok(done(original,message))
+    let identity=expected.clone().capture_tree(&original,cancelled);
+    Ok(done(original,message,identity))
 }
 
 fn trash_original_name_at(source:&Path,root:&Path)->Option<std::ffi::OsString> {
@@ -447,14 +785,193 @@ mod tests {
         // Replacing sends the old one to Trash, and undoing brings it back.
         let operation = Operation::Copy { source: p.join("in/report.pdf"), directory: p.join("out"), conflict: Conflict::Replace };
         let target = fs::canonicalize(p.join("out")).unwrap().join("report.pdf");
-        let trashed = trash_at(&target, &root, &AtomicBool::new(false)).unwrap();
-        let replaced = Completed { path: target.clone(), message: String::new(), replaced: Some(trashed.path.clone()), skipped: false };
-        assert_eq!(reverse(&operation, &replaced), vec![Operation::Trash { source: target.clone() }, Operation::Restore { source: trashed.path }]);
-        let moved = Completed { path: p.join("out/notes (2).txt"), message: String::new(), replaced: None, skipped: false };
-        assert_eq!(reverse(&Operation::Move { source: p.join("in/notes.txt"), directory: p.join("out"), conflict: Conflict::KeepBoth }, &moved),
-            vec![Operation::Move { source: p.join("out/notes (2).txt"), directory: p.join("in"), conflict: Conflict::Ask }, Operation::Rename { source: p.join("in/notes (2).txt"), name: "notes.txt".into() }]);
+        let incoming=p.join("in/staged-copy"); fs::copy(p.join("in/report.pdf"),&incoming).unwrap();
+        let replaced=publish_replacement(&incoming,&p.join("in/report.pdf"),&target,&root,&AtomicBool::new(false),
+            "Copied",Identity::read(&incoming).unwrap()).unwrap();
+        let Operation::Undo {expected,target:UndoTarget::Replace {backup,previous,original:None},..} =
+            reverse(&operation,&replaced).pop().unwrap() else {panic!("expected replace undo")};
+        assert_eq!(fs::read(&target).unwrap(),b"new");
+        undo_replacement(&target,&expected,&backup,&previous,None,&root,&AtomicBool::new(false)).unwrap();
+        assert_eq!(fs::read(&target).unwrap(),b"old");
+        assert_eq!(fs::read(backup).unwrap(),b"new");
+        let moved = run(Operation::Move {source:both.path.clone(),directory:p.join("in"),conflict:Conflict::KeepBoth}).unwrap();
+        let undo = reverse(&Operation::Move {source:both.path.clone(),directory:p.join("in"),conflict:Conflict::KeepBoth},&moved);
+        run(undo.into_iter().next().unwrap()).unwrap();
+        assert_eq!(fs::read(&both.path).unwrap(), b"new");
         assert!(reverse(&operation, &skipped(p.join("x"))).is_empty());
     }
+    #[test]
+    fn replace_rejects_missing_or_cancelled_source_and_keeps_the_destination() {
+        let dir=tempfile::tempdir().unwrap();
+        let source=dir.path().join("missing");
+        let target=dir.path().join("existing");
+        let root=dir.path().join("trash");
+        fs::write(&target,b"keep").unwrap();
+        fs::write(&source,b"incoming").unwrap();
+        let id=Identity::read(&source).unwrap();
+        let cancel=AtomicBool::new(true);
+        assert!(publish_replacement(&source,&source,&target,&root,&cancel,"moved",id.clone()).is_err());
+        assert_eq!(fs::read(&source).unwrap(),b"incoming");
+        fs::rename(&source,dir.path().join("renamed")).unwrap();
+        assert!(publish_replacement(&source,&source,&target,&root,&AtomicBool::new(false),"moved",id).is_err());
+        assert_eq!(fs::read(&target).unwrap(),b"keep");
+    }
+
+    #[test]
+    fn cross_device_exchange_returns_the_incoming_item_and_preserves_the_destination() {
+        let dir=tempfile::tempdir().unwrap();
+        let Ok(remote)=tempfile::tempdir_in("/dev/shm") else {return};
+        if dir.path().metadata().unwrap().dev()==remote.path().metadata().unwrap().dev() {return;}
+        let source=dir.path().join("report");
+        let target=remote.path().join("report");
+        let root=dir.path().join("trash");
+        fs::write(&source,b"incoming").unwrap();
+        fs::write(&target,b"old").unwrap();
+        let id=Identity::read(&source).unwrap();
+        assert!(publish_replacement(&source,&source,&target,&root,&AtomicBool::new(false),"Moved",id).is_err());
+        assert_eq!(fs::read(&source).unwrap(),b"incoming");
+        assert_eq!(fs::read(&target).unwrap(),b"old");
+        assert_eq!(fs::read_dir(root.join("files")).unwrap().count(),0);
+        assert_eq!(fs::read_dir(root.join("info")).unwrap().count(),0);
+    }
+
+    #[test]
+    fn undo_refuses_a_new_file_at_the_old_name_and_an_edited_copy() {
+        let dir=tempfile::tempdir().unwrap();
+        let source=dir.path().join("report");
+        let destination=dir.path().join("out");fs::create_dir(&destination).unwrap();
+        fs::write(&source,b"first").unwrap();
+        let copy=Operation::Copy{source,directory:destination,conflict:Conflict::Ask};
+        let made=run(copy.clone()).unwrap();
+        let undo=reverse(&copy,&made).pop().unwrap();
+        let moved=dir.path().join("moved original copy");
+        fs::rename(&made.path,&moved).unwrap();fs::write(&made.path,b"other").unwrap();
+        assert!(run(undo.clone()).is_err());
+        assert_eq!(fs::read(&made.path).unwrap(),b"other");
+        fs::remove_file(&made.path).unwrap();fs::rename(&moved,&made.path).unwrap();
+        fs::write(&made.path,b"edited in place").unwrap();
+        assert!(run(undo).is_err());
+        assert_eq!(fs::read(&made.path).unwrap(),b"edited in place");
+    }
+
+    #[test]
+    fn undo_copy_and_extract_refuse_nested_edits_even_if_the_top_directory_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let nested = project.join("sub/edited.txt");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, b"first").unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let archive = out.join("dataset.tar.gz");
+        let made = run(Operation::Compress {sources: vec![project.clone()], archive: dir.path().join("dataset.tar.gz")}).unwrap();
+        fs::rename(made.path,&archive).unwrap();
+        let copied_to = dir.path().join("copied");
+        fs::create_dir(&copied_to).unwrap();
+        for operation in [Operation::Copy {source: project, directory: copied_to, conflict: Conflict::Ask},
+                          Operation::Extract {archive}] {
+            let made = run(operation.clone()).unwrap();
+            let undo = reverse(&operation,&made).pop().unwrap();
+            let identity = Identity::read(&made.path).unwrap();
+            let edited = made.path.join("sub/edited.txt");
+            fs::write(&edited,b"other").unwrap();
+            // This is the case the old top-level metadata check could not see.
+            assert!(identity.verify(&made.path).is_ok());
+            assert!(run(undo).err().unwrap().contains("have changed"));
+            assert_eq!(fs::read(edited).unwrap(),b"other");
+        }
+    }
+
+    #[test]
+    fn undo_replace_checks_nested_edits_on_both_sides_before_exchanging() {
+        for edit_backup in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let incoming = dir.path().join("incoming");
+            let target = dir.path().join("existing");
+            let root = dir.path().join("trash");
+            for path in [&incoming,&target] { fs::create_dir_all(path.join("sub")).unwrap(); }
+            fs::write(incoming.join("sub/page"),"new").unwrap();
+            fs::write(target.join("sub/page"),"old").unwrap();
+            let cancel = AtomicBool::new(false);
+            let made = publish_replacement(&incoming,&incoming,&target,&root,&cancel,"replace",Identity::read(&incoming).unwrap()).unwrap();
+            let (backup,previous) = made.replaced.as_ref().unwrap();
+            let edited = if edit_backup {backup} else {&target};
+            fs::write(edited.join("sub/page"),"changed").unwrap();
+            let result = undo_replacement(&target,made.identity.as_ref().unwrap(),backup,previous,None,&root,&cancel);
+            assert!(result.err().unwrap().contains("have changed"));
+            assert_eq!(fs::read_to_string(target.join("sub/page")).unwrap(),if edit_backup {"new"} else {"changed"});
+            assert_eq!(fs::read_to_string(backup.join("sub/page")).unwrap(),if edit_backup {"changed"} else {"old"});
+        }
+    }
+
+    #[test]
+    fn folders_over_the_undo_budget_remain_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        fs::create_dir(&path).unwrap();
+        File::create(path.join("sparse")).unwrap().set_len(64*1024*1024+1).unwrap();
+        let cancel = AtomicBool::new(false);
+        let expected = Identity::read(&path).unwrap().capture_tree(&path,&cancel);
+        let undo = Operation::Undo {source:path.clone(),expected,target:UndoTarget::Trash};
+        assert!(run(undo).err().unwrap().contains("64 MiB"));
+        assert!(path.join("sparse").exists());
+    }
+
+    #[test]
+    fn undo_move_replace_preserves_occupied_or_missing_inputs_and_returns_both_items() {
+        let dir=tempfile::tempdir().unwrap();
+        let source=dir.path().join("source");let target=dir.path().join("target");let root=dir.path().join("trash");
+        fs::write(&source,b"new").unwrap();fs::write(&target,b"old").unwrap();
+        let id=Identity::read(&source).unwrap();
+        let cancel=AtomicBool::new(false);
+        let made=publish_replacement(&source,&source,&target,&root,&cancel,"moved",id.clone()).unwrap();
+        let (backup,old)=made.replaced.unwrap();
+        fs::write(&source,b"new occupant").unwrap();
+        assert!(undo_replacement(&target,&id,&backup,&old,Some(&source),&root,&cancel).is_err());
+        assert_eq!(fs::read(&target).unwrap(),b"new");assert_eq!(fs::read(&source).unwrap(),b"new occupant");
+        fs::remove_file(&source).unwrap();
+        let elsewhere=dir.path().join("elsewhere");
+        fs::rename(&backup,&elsewhere).unwrap();
+        assert!(undo_replacement(&target,&id,&backup,&old,Some(&source),&root,&cancel).is_err());
+        assert_eq!(fs::read(&target).unwrap(),b"new");assert!(!source.exists());
+        fs::rename(&elsewhere,&backup).unwrap();
+        undo_replacement(&target,&id,&backup,&old,Some(&source),&root,&cancel).unwrap();
+        assert_eq!(fs::read(&target).unwrap(),b"old");assert_eq!(fs::read(&source).unwrap(),b"new");
+    }
+
+    #[test]
+    fn copies_directory_modes_and_cleans_read_only_staging_on_conflict() {
+        let dir=tempfile::tempdir().unwrap();
+        let source=dir.path().join("shared");let output=dir.path().join("out");
+        fs::create_dir_all(source.join("readonly")).unwrap();fs::create_dir(&output).unwrap();
+        fs::write(source.join("readonly/file"),b"content").unwrap();
+        fs::set_permissions(&source,fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(source.join("readonly"),fs::Permissions::from_mode(0o555)).unwrap();
+        let copy=|conflict|run(Operation::Copy{source:source.clone(),directory:output.clone(),conflict});
+        let made=copy(Conflict::Ask).unwrap();
+        assert_eq!(made.path.metadata().unwrap().mode() & 0o777,0o750);
+        assert_eq!(made.path.join("readonly").metadata().unwrap().mode() & 0o777,0o555);
+        assert!(copy(Conflict::Skip).unwrap().skipped);
+        assert_eq!(fs::read_dir(&output).unwrap().count(),1);
+        for folder in [&source,&made.path] {fs::set_permissions(folder.join("readonly"),fs::Permissions::from_mode(0o700)).unwrap();}
+    }
+
+    #[test]
+    fn archivers_can_report_more_than_a_pipeful_and_keep_the_last_diagnostic() {
+        let cancelled=std::sync::Arc::new(AtomicBool::new(false));
+        let signal=cancelled.clone();
+        let (tx,rx)=std::sync::mpsc::channel();
+        let worker=std::thread::spawn(move||{
+            let mut writer=std::process::Command::new("sh");
+            writer.args(["-c","head -c 4194304 /dev/zero >&2; printf '\\nfixture final diagnostic\\n' >&2; exit 9"]);
+            let _=tx.send(run_tool(writer,&signal));
+        });
+        let result=rx.recv_timeout(std::time::Duration::from_secs(8));
+        cancelled.store(true,Ordering::Relaxed);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(),Err("sh: fixture final diagnostic".into()));
+    }
+
     #[test]
     fn compress_then_extract_round_trips_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();

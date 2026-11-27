@@ -390,6 +390,19 @@ impl TermTab {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
 
+    /// Verify the actual running shell's directory. Some PTY implementations fall
+    /// back to HOME when the requested path disappears during startup.
+    pub fn check_initial_directory(&self, expected: &std::fs::Metadata) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let pid = self.pane_pid.or_else(|| self.child.process_id());
+        let current = pid.and_then(|p| std::fs::metadata(format!("/proc/{p}/cwd")).ok());
+        if current.is_some_and(|m| m.dev() == expected.dev() && m.ino() == expected.ino()) { return Ok(()); }
+        if let (Some(id), Ok(Some(dir))) = (&self.persistent_id, des_common::terminal::directory()) {
+            persistent::rollback(&dir, id);
+        }
+        Err("The terminal did not start in the requested folder.".into())
+    }
+
     fn foreground_pid(&self) -> Option<u32> {
         match self.pane_pid {
             Some(pid) => persistent::foreground_pid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?),
@@ -1282,6 +1295,16 @@ mod tests {
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn files_terminal_checks_the_live_pty_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("project ' with spaces");
+        std::fs::create_dir(&selected).unwrap();
+        let tab = TermTab::spawn_command(&["/bin/sleep".into(),"15".into()], &selected, Default::default(), 100).unwrap();
+        assert!(tab.check_initial_directory(&selected.metadata().unwrap()).is_ok());
+        assert!(tab.check_initial_directory(&root.path().metadata().unwrap()).is_err());
     }
 
     #[test]

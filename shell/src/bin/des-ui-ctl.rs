@@ -21,6 +21,7 @@ Asks the DEs-UI shell of this login session for one of these:
   settings [section]                     open the settings, at a section
   open-folder <JSON path>                open a folder in Files
   reveal-file <JSON path>                select a file or folder in Files
+  terminal-here <JSON path>              open a terminal tab in this folder
   companion-terminal <session>           open a terminal owned by Des
   music toggle|next|prev                 control the music player
   panel left|right|bottom [open|collapse] set a panel state, or toggle it when omitted

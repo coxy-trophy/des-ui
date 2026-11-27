@@ -1174,6 +1174,7 @@ dependencies = [
  "rustix 1.1.5",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo 0.38.4",
  "tempfile",
  "vt100",

@@ -72,21 +72,8 @@ impl App {
             let over = self.file_work.finished(self.file_job_batch, &task.operation, &result);
             match result {
                 Ok(completed) => {
-                    let source = match &task.operation {
-                        file_ops::Operation::CreateFolder { .. } | file_ops::Operation::Compress { .. } | file_ops::Operation::Extract { .. } => None,
-                        file_ops::Operation::Rename { source, .. } | file_ops::Operation::Copy { source, .. } |
-                        file_ops::Operation::Move { source, .. } | file_ops::Operation::Trash { source } |
-                        file_ops::Operation::Restore { source } => Some(source.clone()),
-                    };
-                    if let (Some(source), Some(clip), false) = (source, self.file_clipboard.as_mut(), completed.skipped) {
-                        if let Some(at) = clip.sources.iter().position(|s| *s == source) {
-                            match task.operation {
-                                file_ops::Operation::Rename { .. } | file_ops::Operation::Restore { .. } => clip.sources[at] = completed.path.clone(),
-                                file_ops::Operation::Move { .. } | file_ops::Operation::Trash { .. } => { clip.sources.remove(at); },
-                                _ => {},
-                            }
-                            if clip.sources.is_empty() { self.file_clipboard = None; }
-                        }
+                    if let Err(error) = self.file_clipboard.finished(&task.operation, &completed) {
+                        self.notices.post("File clipboard", &error, false);
                     }
                     if let Some(browser) = &mut self.files_browser { browser.operation_result(ctx, Ok(&completed.message)); }
                     if let Some(label) = over.filter(|_| self.files_browser.is_none()) { self.notices.post("Files", &format!("Done: {label}"), false); }

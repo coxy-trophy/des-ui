@@ -2,7 +2,7 @@
 //! a name already taken stops the queue until someone chooses; and every finished
 //! batch remembers how to put things back, for undo.
 
-use crate::file_ops::{Completed, Conflict, Operation};
+use crate::file_ops::{Completed, Conflict, Operation, UndoTarget};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -59,7 +59,8 @@ fn name(path: &Path) -> String { path.file_name().map(|n| n.to_string_lossy().in
 
 /// One operation, as a person would say it.
 pub fn describe(operation: &Operation) -> String {
-    match operation {
+    match operation.inner() {
+        Operation::Paste { .. } => unreachable!(),
         Operation::CreateFolder { name, .. } => format!("Create folder {name}"),
         Operation::Rename { source, name: new } => format!("Rename {} to {new}", name(source)),
         Operation::Copy { source, directory, .. } => format!("Copy {} to {}", name(source), name(directory)),
@@ -70,6 +71,12 @@ pub fn describe(operation: &Operation) -> String {
             many => format!("Compress {} items into {}", many.len(), name(archive)),
         },
         Operation::Extract { archive } => format!("Extract {}", name(archive)),
+        Operation::Undo { source, target, .. } => match target {
+            UndoTarget::Trash => format!("Undo: move {} to Trash",name(source)),
+            UndoTarget::Restore => "Undo: restore from Trash".into(),
+            UndoTarget::Replace {..} => format!("Undo replacement of {}",name(source)),
+            UndoTarget::Relocate(path) => format!("Undo: return {} to {}",name(source),path.display()),
+        },
         Operation::Restore { source } => format!("Restore {}", crate::file_ops::trash_original_name(source).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name(source))),
     }
 }
@@ -80,7 +87,7 @@ fn describe_batch(operations: &[Operation]) -> String {
         [one] => describe(one),
         [first, ..] => {
             let count = operations.len();
-            match first {
+            match first.inner() {
                 Operation::Copy { directory, .. } => format!("Copy {count} items to {}", name(directory)),
                 Operation::Move { directory, .. } => format!("Move {count} items to {}", name(directory)),
                 Operation::Trash { .. } => format!("Move {count} items to Trash"),
@@ -113,18 +120,18 @@ impl Transfers {
         if self.running.is_some() || self.clash.is_some() { return Next::Waiting; }
         if self.paused { return if self.waiting.is_empty() { Next::Idle } else { Next::Waiting }; }
         let Some((batch, mut operation)) = self.waiting.pop_front() else { return Next::Idle };
-        if let Operation::Copy { conflict, .. } | Operation::Move { conflict, .. } = &mut operation {
+        if let Operation::Copy { conflict, .. } | Operation::Move { conflict, .. } = operation.inner_mut() {
             if *conflict == Conflict::Ask { if let Some(choice) = self.policy.get(&batch) { *conflict = *choice; } }
         }
         let target = crate::file_ops::target_of(&operation);
-        let (source, conflict) = match &operation {
+        let (source, conflict) = match operation.inner() {
             Operation::Copy { source, conflict, .. } | Operation::Move { source, conflict, .. } => (Some(source.clone()), *conflict),
             _ => (None, Conflict::Ask),
         };
         if let (Some(source), Some(target)) = (source, target) {
             let same = std::fs::canonicalize(&source).ok().is_some_and(|s| std::fs::canonicalize(&target).ok() == Some(s));
             if same {
-                match &mut operation {
+                match operation.inner_mut() {
                     Operation::Copy { conflict, .. } => *conflict = Conflict::KeepBoth,
                     _ => { self.recent_push(describe(&operation), true); return self.next(); },
                 }
@@ -141,7 +148,7 @@ impl Transfers {
     pub fn resolve(&mut self, choice: Conflict, all: bool) {
         let Some((batch, mut operation)) = self.clash.take() else { return };
         if all { self.policy.insert(batch, choice); }
-        if let Operation::Copy { conflict, .. } | Operation::Move { conflict, .. } = &mut operation { *conflict = choice; }
+        if let Operation::Copy { conflict, .. } | Operation::Move { conflict, .. } = operation.inner_mut() { *conflict = choice; }
         self.waiting.push_front((batch, operation));
     }
 
@@ -171,7 +178,7 @@ impl Transfers {
             },
         }
         let over = !self.waiting.iter().any(|(waiting, _)| *waiting == batch) && self.clash.as_ref().is_none_or(|(waiting, _)| *waiting != batch);
-        over.then(|| { self.policy.remove(&batch); self.labels.remove(&batch).unwrap_or_default() })
+        over.then(|| { self.policy.remove(&batch); self.undoing.retain(|id| *id != batch); self.labels.remove(&batch).unwrap_or_default() })
     }
 
     /// Queues the way back for the newest batch that has one.
@@ -201,7 +208,7 @@ impl Transfers {
             let source = operation_source(operation);
             let target = crate::file_ops::target_of(operation).unwrap_or_default();
             Clash { name: name(&source), incoming: stat(&source), existing: stat(&target),
-                more: self.waiting.iter().filter(|(waiting, op)| waiting == batch && matches!(op, Operation::Copy { .. } | Operation::Move { .. })).count() }
+                more: self.waiting.iter().filter(|(waiting, op)| waiting == batch && matches!(op.inner(), Operation::Copy { .. } | Operation::Move { .. })).count() }
         });
         View {
             running: self.running.as_ref().map(|(_, label)| label.clone()),
@@ -216,17 +223,23 @@ impl Transfers {
 }
 
 fn operation_source(operation: &Operation) -> PathBuf {
-    match operation {
+    match operation.inner() {
+        Operation::Paste { .. } => unreachable!(),
         Operation::CreateFolder { parent, name } => parent.join(name),
         Operation::Rename { source, .. } | Operation::Copy { source, .. } | Operation::Move { source, .. } | Operation::Trash { source } | Operation::Restore { source } => source.clone(),
         Operation::Compress { archive, .. } | Operation::Extract { archive } => archive.clone(),
+        Operation::Undo { source,.. } => source.clone(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn ok(path: PathBuf) -> Result<Completed, String> { Ok(Completed { path, message: String::new(), replaced: None, skipped: false }) }
+    fn ok(path: PathBuf) -> Result<Completed, String> {
+        crate::file_ops::execute(Operation::CreateFolder {parent:path.parent().unwrap().to_owned(),
+            name:path.file_name().unwrap().to_str().unwrap().into()},
+            &std::sync::atomic::AtomicBool::new(false),&std::sync::atomic::AtomicU64::new(0))
+    }
 
     #[test]
     fn a_taken_name_holds_the_queue_until_someone_chooses_for_the_rest() {
@@ -267,19 +280,20 @@ mod tests {
 
     #[test]
     fn undo_reverses_a_whole_batch_newest_first_and_is_not_undone_again() {
+        let dir = tempfile::tempdir().unwrap();
         let mut queue = Transfers::default();
         let trash = |n: &str| Operation::Trash { source: PathBuf::from("/home/you").join(n) };
         let batch = queue.enqueue(vec![trash("a"), trash("b")]);
         for (n, op) in [("1", trash("a")), ("2", trash("b"))] {
             let Next::Start(_, started) = queue.next() else { panic!() };
             assert_eq!(started, op);
-            queue.finished(batch, &started, &ok(PathBuf::from("/trash/files").join(n)));
+            queue.finished(batch, &started, &ok(dir.path().join(n)));
         }
         assert_eq!(queue.view(0).undo.as_deref(), Some("Move 2 items to Trash"));
         assert_eq!(queue.undo().as_deref(), Some("Move 2 items to Trash"));
         let Next::Start(back, first) = queue.next() else { panic!() };
-        assert_eq!(first, Operation::Restore { source: "/trash/files/2".into() }, "the newest comes back first");
-        queue.finished(back, &first, &ok("/home/you/b".into()));
+        assert!(matches!(&first,Operation::Undo {source,target:UndoTarget::Restore,..} if source == &dir.path().join("2")));
+        queue.finished(back, &first, &ok(dir.path().join("restored")));
         assert!(queue.view(0).undo.is_none(), "an undo is not itself undone");
     }
 
