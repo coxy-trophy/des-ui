@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from terminal_sessions import INSTRUCTIONS as TERMINAL_INSTRUCTIONS, TOOL as TERMINAL_TOOL, Terminals, TerminalError, call_arguments as terminal_arguments
+from terminal_sessions import INSTRUCTIONS as TERMINAL_INSTRUCTIONS, TOOL as TERMINAL_TOOL, APPROVAL_REQUIRED, Terminals, TerminalError, call_arguments as terminal_arguments
 from filesystem import INSTRUCTIONS as FILE_INSTRUCTIONS, TOOL as FILE_TOOL, LocalFiles, FileError, call_arguments as file_arguments
 from desktop import INSTRUCTIONS as DESKTOP_INSTRUCTIONS, TOOL as DESKTOP_TOOL, actions_from
 from projects import INSTRUCTIONS as PROJECT_INSTRUCTIONS, TOOL as PROJECT_TOOL, Projects, ProjectError, call_arguments
@@ -367,6 +367,8 @@ class Service:
         self.terminals = Terminals(store.path.parent, lambda value: self.files.path(value))
         self.voice_user_request = None
         self.project_poll_at = float('-inf')
+        self.terminal_alerted = set()
+        self.terminal_announced = set()
         self.provider = provider or Responses()
         self.clock = clock
         self.environment_key = environment_key if environment_key is not None else os.environ.get('OPENAI_API_KEY','')
@@ -551,6 +553,7 @@ class Service:
         self.voice_transcripts = []
         self.voice_message = None
         self.voice_user_request = None
+        self.terminal_announced.clear()
         try:
             desktop = self.voice_client_id is not None
             project_access = desktop and bool(self.projects.list_projects())
@@ -905,10 +908,35 @@ class Service:
         except (ValueError, TypeError, OSError, sqlite3.Error):
             return 'Des could not access that project file or background job.'
 
+    def notify_terminal_attention(self):
+        if not (self.config['enabled'] and self.config['desktop_enabled']):
+            self.terminal_alerted.clear()
+            self.terminal_announced.clear()
+            return
+        rows = self.terminals.attention()
+        active = {(row['id'], row['prompt']) for row in rows}
+        self.terminal_alerted.intersection_update(active)
+        self.terminal_announced.intersection_update(active)
+        can_announce = (self.voice_active and self.voice_client_id is not None
+                        and self.local_pending is None and self.desktop_task is None)
+        for row in rows:
+            key = (row['id'], row['prompt'])
+            folder = Path(row['folder']).name or 'the filesystem root'
+            reason = 'approval' if row['prompt'] == APPROVAL_REQUIRED else 'terminal input'
+            message = f'{row["topic"]} in {folder} is waiting for your {reason}.'
+            if key not in self.terminal_alerted:
+                self.emit({'type':'terminal_attention', 'text':message + ' Ask Des to open its terminal.'})
+                self.terminal_alerted.add(key)
+            if can_announce and key not in self.terminal_announced:
+                if self.voice.announce_terminal_attention(message):
+                    self.terminal_announced.add(key)
+                can_announce = False
+
     def pump(self):
         if self.clock() >= self.project_poll_at:
             self.project_poll_at = self.clock() + 1
             try:
+                self.notify_terminal_attention()
                 notices = self.projects.pending_notices() + self.terminals.notices()
                 for message in notices:
                     self.emit({'type':'project_notice','text':message})

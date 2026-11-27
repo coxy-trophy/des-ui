@@ -94,7 +94,7 @@ pub struct Companion {
     pending_wake: Option<u64>,
     project_name: String,
     project_path: String,
-    pub project_notices: Vec<String>,
+    pub job_notices: Vec<(String, bool)>,
     project_request: Option<Value>,
 }
 struct ScreenAttachment { jpeg: String, texture: egui::TextureHandle }
@@ -514,9 +514,12 @@ impl Companion {
                 }
             },
             Some("project_request") => self.project_request = Some(event),
-            Some("project_notice") => {
-                if let Some(message) = event["text"].as_str().filter(|_| self.project_notices.len() < 8) {
-                    self.project_notices.push(message.chars().take(400).collect());
+            Some("project_notice" | "terminal_attention") => {
+                if let Some(message) = event["text"].as_str() {
+                    let urgent = event["type"] == "terminal_attention";
+                    if urgent || self.job_notices.len() < 8 {
+                        self.job_notices.push((message.chars().take(400).collect(), urgent));
+                    }
                 }
             },
             Some("desktop_voice_result") => {

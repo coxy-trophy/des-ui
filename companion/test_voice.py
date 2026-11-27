@@ -104,6 +104,42 @@ class VoiceTests(unittest.TestCase):
         until(lambda: any(e.get('item', {}).get('call_id') == 'late' for e in self.socket.sent))
         self.assertEqual(len(calls), 2)
 
+    def test_idle_voice_announces_terminal_attention_without_authorizing_tools(self):
+        from terminal_sessions import TOOL
+
+        calls = []
+        self.voice.start([], 'Use eligible controls', 'secret', desktop=calls.append, tools=[TOOL])
+        until(lambda: self.socket.sent)
+        self.socket.event('session.started', session={'id':'test'})
+        until(lambda: self.voice.session.ready)
+        self.audio[0].capture(b'\x10\x10' * 240)
+        self.socket.event('session.input_transcript.delta', delta='Test the project.')
+        until(lambda: self.words)
+        message = 'Project tests need your approval.'
+        self.assertFalse(self.voice.announce_terminal_attention(message))
+        self.now += 3
+        self.assertTrue(self.voice.announce_terminal_attention(message))
+        until(lambda: any(event['type'] == 'response.create' for event in self.socket.sent))
+        event = next(event for event in self.socket.sent if event['type'] == 'response.item.create')
+        item = event['item']
+        self.assertEqual(item['role'], 'developer')
+        self.assertIn(message, item['content'][0]['text'])
+        self.assertFalse(self.voice.announce_terminal_attention(message))
+        self.socket.event('error', error={'client_event_id':event['event_id'], 'code':'invalid_event'})
+
+        def call(identifier):
+            item = {'type':'function_call', 'name':TOOL['name'], 'call_id':identifier}
+            self.socket.event('response.event', event={'type':'response.output_item.done', 'item':item})
+
+        call('from-notice')
+        until(lambda: any(event.get('item', {}).get('call_id') == 'from-notice' for event in self.socket.sent))
+        self.assertEqual(calls, [])
+        self.audio[0].capture(b'\x10\x10' * 240)
+        self.socket.event('session.input_transcript.delta', delta='Open it for me.')
+        call('user-takeover')
+        until(lambda: len(calls) == 1)
+        self.assertEqual(calls[0]['call_id'], 'user-takeover')
+
     def setUp(self):
         self.now = 100.
         self.events, self.words, self.audio = [], [], []
