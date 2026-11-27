@@ -543,7 +543,7 @@ impl Settings {
                                 radio.show_bluetooth(ui, theme);
                             }
                             Section::Companion => {
-                                heading(ui, "CURSOR COMPANION", "Connection, identity and quiet controls. Use your shortcuts to talk.");
+                                heading(ui, "DES COMPANION", "Voice, memory, desktop access and background work.");
                                 companion.settings_ui(ui, theme);
                             }
                             Section::Shortcuts => {

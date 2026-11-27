@@ -6,10 +6,11 @@ TOOL = {
     'type': 'function',
     'name': 'desktop_actions',
     'description': (
-        'Carry out the current user’s explicit desktop request in order. Send one batch per request. '
+        'Carry out the current user’s explicit desktop request in order. Batch related desktop steps. '
         'Use open_app to open an installed app and focus_app to focus an existing window. '
         'Use move_app with a display number starting at 1. Use set_volume with a whole percent '
-        'from 0 to 100. Use inspect_desktop for open apps and the number of displays. '
+        'from 0 to 100. inspect_desktop reports the focused window, open apps, workspaces and displays. '
+        'Use find_apps with a partial name or category in app, and switch_workspace with a number from 1 to 4. '
         'Set unused app and value fields to null. The desktop reports the actual outcome.'
     ),
     'strict': True,
@@ -19,7 +20,7 @@ TOOL = {
             'type': 'object', 'additionalProperties': False, 'required': ['action', 'app', 'value'],
             'properties': {
                 'action': {'type': 'string', 'enum': [
-                    'open_app', 'focus_app', 'move_app', 'set_volume', 'inspect_desktop']},
+                    'open_app', 'focus_app', 'move_app', 'set_volume', 'inspect_desktop', 'find_apps', 'switch_workspace']},
                 'app': {'type': ['string', 'null']},
                 'value': {'type': ['integer', 'null']},
             },
@@ -50,15 +51,17 @@ def actions_from(item):
         if not isinstance(action, dict) or set(action) != {'action', 'app', 'value'}:
             raise ValueError('Invalid desktop action')
         kind, app, value = action['action'], action['app'], action['value']
-        if kind in ('open_app', 'focus_app', 'move_app'):
+        if kind in ('open_app', 'focus_app', 'move_app', 'find_apps'):
             if not isinstance(app, str) or not 1 <= len(app.strip()) <= 128 or any(ord(c) < 32 for c in app):
                 raise ValueError('Invalid application name')
         elif app is not None:
             raise ValueError('Unexpected application name')
         if kind == 'move_app' and type(value) is int and 1 <= value <= 32:
             continue
+        if kind == 'switch_workspace' and type(value) is int and 1 <= value <= 4:
+            continue
         if kind == 'set_volume' and type(value) is int and 0 <= value <= 100:
             continue
-        if kind not in ('open_app', 'focus_app', 'inspect_desktop') or value is not None:
+        if kind not in ('open_app', 'focus_app', 'inspect_desktop', 'find_apps') or value is not None:
             raise ValueError('Invalid desktop value')
     return actions

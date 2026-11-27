@@ -10,11 +10,22 @@ import unittest
 from unittest.mock import patch
 
 from service import Responses, Service, Store
-from terminal_sessions import TOOL, TerminalError, Terminals
+from terminal_sessions import TOOL, TerminalError, Terminals, batch_arguments, pipeline_arguments
 
 
 def args(action, **values):
     return {**dict.fromkeys(TOOL['parameters']['required']), 'action':action, **values}
+
+
+def group(*jobs):
+    return batch_arguments({'arguments': json.dumps({
+        'jobs': [{key: value for key, value in job.items() if key != 'new'} for job in jobs],
+    })})
+
+
+def pipeline(topic, folder, *steps):
+    return pipeline_arguments({'arguments': json.dumps({'folder': str(folder), 'topic': topic, 'steps': [
+        {'label': label, 'argv': argv} for label, argv in steps]})})
 
 
 @unittest.skipUnless(shutil.which('tmux'), 'tmux is required for persistent terminal tests')
@@ -182,6 +193,115 @@ class TerminalTests(unittest.TestCase):
             self.assertIn('build logs', self.play('list'))
             self.assertIn('release notes', self.play('list'))
 
+    def test_background_siblings_survive_restart_and_targeted_followup(self):
+        build = args('run', topic='desktop build', argv=['/usr/bin/python3', '-c',
+            'from pathlib import Path\nimport time\nPath("builds").open("a").write("start\\n")\n'
+            'while not Path("finish").exists(): time.sleep(.05)\nprint("build complete")'])
+        coding = args('code', topic='voice timeout', text='Investigate the timeout', agent='codex')
+        executable = self.home / 'codex'
+        executable.write_text(
+            '#!/usr/bin/python3\nfrom pathlib import Path\nPath("agents").open("a").write("start\\n")\n'
+            'while True: print("follow-up:", input(), flush=True)\n')
+        executable.chmod(0o700)
+        with patch.dict(os.environ, {'PATH': str(self.home) + os.pathsep + os.environ['PATH']}):
+            initial = self.terminals.dispatch(group(build, coding), 'spoken-turn', self.cancel)
+        self.assertIn('Queued desktop build', initial)
+        self.assertIn('Queued voice timeout', initial)
+
+        self.terminals = self.manager()
+        duplicate = self.terminals.dispatch(group(coding, build), 'spoken-turn', self.cancel)
+        self.assertEqual(duplicate.count('already recorded'), 2)
+        with self.assertRaisesRegex(TerminalError, 'Several terminals match'):
+            self.play('stop')
+        self.assertFalse(any(job['focused'] for job in self.terminals.describe()))
+        self.wait('status', 'running', topic='voice timeout')
+        self.assertIn('Sent', self.play('input', text='Check delayed playback', request='followup'))
+        self.wait('output', 'follow-up: Check delayed playback', topic='voice timeout')
+        self.assertNotIn('Check delayed playback', self.play('output', topic='desktop build'))
+        self.assertIn('Requested a stop for voice timeout', self.play('stop', topic='voice timeout'))
+        self.wait('status', 'stopped', topic='voice timeout')
+        self.assertIn('running', self.play('status', topic='desktop build'))
+        (self.home / 'finish').touch()
+        self.wait('status', 'finished with exit status 0', topic='desktop build')
+        self.assertIn('build complete', self.play('output'))
+        notices = self.terminals.notices()
+        self.assertTrue(any('desktop build' in note and 'finished' in note for note in notices))
+        self.assertTrue(any('voice timeout' in note and 'stopped' in note for note in notices))
+        self.assertEqual((self.home / 'builds').read_text(), 'start\n')
+        self.assertEqual((self.home / 'agents').read_text(), 'start\n')
+        described = {job['topic']: job for job in self.terminals.describe()}
+        self.assertEqual(described['desktop build']['exit_status'], 0)
+        self.assertTrue(described['desktop build']['focused'])
+        self.assertFalse(described['voice timeout']['focused'])
+
+    def test_batch_reports_each_outcome_and_checks_cancellation_before_launch(self):
+        ready = args('run', topic='unit tests', argv=['/usr/bin/true'])
+        missing = args('run', topic='formatting', argv=['no-such-fixture-tool'])
+        jobs = group(ready, missing)
+        result = self.terminals.dispatch(jobs, 'turn', self.cancel)
+        self.assertIn('Queued unit tests', result)
+        self.assertIn('formatting could not be started', result)
+        self.wait('status', 'finished with exit status 0', topic='unit tests')
+        self.cancel.set()
+        cancelled = self.terminals.dispatch(jobs, 'turn', self.cancel)
+        self.assertIn('unit tests was already recorded (finished)', cancelled)
+        self.assertIn('formatting was cancelled before starting', cancelled)
+        self.assertEqual(len(self.terminals.describe()), 1)
+
+    def test_pipeline_stops_on_first_failure_and_survives_client_restart(self):
+        executable = self.home / 'build'
+        executable.write_text('#!/usr/bin/python3\nfrom pathlib import Path\n'
+                              'Path("builds").open("a").write("once\\n")\n')
+        executable.chmod(0o700)
+        job = pipeline('release build', self.home,
+                       ('Build', ['./build']), ('Test', ['/usr/bin/python3', '-c', 'import sys; sys.exit(3)']),
+                       ('Package', ['/usr/bin/touch', 'unexpected']))
+        self.assertIn('Queued release build', self.terminals.dispatch(job, 'pipeline-turn', self.cancel))
+        self.cancel.set()  # The submitting voice request ended.
+        self.terminals = self.manager()
+        self.cancel = threading.Event()
+        summary = self.wait('status', 'finished with exit status 3', topic='release build')
+        for outcome in ('Build · exit 0', 'Test · exit 3', 'Package · skipped'):
+            self.assertIn(outcome, summary)
+            self.assertIn(outcome, self.play('output', topic='release build'))
+        self.assertIn('already recorded', self.terminals.dispatch(job, 'pipeline-turn', self.cancel))
+        self.assertEqual((self.home / 'builds').read_text(), 'once\n')
+        self.assertFalse((self.home / 'unexpected').exists())
+
+    def test_pipeline_interrupt_keeps_later_steps_from_running(self):
+        child = ('import os,signal,time\nfrom pathlib import Path\n'
+                 'signal.signal(signal.SIGINT, signal.SIG_IGN)\n'
+                 'Path("child-pid").write_text(str(os.getpid()))\ntime.sleep(30)')
+        command = ('import signal,subprocess,sys\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n'
+                   f'subprocess.run([sys.executable, "-c", {child!r}])')
+        job = pipeline('long build', self.home, ('Compile', ['/usr/bin/python3', '-c', command]),
+                       ('Release', ['/usr/bin/touch', 'unexpected']))
+        self.terminals.dispatch(job, 'pipeline-turn', self.cancel)
+        self.wait('status', 'Compile · running', topic='long build')
+        marker = self.home / 'child-pid'
+        deadline = time.monotonic() + 4
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        pid = int(marker.read_text())
+        self.play('stop', topic='long build')
+        summary = self.wait('status', 'long build in ' + self.home.name + ': stopped', topic='long build')
+        self.assertIn('Release · skipped', summary)
+        self.assertFalse((self.home / 'unexpected').exists())
+        stat = Path(f'/proc/{pid}/stat')
+        if stat.exists():
+            self.assertEqual(stat.read_text().split()[2], 'Z')
+
+    def test_disconnected_work_is_available_in_the_durable_overview(self):
+        self.play('run', argv=['/usr/bin/sleep', '30'], topic='long build')
+        self.stop_server()
+        with self.terminals.db() as db:
+            db.execute('UPDATE sessions SET touched=?', (time.time() - 20,))
+        self.terminals.reconcile()
+        jobs = self.terminals.describe(include_lost=True)
+        self.assertEqual([(job['topic'], job['state'], job['disconnected']) for job in jobs],
+                         [('long build', 'interrupted', True)])
+        self.assertFalse(jobs[0]['focused'])
+
     def test_followups_choose_named_work_and_ask_when_a_folder_is_ambiguous(self):
         self.play('run', topic='build logs', argv=['/usr/bin/true'], request='logs')
         self.wait('status', 'finished with exit status 0', topic='build logs')
@@ -244,6 +364,19 @@ class TerminalTests(unittest.TestCase):
 
 
 class ToolTests(unittest.TestCase):
+    def test_background_jobs_validate_every_entry_before_launch(self):
+        first = args('run', topic='Desktop build', argv=['make'])
+        for second in (
+            args('run', topic='desktop BUILD', argv=['make', 'test']),
+            args('code', topic='voice', agent='codex', text=None),
+            args('run', topic='voice', argv=None),
+            args('stop', topic='voice'),
+        ):
+            with self.subTest(second=second), self.assertRaises(TerminalError):
+                group(first, second)
+        with self.assertRaises(TerminalError):
+            group(first)
+
     def test_chat_and_voice_share_the_catalog_and_authorized_terminal_context(self):
         class Voice:
             def __init__(self, emit, transcript):

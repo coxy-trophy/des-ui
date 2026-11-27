@@ -5,8 +5,9 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
-from browser_actions import BrowserActions, BrowserError, Control, Page, TOOL
+from browser_actions import BrowserActions, BrowserError, BrowserTab, Control, Page, TOOL, call_arguments
 from filesystem import FileError, LocalFiles, TOOL as FILE_TOOL
 from service import Responses, Service, Store
 
@@ -27,6 +28,12 @@ class BrowserFixture:
         self.other_client_received = None
         self.items = [Control('/attachment', 'Attach files', 'New draft', None, 0)]
         self.field = 'old text'
+        self.tab_names = {'/one': 'Invoice', '/two': 'Build logs', '/three': 'Release notes'}
+        self.selected_tab = '/one'
+
+    def tabs(self, cancel, deadline):
+        return (self.pid, '/window'), [
+            BrowserTab(path, name, path == self.selected_tab, None, 0) for path, name in self.tab_names.items()]
 
     def page(self, cancel, deadline):
         return Page(self.pid, '/window', '/document', self.uri, 'New draft', None, 'New draft - Brave')
@@ -57,6 +64,9 @@ class BrowserFixture:
 
     def press(self, control):
         self.presses += 1
+        if isinstance(control, BrowserTab):
+            self.selected_tab = control.path
+            return True
         if control.operation != 'attach_file':
             return True
 
@@ -152,6 +162,44 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(native_operations, [('focus',150,'New draft - Brave'), ('text',150,'New draft - Brave')])
         with self.assertRaisesRegex(BrowserError, 'Choose a control for this action'):
             self.browser.dispatch({**field, 'control':refs['activate']}, 'request', self.cancel, native)
+
+    def test_tabs_require_a_fresh_unique_target_and_verify_the_selected_tab(self):
+        listing = {**INSPECT, 'action': 'list_tabs', 'value': 'build'}
+        tabs = json.loads(self.browser.dispatch(listing, 'request', self.cancel))['tabs']
+        self.assertEqual([item['title'] for item in tabs], ['Build logs'])
+        switch = {**INSPECT, 'action': 'switch_tab', 'control': tabs[0]['control']}
+        with self.assertRaisesRegex(BrowserError, 'List the tabs again'):
+            self.browser.dispatch(switch, 'next request', self.cancel)
+        self.backend.tab_names['/new'] = 'Build logs'
+        with self.assertRaisesRegex(BrowserError, 'tab or browser window changed'):
+            self.browser.dispatch(switch, 'request', self.cancel)
+        duplicates = json.loads(self.browser.dispatch(listing, 'request', self.cancel))['tabs']
+        self.assertTrue(all(item.get('ambiguous') and 'control' not in item for item in duplicates))
+        del self.backend.tab_names['/new']
+        switch['control'] = json.loads(self.browser.dispatch(listing, 'request', self.cancel))['tabs'][0]['control']
+        self.backend.selected_tab = '/three'
+        with self.assertRaisesRegex(BrowserError, 'selected browser tab changed'):
+            self.browser.dispatch(switch, 'request', self.cancel)
+        self.assertEqual(self.backend.presses, 0)
+        switch['control'] = json.loads(self.browser.dispatch(listing, 'request', self.cancel))['tabs'][0]['control']
+        self.assertIn('verified', self.browser.dispatch(switch, 'request', self.cancel))
+        self.assertEqual(self.backend.selected_tab, '/two')
+
+    def test_open_url_uses_the_default_handler_without_accessibility_or_duplicate_launches(self):
+        address = 'https://example.org/docs?q=one%20two'
+        args = call_arguments({'arguments': json.dumps({**INSPECT, 'action': 'open_url', 'value': address})})
+        with patch('browser_actions.open_desktop_handler', return_value='accepted') as handler:
+            self.assertEqual(self.browser.dispatch(args, 'request', self.cancel), 'accepted')
+            self.assertIn('already received', self.browser.dispatch(args, 'request', self.cancel))
+            self.assertIsNone(self.browser.backend)
+            handler.assert_called_once_with(['xdg-open', address], 'the browser address on example.org')
+        for value in ('http://localhost:3000/', 'http://127.0.0.1:8080', 'http://[::1]:8000',
+                      'https://printer.local/status'):
+            self.assertEqual(call_arguments({'arguments': json.dumps({**args, 'value': value})})['value'], value)
+        for value in ('file:///tmp/x', 'https://example.org\\@elsewhere.org', 'https://a@b.example.org',
+                      'http://example.org:65536', 'https://-bad.example', 'https://example.org/\nx'):
+            with self.subTest(value=value), self.assertRaises(BrowserError):
+                call_arguments({'arguments': json.dumps({**args, 'value': value})})
 
     def test_voice_can_find_a_file_and_attach_it_in_one_authorized_request(self):
         class Voice:

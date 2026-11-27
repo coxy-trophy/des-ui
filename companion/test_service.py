@@ -91,7 +91,7 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(body['parallel_tool_calls'])
         call = {'type':'function_call', 'name':'desktop_actions', 'call_id':'call_1',
                 'arguments':'{"actions":[{"action":"open_app","app":"Files","value":null}]}'}
-        self.assertEqual(Responses.extract({'status':'completed','output':[call]})['desktop'],
+        self.assertEqual(Responses.extract({'status':'completed','output':[call]})['local'],
                          [{'action':'open_app','app':'Files','value':None}])
 
     def test_model_cannot_change_permissions_or_write_unapproved_memories(self):

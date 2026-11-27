@@ -87,6 +87,7 @@ pub struct Companion {
     error: String, focus: Option<egui::Id>, focus_input: bool, confirm: Option<&'static str>, identity_dirty: bool, social_at: Option<std::time::Instant>,
     social_probe_started: bool, social_probe: Option<Receiver<bool>>,
     desktop_text_request: Option<u64>,
+    spoken_update_gate: Option<bool>,
     desktop_voice_request: Option<u64>,
     desktop_task: Option<Task>,
     terminal_draft: bool,
@@ -264,7 +265,7 @@ impl Companion {
 
         ui.separator();
         ui.label(RichText::new("PROJECTS").font(ui::display_bold(13.0)));
-        ui.label("Register repositories for background coding jobs. Direct file access is available without registration.");
+        ui.label("Register a repository to run Codex jobs in separate worktrees. Des can already discover folders for terminal jobs.");
         if let Some(projects) = self.snapshot["projects"].as_array().cloned() {
             for project in projects {
                 let (Some(name), Some(path)) = (project["name"].as_str(), project["path"].as_str()) else { continue };
@@ -303,6 +304,37 @@ impl Companion {
             });
         }
 
+        if let Some(jobs) = self.snapshot["terminal_jobs"].as_array().cloned().filter(|items| !items.is_empty()) {
+            ui.collapsing("Running terminal jobs", |ui| {
+                for job in jobs {
+                    let (Some(id), Some(topic), Some(state)) = (job["id"].as_i64(), job["topic"].as_str(), job["state"].as_str()) else { continue };
+                    ui.push_id(id, |ui| ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{topic} · {state}"));
+                        if ui.add_enabled(state != "stopping", egui::Button::new("Stop job")).clicked() {
+                            self.send(json!({"type":"stop_terminal_command","command":id}));
+                        }
+                    }));
+                }
+            });
+        }
+        if let Some(items) = self.snapshot["agenda"].as_array().cloned().filter(|items| !items.is_empty()) {
+            ui.collapsing("Tasks and reminders", |ui| {
+                for item in items {
+                    let (Some(id), Some(description)) = (item["id"].as_i64(), item["description"].as_str()) else { continue };
+                    ui.push_id(id, |ui| ui.horizontal_wrapped(|ui| {
+                        ui.label(description);
+                        if ui.button("Cancel").clicked() {
+                            self.send(json!({"type":"cancel_reminder","item":id}));
+                        }
+                    }));
+                }
+            });
+        }
+        if let Some(items) = self.snapshot["routines"].as_array().filter(|items| !items.is_empty()) {
+            ui.collapsing("Saved routines", |ui| {
+                for name in items.iter().filter_map(Value::as_str) { ui.label(name); }
+            });
+        }
         ui.separator();
         ui.label(RichText::new("SHORTCUTS").font(ui::display_bold(13.0)));
         for (label,id) in [("Text conversation","desktop.companion"),("Summon voice","desktop.voice_companion"),("Keep talking","desktop.companion_keep"),("Mute microphone","desktop.companion_mute"),("Stop voice","desktop.companion_stop"),("Quiet mode","desktop.companion_quiet")] {
@@ -312,6 +344,7 @@ impl Companion {
     }
 
     fn reset_connection_state(&mut self) {
+        self.spoken_update_gate = None;
         self.memory_edit_saving=None;self.voice_screen_pending=false;self.desktop_text_request=None;
         self.voice=json!({"state":"off","muted":false});
         self.worker_ready=false;self.keep_requested=false;self.voice_requested=false;self.pending_voice=false;self.voice_level = None;
@@ -406,6 +439,13 @@ impl Companion {
         }
     }
 
+    pub fn allow_spoken_updates(&mut self, allowed: bool) {
+        if self.worker_ready && self.bridge.is_some() && self.spoken_update_gate != Some(allowed) {
+            self.spoken_update_gate = Some(allowed);
+            self.send(json!({"type":"spoken_update_gate","allowed":allowed}));
+        }
+    }
+
     pub fn sync_wake(&mut self, desktop_allowed: bool) {
         let allowed = desktop_allowed && self.worker_ready
             && self.snapshot["wake_enabled"].as_bool() == Some(true)
@@ -486,7 +526,7 @@ impl Companion {
             return;
         }
         let task = if eligible && self.desktop_task.is_none() {
-            if event["source"] == "text" { self.desktop_text_request = None; }
+            if event["source"] == "text" && event["followup"] != true { self.desktop_text_request = None; }
             Task::new(id, &event["actions"])
         } else {
             Err("The desktop request has stopped or is unavailable.")
@@ -516,10 +556,10 @@ impl Companion {
     }
 
     pub fn desktop_tick(&mut self, ctx: &egui::Context, desktop: Option<&mut Desktop>) {
-        let result = self.desktop_task.as_mut().and_then(|task| task.tick(ctx, desktop).map(|summary| (task.id, summary)));
-        if let Some((id, summary)) = result {
+        let result = self.desktop_task.as_mut().and_then(|task| task.tick(ctx, desktop).map(|summary| (task.id, summary, task.succeeded())));
+        if let Some((id, summary, success)) = result {
             self.desktop_task = None;
-            self.send(json!({"type":"desktop_result","task":id,"summary":summary}));
+            self.send(json!({"type":"desktop_result","task":id,"summary":summary,"success":success}));
         }
     }
 
@@ -581,7 +621,20 @@ impl Companion {
                     self.voice_notice = Some(summary.chars().take(360).collect());
                 }
             },
-            Some("transcript")=>{let role=event["role"].as_str().unwrap_or("assistant");let delta=event["text"].as_str().unwrap_or("");if let Some(messages)=self.snapshot["messages"].as_array_mut(){if event["is_new"].as_bool()==Some(false) && messages.last().is_some_and(|m|m["role"]==role){let last=messages.last_mut().unwrap();let text=last["text"].as_str().unwrap_or("").to_owned()+delta;last["text"]=json!(text.chars().take(16000).collect::<String>());}else if messages.len()<200{messages.push(json!({"role":role,"text":delta}));}}},
+            Some("transcript") => {
+                let role = event["role"].as_str().unwrap_or("assistant");
+                let delta = event["text"].as_str().unwrap_or("");
+                if let Some(messages) = self.snapshot["messages"].as_array_mut() {
+                    if event["is_new"] == false && messages.last().is_some_and(|m| m["role"] == role) {
+                        let last = messages.last_mut().unwrap();
+                        let text = last["text"].as_str().unwrap_or("").to_owned() + delta;
+                        last["text"] = json!(text.chars().take(8000).collect::<String>());
+                    } else {
+                        if messages.len() >= 200 { messages.remove(0); }
+                        messages.push(json!({"role":role, "text":delta}));
+                    }
+                }
+            }
             Some("reply") if event["proactive"] != true => self.desktop_text_request = None,
             Some("error")=>{
                 self.memory_edit_saving=None;self.voice_screen_pending=false;self.desktop_text_request=None;
@@ -921,7 +974,8 @@ impl Companion {
         if ready && (send_clicked || enter) && !self.input.trim().is_empty() {
             let text=self.input.clone();
             let desktop = !self.terminal_draft && self.attachment.is_none() && self.snapshot["desktop_enabled"].as_bool() == Some(true);
-            let mut command=json!({"type":"send","text":text,"desktop":desktop});
+            let mut command=json!({"type":"send","text":text,"desktop":desktop,
+                                   "journal":!self.terminal_draft && self.attachment.is_none()});
             if let Some(attachment) = &self.attachment { command["image"] = json!(attachment.jpeg); }
             self.send(command);
             self.desktop_text_request = (desktop && self.bridge.is_some()).then_some(self.next_id);
@@ -1159,6 +1213,21 @@ mod panel_flow_tests {
         assert!(companion.voice_active());
         assert!(!companion.open);
     }
+    #[test]
+    fn rolling_voice_transcript_keeps_new_speech_after_the_history_fills() {
+        let (bridge, _, events) = fake_bridge();
+        let history = (0..200).map(|i| json!({"role":"assistant","text":i.to_string()})).collect::<Vec<_>>();
+        let mut companion = Companion { bridge: Some(bridge), snapshot: json!({"messages":history}), ..Default::default() };
+        let ctx = egui::Context::default();
+        events.send(json!({"type":"transcript","role":"user","text":"New","is_new":true})).unwrap();
+        events.send(json!({"type":"transcript","role":"user","text":" request","is_new":false})).unwrap();
+        companion.pump(&ctx);
+        let rows = companion.snapshot["messages"].as_array().unwrap();
+        assert_eq!(rows.len(),200);
+        assert_eq!(rows[0]["text"],"1");
+        assert_eq!(rows.last().unwrap()["text"],"New request");
+    }
+
     #[test]
     fn desktop_tasks_require_a_current_user_request() {
         let (bridge, commands, events) = fake_bridge();

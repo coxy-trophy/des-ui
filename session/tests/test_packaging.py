@@ -44,15 +44,7 @@ set -eu
 for arg; do
     case "$arg" in
         */des-ui)
-            test -s "$arg/usr/share/des-ui/companion/service.py" || { echo 'companion service missing' >&2; exit 1; }
-            test -s "$arg/usr/share/des-ui/companion/voice.py" || { echo 'companion voice missing' >&2; exit 1; }
-            test -s "$arg/usr/share/des-ui/companion/desktop.py" || { echo 'companion desktop actions missing' >&2; exit 1; }
-            test -s "$arg/usr/share/des-ui/companion/wake.py" || { echo 'companion wake listener missing' >&2; exit 1; }
-            test -s "$arg/usr/share/des-ui/companion/filesystem.py" || { echo 'companion file access missing' >&2; exit 1; }
-            test -s "$arg/usr/share/des-ui/companion/office_documents.py" || { echo 'companion document support missing' >&2; exit 1; }
-            test -s "$arg/usr/share/des-ui/companion/file_recovery.py" || { echo 'companion file recovery missing' >&2; exit 1; }
-            test -s "$arg/usr/share/des-ui/companion/terminal_sessions.py" || { echo 'companion terminal sessions missing' >&2; exit 1; }
-            test -s "$arg/usr/share/des-ui/companion/browser_actions.py" || { echo 'companion browser actions missing' >&2; exit 1; }
+            python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import service, voice, wake, credentials' "$arg/usr/share/des-ui/companion"
             grep -q '^org.freedesktop.impl.portal.FileChooser=des-ui;gtk$' "$arg/usr/share/xdg-desktop-portal/des-ui-portals.conf" || { echo 'desktop file chooser routing missing' >&2; exit 1; }
             grep -q '^Recommends: .*libpocketsphinx5, pocketsphinx-en-us' "$arg/DEBIAN/control" || { echo 'companion wake packages missing' >&2; exit 1; }
             test ! -e "$arg/usr/share/des-ui/companion/test_service.py" || { echo 'companion tests packaged' >&2; exit 1; }

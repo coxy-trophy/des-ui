@@ -17,10 +17,36 @@ description, argument schema and validator in the shared tool catalog, and
 connect it to the authorized operation. Des uses these descriptions instead of
 requiring dedicated phrases for each action.
 
+### Talking while Des works
+
+Say “Build my desktop project and have Codex look into the voice timeout.” Des can discover the folder and start independent jobs in the same request. You can talk about a design, ask “How’s the timeout investigation going?” or say “Stop the build and leave the investigation running.” Job topics, folders, keyboard ownership and exit status carry across calls. An ambiguous follow-up gives you a choice between the matching jobs.
+
+For work that depends on an earlier result, say “Build this project, then run its tests if the build passes.” Des can run an ordered sequence of local programs as one background job. Each step records its exit status. A failed or interrupted step leaves the remaining steps unstarted.
+
+Ask “What are you working on?” for the work overview across terminals, registered coding projects and your agenda. Ask “What can you actually do here?” for the current tools and installed helper programs. A terminal process can continue after closing Chat or voice. A reboot ends running processes. The ledger retains their last recorded outcome.
+
+During an eligible live call, Des can tell you when a background job finishes, fails or needs you. She waits for a gap in speech or tool use. Mute and desktop Do Not Disturb suppress spoken updates. The desktop also receives a notice. Settings → Companion shows running terminal commands and lets you stop an individual one.
+
+### Memory, personality and routines
+
+Ask “What did we decide about the accent color?” Des can retrieve related excerpts from the retained conversation and your approved notes. Recall distinguishes what you said, what Des said and what you saved. Use “Remember that I prefer short build updates,” “Correct that preference,” or “Forget that note.” A saved speaking preference applies across Chat and voice. You can also change it in the identity editor in Settings. Clearing Chat, forgetting a saved fact and resetting identity each affect their own records.
+
+Teach a routine in your own words, for example “Save release prep as a routine. First run the project tests, then show me the changelog.” Later, ask “Do release prep.” Des retrieves the steps and carries them out using the tools available to the current request. You can inspect, change or forget a routine. Its name appears under Saved routines in Settings.
+
+### Tasks, reminders, mail and calendar
+
+Des can keep a to-do list and set one-time, daily, weekday or weekly reminders. Ask “Remind me to review the build in twenty minutes,” “Move that reminder to Friday at nine” or “What’s on my list?” Scheduled reminders survive a worker restart and an overdue reminder appears when the desktop next runs. You can cancel a reminder directly in Settings. She can also add an event to the DesOS clock calendar, prepare an iCalendar event for another app or open a prefilled draft in your default mail composer. You send the draft from the mail app.
+
+### Desktop and Linux controls
+
+Ask what is focused, which workspace an app is on, which installed apps handle spreadsheets, or to switch to a particular workspace. Des can inspect visible labels and controls in accessible native apps on request. The compositor and accessibility service must agree on the focused window. Editable text, private windows and terminals have their own separate access paths. Observations and tool output used to answer you are shared with your conversation provider.
+
+Des can check memory, CPU load, disk space, audio, battery, connectivity, brightness, power profile, the clock, media players and services. She can list installed software and locally cached updates, inspect audio devices and display connectors, control playback, mute output, change brightness and power profile, and start, stop or restart a named installed service. She can also switch the Wi-Fi radio or connect a saved Wi-Fi profile. If the change interrupts voice, ask for its status after reconnecting. System service and time-zone changes use Linux's native authorization. When Linux asks for a password, use the system dialog. You can ask Des for the result when you return. The companion runs as your signed-in account. User services, system services and root-owned files keep their normal Linux permissions.
+
 ### Browser pages
 
 With **Allow desktop actions** on, open a Chromium-based browser from the
-DesOS launcher and work in a single visible tab. In Chat or voice, ask Des to
+DesOS launcher and name the tab you want. Des can list or switch tabs, open an explicit HTTP(S) address in the default browser, and verify the selected document. In Chat or voice, ask Des to
 read the page, follow a labeled link, expand details, change a checkbox or list
 selection, or fill an ordinary field with single-line text. Des uses the page’s
 accessible controls and checks the resulting field values. The same tool can
@@ -51,6 +77,10 @@ in existing Word DOCX and OpenDocument ODT files. Document edits preserve
 surrounding formatting and leave other package contents intact. Credential
 locations and system devices are excluded. When you ask Des to read a file,
 the relevant excerpt goes to the conversation provider.
+
+For a saved XLSX, CSV or TSV, ask about a sheet or range or change an existing literal cell. Des checks its previous value before writing. XLSX formula reads show the expression. Des clears stale formula caches across worksheets after editing. A data-only reader shows an empty result until a spreadsheet app recalculates. Direct edits leave formula cells, merged cells, array or data-table formulas, external links, signed workbooks and active editor locks to the spreadsheet app.
+
+Ask Des to read a specific PDF page or read printed English text in a PNG or JPEG. PDF extraction needs Poppler. Image recognition needs Tesseract and English language data. Text is extracted locally, and the excerpt used in the conversation goes to the provider.
 
 Project registration is optional for file access. To use background Codex jobs,
 open **Settings → Companion → Projects** and register a Git checkout.
@@ -90,7 +120,7 @@ uncertain result is never silently re-run.
 
 Chat supports multiline messages (Shift+Enter inserts a line), copying replies, and stopping a pending reply. The Des card on the right panel’s **System** tab shows voice status and a particle shell. Voice transcripts appear in the bottom Chat.
 
-At desktop startup a short-lived helper checks the name-listening and social opt-ins. The full companion worker starts for an active opt-in, or on demand for Settings, Chat, voice or the quiet shortcut.
+At login a short-lived helper checks for an enabled background feature, registered work, active terminals or reminders. The Companion worker also starts on demand for Settings, Chat, voice or the quiet shortcut.
 
 Click **Talk** and begin speaking when the card says **Capturing** or **Listening**. Des keeps your opening words in memory while connecting and sends them after the provider accepts the session. Manually opened voice stays open until you stop it or the provider or connection ends the session. Voice opened by name returns to local listening after silence. **Keep talking** keeps the current connection open. **Mute** stops capture for the current voice session and **Stop** closes that session. Queued replies start playing as they arrive, even if the provider sends them faster than the speakers can play them. If the connection ends normally, Des finishes queued speech and shows **Ended**. Conversation context survives a new connection.
 
@@ -98,7 +128,7 @@ Voice requires Python3, `websocket-client` (`python3-websocket` on Debian/Ubuntu
 
 The daily text request limit applies to chat and proactive text messages. The voice provider manages session duration and billing. A Live session may bill while silent or muted.
 
-Conversation, approved memories, identity versions, usage counters and non-secret settings live under `$XDG_STATE_HOME/des-ui-companion/companion.sqlite3` (fallback `~/.local/state`). The directory is mode 0700 and database mode 0600. History is capped at 200 messages and 96,000 characters; each request selects at most 32 recent messages  /24,000 characters plus bounded identity and approved memories. Memory is capped at 128 entries  /32,000 characters. Only selected context is sent to OpenAI. Saved memories can be edited or forgotten in Settings → Companion. Forgetting a memory does not remove a separately stored conversation message containing that information: use Clear conversation too when desired. Reset identity removes its journal versions; Clear conversation preserves identity and approved memories.
+Conversation, approved memories, identity versions, usage counters and non-secret settings live under `$XDG_STATE_HOME/des-ui-companion/companion.sqlite3` (fallback `~/.local/state`). The directory is mode 0700 and database mode 0600. History is capped at 200 messages and 96,000 characters; each request selects at most 32 recent messages / 24,000 characters. Des can also retrieve relevant older excerpts within the retained history and include bounded identity and approved notes. Memory is capped at 128 entries  /32,000 characters. Only selected context is sent to OpenAI. Saved memories can be edited or forgotten in Settings → Companion. Forgetting a memory does not remove a separately stored conversation message containing that information: use Clear conversation too when desired. Reset identity removes its journal versions; Clear conversation preserves identity and approved memories.
 
 Tests use mocked providers, transports and audio. The user reported that voice works. Paid-provider screen attachment, installed-session focus, acoustic echo/interruption quality, visual acceptance and measured latency still need acceptance testing. Primary WebSocket output has no turn-completed event: quick mode estimates inactivity from audio and delegated work. Headset testing is recommended before judging conversational quality.
 

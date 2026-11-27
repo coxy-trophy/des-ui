@@ -987,6 +987,7 @@ impl eframe::App for App {
             && self.capture.recording.is_none()
             && self.desktop.as_ref().is_some_and(|desktop| desktop.connected()
                 && !desktop.locked && !desktop.saver_active && !desktop.lock_requested && !desktop.idle_lock_requested);
+        self.companion.allow_spoken_updates(wake_allowed && !self.notices.quiet_now());
         self.companion.sync_wake(wake_allowed);
         self.companion.authorize_project(wake_allowed);
         self.companion.browser_input_tick(self.desktop.as_mut(), wake_allowed);
