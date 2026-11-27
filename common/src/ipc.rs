@@ -1025,6 +1025,7 @@ pub enum Event {
     IslandAway,
     /// Pointer position relative to the primary shell surface, only during voice UI.
     CompanionPointer { x: i32, y: i32, screen: usize },
+    CompanionBrowserResult { ticket: u64, accepted: bool },
     /// The music shortcut was pressed.
     Music,
     /// The notifications shortcut was pressed.
@@ -1060,6 +1061,9 @@ pub enum Event {
 
 impl Event {
     pub fn companion_pointer(x: i32, y: i32, screen: usize) -> String { format!("companion-pointer {x} {y} {screen}\n") }
+    pub fn companion_browser_result(ticket: u64, accepted: bool) -> String {
+        format!("companion-browser-result {ticket} {}\n", u8::from(accepted))
+    }
 
     pub fn dock_dismissed(screen: usize) -> String { format!("dock-dismissed {screen}\n") }
     pub fn dock_on(screen: usize) -> String { format!("dock-screen {screen}\n") }
@@ -1117,6 +1121,12 @@ impl Event {
     }
 
     pub fn decode(line: &str) -> Option<Event> {
+        if let Some(rest) = line.trim_end().strip_prefix("companion-browser-result ") {
+            let (ticket, accepted) = rest.split_once(' ')?;
+            let ticket = ticket.parse().ok()?;
+            let accepted = match accepted { "0" => false, "1" => true, _ => return None };
+            return Some(Event::CompanionBrowserResult { ticket, accepted });
+        }
         if let Some(rest) = line.trim_end_matches('\n').strip_prefix("companion-pointer ") {
             let mut words = rest.split_whitespace();
             let x = words.next()?.parse().ok()?;
@@ -1219,6 +1229,8 @@ pub enum Command {
     Move(usize),
     /// Focus a stable window, optionally putting it on a specific display.
     CompanionWindow { id: u64, screen: Option<usize> },
+    /// Focus the named browser window or enter literal text while it has focus.
+    CompanionBrowserInput { ticket: u64, expires: u64, pid: u32, title: String, text: Option<String> },
     /// Bring this workspace into view.
     Workspace(usize),
     /// Send the application at this index to this workspace.
@@ -1323,6 +1335,38 @@ pub fn drag_uri_ok(uri: &str) -> bool {
     uri.starts_with("file:///") && uri.len() > 8 && uri.bytes().all(|b| b.is_ascii_graphic())
 }
 
+pub const BROWSER_FIELD_BYTES: usize = 1500;
+pub const BROWSER_TITLE_BYTES: usize = 400;
+
+pub fn browser_input_current(expires: u64) -> bool {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false; };
+    (expires as u128).checked_sub(elapsed.as_millis()).is_some_and(|remaining| remaining <= 1800)
+}
+
+fn browser_hex(value: &str) -> String {
+    use std::fmt::Write;
+    let mut escaped = String::with_capacity(value.len() * 2 + 1);
+    escaped.push(':');
+    for byte in value.bytes() {
+        let _ = write!(escaped, "{byte:02x}");
+    }
+    escaped
+}
+
+fn browser_text(encoded: &str, max: usize) -> Option<String> {
+    let bytes = encoded.strip_prefix(':')?.as_bytes();
+    if bytes.len() > max * 2 || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let decoded: Option<Vec<_>> = bytes.chunks_exact(2).map(|pair| {
+        let part = std::str::from_utf8(pair).ok()?;
+        u8::from_str_radix(part, 16).ok()
+    }).collect();
+    let text = String::from_utf8(decoded?).ok()?;
+    text.chars().all(|ch| !ch.is_control()).then_some(text)
+}
+
 impl Command {
     pub fn encode(&self) -> String {
         match self {
@@ -1332,6 +1376,10 @@ impl Command {
             Command::CompanionWindow { id, screen } => {
                 let screen = screen.map_or_else(|| "-".to_owned(), |screen| screen.to_string());
                 format!("companion-window {id} {screen}\n")
+            }
+            Command::CompanionBrowserInput { ticket, expires, pid, title, text } => {
+                let payload = text.as_deref().map_or_else(|| "-".to_owned(), browser_hex);
+                format!("companion-browser-input {ticket} {expires} {pid} {} {payload}\n", browser_hex(title))
             }
             Command::Workspace(workspace) => format!("workspace {workspace}\n"),
             Command::SendTo(index, workspace) => format!("send-to {index}:{workspace}\n"),
@@ -1447,6 +1495,17 @@ impl Command {
         }
 
         let mut words = line.split_whitespace();
+        if let Some(rest) = line.trim_end().strip_prefix("companion-browser-input ") {
+            let mut fields = rest.split(' ');
+            let ticket = fields.next()?.parse::<u64>().ok().filter(|&id| id != 0)?;
+            let expires = fields.next()?.parse::<u64>().ok()?;
+            let pid = fields.next()?.parse::<u32>().ok().filter(|&id| id > 1)?;
+            let title = browser_text(fields.next()?, BROWSER_TITLE_BYTES)?;
+            let payload = fields.next()?;
+            let text = if payload == "-" { None } else { Some(browser_text(payload, BROWSER_FIELD_BYTES)?) };
+            if title.is_empty() || fields.next().is_some() { return None; }
+            return Some(Command::CompanionBrowserInput { ticket, expires, pid, title, text });
+        }
         if let Some(rest) = line.trim_end().strip_prefix("companion-window ") {
             let (id, screen) = rest.split_once(' ')?;
             let id = id.parse::<u64>().ok().filter(|&id| id != 0)?;
@@ -2107,6 +2166,22 @@ mod window_shelf_tests {
 #[cfg(test)]
 mod companion_control_tests {
     use super::*;
+    #[test]
+    fn browser_input_preserves_text_and_rejects_control_characters() {
+        let command = Command::CompanionBrowserInput {
+            ticket: 12, expires: 10, pid: 42, title: "Draft – Brave".into(),
+            text: Some("Hello ɛ".into()),
+        };
+        assert_eq!(Command::decode(&command.encode()), Some(command));
+        assert!(Command::decode("companion-browser-input 12 10 42 :446e :610a").is_none());
+        assert!(Command::decode("companion-browser-input 12 10 42 :446e :xx").is_none());
+        assert!(!browser_input_current(0));
+        assert_eq!(
+            Event::decode(&Event::companion_browser_result(12, true)),
+            Some(Event::CompanionBrowserResult { ticket: 12, accepted: true }),
+        );
+    }
+
     #[test]
     fn companion_control_events_accept_only_fixed_operations() {
         for (wire, action) in [

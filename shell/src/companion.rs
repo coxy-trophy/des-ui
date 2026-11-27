@@ -96,8 +96,28 @@ pub struct Companion {
     project_path: String,
     pub job_notices: Vec<(String, bool)>,
     project_request: Option<Value>,
+    browser_input_request: Option<Value>,
+    browser_input_task: Option<u64>,
+    browser_input_ticket: Option<u64>,
 }
 struct ScreenAttachment { jpeg: String, texture: egui::TextureHandle }
+
+fn browser_input_command(event: &Value, ticket: u64) -> Option<des_common::ipc::Command> {
+    use des_common::ipc::{BROWSER_FIELD_BYTES, BROWSER_TITLE_BYTES, Command, browser_input_current};
+    let expires = event["expires"].as_u64().filter(|&expires| browser_input_current(expires))?;
+    let pid = u32::try_from(event["pid"].as_u64()?).ok().filter(|&pid| pid > 1)?;
+    let title = event["title"].as_str()?;
+    if title.is_empty() || title.len() > BROWSER_TITLE_BYTES || title.chars().any(char::is_control) {
+        return None;
+    }
+    let text = match &event["text"] {
+        Value::Null => None,
+        Value::String(text) if text.len() <= BROWSER_FIELD_BYTES && !text.chars().any(char::is_control) =>
+            Some(text.clone()),
+        _ => return None,
+    };
+    Some(Command::CompanionBrowserInput { ticket, expires, pid, title: title.to_owned(), text })
+}
 
 impl Companion {
     pub fn take_capture_request(&mut self) -> bool { std::mem::take(&mut self.capture_requested) }
@@ -300,6 +320,9 @@ impl Companion {
         self.snapshot["voice_active"]=json!(false);
         self.snapshot["busy"]=json!(false);
         self.desktop_task = None;
+        self.browser_input_task = None;
+        self.browser_input_request = None;
+        self.browser_input_ticket = None;
         self.desktop_text_request = None;
         self.desktop_voice_request = None;
         self.wake_allowed = false;
@@ -423,10 +446,37 @@ impl Companion {
         let allowed = desktop_available && self.desktop_task.is_none()
             && self.desktop_request_eligible(&event)
             && (event["source"] != "voice" || self.voice["muted"] != true);
+        self.browser_input_task = (allowed && event["browser_input"] == true).then_some(task);
+        self.browser_input_ticket = None;
         if allowed && event["source"] == "text" && event["followup"] != true {
             self.desktop_text_request = None;
         }
         self.send(json!({"type":"project_authorized","task":task,"allowed":allowed}));
+    }
+
+    pub fn browser_input_tick(&mut self, desktop: Option<&mut Desktop>, desktop_available: bool) {
+        let Some(desktop) = desktop else {
+            return;
+        };
+        for (ticket, accepted) in std::mem::take(&mut desktop.browser_results) {
+            if self.browser_input_ticket == Some(ticket) {
+                self.browser_input_ticket = None;
+                self.send(json!({"type":"browser_input_result","ticket":ticket,"accepted":accepted && desktop_available}));
+            }
+        }
+        let Some(event) = self.browser_input_request.take() else { return; };
+        let Some(ticket) = event["ticket"].as_u64() else { return; };
+        let authorized = desktop_available && self.browser_input_ticket.is_none()
+            && self.browser_input_task.is_some() && self.browser_input_task == event["task"].as_u64()
+            && self.desktop_request_eligible(&event)
+            && (event["source"] != "voice" || self.voice["muted"] != true);
+        if authorized && let Some(command) = browser_input_command(&event, ticket)
+            && desktop.send(command).is_ok()
+        {
+            self.browser_input_ticket = Some(ticket);
+            return;
+        }
+        self.send(json!({"type":"browser_input_result","ticket":ticket,"accepted":false}));
     }
 
     fn receive_desktop(&mut self, event: &Value) {
@@ -453,6 +503,9 @@ impl Companion {
     fn stop_desktop(&mut self) {
         self.desktop_text_request = None;
         self.desktop_voice_request = None;
+        self.browser_input_task = None;
+        self.browser_input_request = None;
+        self.browser_input_ticket = None;
         if let Some(task) = self.desktop_task.take() {
             let id = task.id;
             let summary = task.stopped();
@@ -514,6 +567,7 @@ impl Companion {
                 }
             },
             Some("project_request") => self.project_request = Some(event),
+            Some("browser_input") => self.browser_input_request = Some(event),
             Some("project_notice" | "terminal_attention") => {
                 if let Some(message) = event["text"].as_str() {
                     let urgent = event["type"] == "terminal_attention";

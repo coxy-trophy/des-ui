@@ -17,14 +17,19 @@ description, argument schema and validator in the shared tool catalog, and
 connect it to the authorized operation. Des uses these descriptions instead of
 requiring dedicated phrases for each action.
 
-### Browser drafts
+### Browser pages
 
-With **Allow desktop actions** on, open a draft in a Chromium-based browser
-from the DesOS launcher and work in a single visible tab. In Chat or voice,
-ask Des to find a local file and attach it to the draft. Des uses the page’s
-attachment control and checks for the filename on that same page. Sending
-the message is a separate action. Web labels and the page title are shared
-with the conversation provider to identify the destination.
+With **Allow desktop actions** on, open a Chromium-based browser from the
+DesOS launcher and work in a single visible tab. In Chat or voice, ask Des to
+read the page, follow a labeled link, expand details, change a checkbox or list
+selection, or fill an ordinary field with single-line text. Des uses the page’s
+accessible controls and checks the resulting field values. The same tool can
+find the right attachment control and confirm the selected filename in a draft.
+
+Matching web text, labels and the page title are shared with the conversation
+provider as tool results. Keep logins, payments, or final submission in your
+control. Literal text entry uses the DesOS Wayland keyboard and supports
+single-line text up to 1,500 UTF-8 bytes in the basic Unicode plane.
 
 An existing browser process may need to be fully quit and reopened from the
 launcher once to expose its page through Linux accessibility. The browser must
