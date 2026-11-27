@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from browser_actions import INSTRUCTIONS as BROWSER_INSTRUCTIONS, TOOL as BROWSER_TOOL, BrowserActions, BrowserError, call_arguments as browser_arguments
 from terminal_sessions import INSTRUCTIONS as TERMINAL_INSTRUCTIONS, TOOL as TERMINAL_TOOL, APPROVAL_REQUIRED, Terminals, TerminalError, call_arguments as terminal_arguments
 from filesystem import INSTRUCTIONS as FILE_INSTRUCTIONS, TOOL as FILE_TOOL, LocalFiles, FileError, call_arguments as file_arguments
 from desktop import INSTRUCTIONS as DESKTOP_INSTRUCTIONS, TOOL as DESKTOP_TOOL, actions_from
@@ -31,9 +32,12 @@ TOOLS = (
     (DESKTOP_TOOL, DESKTOP_INSTRUCTIONS, actions_from),
     (FILE_TOOL, FILE_INSTRUCTIONS, file_arguments),
     (TERMINAL_TOOL, TERMINAL_INSTRUCTIONS, terminal_arguments),
+    (BROWSER_TOOL, BROWSER_INSTRUCTIONS, browser_arguments),
     (PROJECT_TOOL, PROJECT_INSTRUCTIONS, call_arguments),
 )
 TOOL_PARSERS = {tool['name']: parser for tool, _, parser in TOOLS}
+LOCAL_TOOL_LABELS = {FILE_TOOL['name']:'File', TERMINAL_TOOL['name']:'Terminal',
+                     BROWSER_TOOL['name']:'Browser', PROJECT_TOOL['name']:'Project'}
 TOOL_GUIDANCE = (
     'Understand the user’s goal from their words and the relevant conversation. '
     'Choose among the available tools by their descriptions and observed results. '
@@ -276,13 +280,12 @@ class Responses:
                     raise ValueError('Unknown tool')
                 if call.get('name') == PROJECT_TOOL['name']:
                     return {'project': parse(call)}
-                if call.get('name') in (FILE_TOOL['name'], TERMINAL_TOOL['name']):
+                if call.get('name') in LOCAL_TOOL_LABELS:
                     call_id = call.get('call_id')
                     if not isinstance(call_id, str) or not 1 <= len(call_id) <= 128:
-                        raise ValueError('Invalid file call')
-                    is_terminal = call.get('name') == TERMINAL_TOOL['name']
-                    return {'files': parse(call), 'file_call_id': call_id,
-                            'file_replay': response['output'], 'terminal': is_terminal}
+                        raise ValueError('Invalid local tool call')
+                    return {'local': parse(call), 'call_id': call_id,
+                            'replay': response['output'], 'tool': call['name']}
                 return {'desktop': parse(call)}
             except ValueError:
                 raise PublicError('The Companion received an invalid desktop task.') from None
@@ -365,6 +368,7 @@ class Service:
         self.projects = Projects(store.path.parent)
         self.files = LocalFiles(private_state=store.path.parent)
         self.terminals = Terminals(store.path.parent, lambda value: self.files.path(value))
+        self.browser = BrowserActions(self.files)
         self.voice_user_request = None
         self.project_poll_at = float('-inf')
         self.terminal_alerted = set()
@@ -829,13 +833,14 @@ class Service:
         except (sqlite3.Error,OSError):
             self.error('Companion storage could not be updated. Check available disk space and permissions.')
 
-    def begin_local(self, request, user_text, client_id, source, call_id=None, *, followup=False, turn=None, terminal=False):
+    def begin_local(self, request, user_text, client_id, source, call_id=None, *, turn=None, tool=PROJECT_TOOL['name']):
         if self.desktop_task is not None or self.local_pending is not None:
             return False
+        followup = tool != PROJECT_TOOL['name']
         self.desktop_serial += 1
         self.local_pending = dict(task=self.desktop_serial, source=source, request=request,
                                   user_text=user_text, call_id=call_id, followup=followup, turn=turn,
-                                  terminal=terminal, request_id=turn['request_id'] if turn else self.voice_user_request,
+                                  tool=tool, request_id=turn['request_id'] if turn else self.voice_user_request,
                                   cancel=threading.Event(), deadline=self.clock() + 5)
         self.busy = True
         self.emit(dict(type='project_request', task=self.desktop_serial, client_id=client_id,
@@ -847,7 +852,7 @@ class Service:
         if pending is None or type(task) is not int or task != pending['task'] or pending['deadline'] is None:
             return
         if not allowed or not self.config['enabled'] or not self.config['desktop_enabled']:
-            kind = 'Terminal' if pending['terminal'] else 'File' if pending['followup'] else 'Project'
+            kind = LOCAL_TOOL_LABELS[pending['tool']]
             self.finish_local(task, f'{kind} access is unavailable for this request.', False)
             return
         if not pending['followup']:
@@ -857,20 +862,23 @@ class Service:
 
         def work():
             try:
-                if pending['terminal']:
+                if pending['tool'] == TERMINAL_TOOL['name']:
                     summary = self.terminals.dispatch(pending['request'], pending['request_id'], pending['cancel'])
+                elif pending['tool'] == BROWSER_TOOL['name']:
+                    summary = self.browser.dispatch(pending['request'], pending['request_id'], pending['cancel'])
                 else:
                     summary = self.files.dispatch(pending['request'], pending['cancel'])
                 summary, success = summary[:3600], True
-            except (FileError, TerminalError) as error:
+            except (FileError, TerminalError, BrowserError) as error:
                 summary, success = str(error), False
             except (OSError, ValueError, RuntimeError, OverflowError, sqlite3.Error) as error:
-                summary = ('Des could not complete that terminal request.' if pending['terminal']
-                           else file_error_message(error))
+                kind = LOCAL_TOOL_LABELS[pending['tool']].lower()
+                summary = (file_error_message(error) if pending['tool'] == FILE_TOOL['name']
+                           else f'Des could not complete that {kind} request.')
                 success = False
             self.results.put(('local_result', (task, summary, success)))
 
-        threading.Thread(target=work, daemon=True, name='companion-file').start()
+        threading.Thread(target=work, daemon=True, name='companion-local-tool').start()
 
     def finish_local(self, task, summary, success):
         pending = self.local_pending
@@ -988,17 +996,18 @@ class Service:
                         self.store.message('assistant', turn['file_summary'], preserve_spacing=True)
                         self.emit({'type':'reply','text':turn['file_summary'],'proactive':False})
                     self.error(error)
-                elif isinstance(result, dict) and set(result) == {'files', 'file_call_id', 'file_replay', 'terminal'}:
-                    call_id = result['file_call_id']
+                elif isinstance(result, dict) and set(result) == {'local', 'call_id', 'replay', 'tool'}:
+                    call_id = result['call_id']
                     if (client_id is not None and user_text and len(turn['file_call_ids']) < MAX_LOCAL_STEPS
                             and call_id not in turn['file_call_ids']
-                            and self.begin_local(result['files'], user_text, client_id, 'text',
-                                                 call_id, followup=True, turn=turn, terminal=result['terminal'])):
+                            and self.begin_local(result['local'], user_text, client_id, 'text',
+                                                 call_id, turn=turn, tool=result['tool'])):
                         turn['file_call_ids'].add(call_id)
-                        turn['file_items'].extend(result['file_replay'])
+                        turn['file_items'].extend(result['replay'])
                         self.snapshot()
                         continue
-                    summary = turn['file_summary'] or 'File access is unavailable for this request.'
+                    kind = LOCAL_TOOL_LABELS[result['tool']]
+                    summary = turn['file_summary'] or f'{kind} access is unavailable for this request.'
                     self.store.message('assistant', summary, preserve_spacing=True)
                     self.emit({'type':'reply','text':summary,'proactive':False})
                 elif isinstance(result, dict) and set(result) == {'project'}:
@@ -1034,15 +1043,13 @@ class Service:
                 if generation != self.voice_generation or self.voice_client_id is None or not self.voice_active:
                     continue
                 name = call.get('name')
-                if name in (FILE_TOOL['name'], PROJECT_TOOL['name'], TERMINAL_TOOL['name']):
-                    terminal = name == TERMINAL_TOOL['name']
-                    followup = name != PROJECT_TOOL['name']
-                    kind = 'Terminal' if terminal else 'File' if followup else 'Project'
+                if name in LOCAL_TOOL_LABELS:
+                    kind = LOCAL_TOOL_LABELS[name]
                     try:
                         user_text = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None)
                         parse = TOOL_PARSERS[name]
                         if user_text and self.begin_local(parse(call), user_text, self.voice_client_id,
-                                                          'voice', call['call_id'], followup=followup, terminal=terminal):
+                                                          'voice', call['call_id'], tool=name):
                             continue
                         message = f'{kind} access is unavailable for this request.'
                     except ValueError:

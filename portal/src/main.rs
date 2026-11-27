@@ -3,10 +3,10 @@
 //! over the shell's control socket, so that the desktop's own chooser does the work
 //! and the picture goes where screenshots always go.
 //!
-//! Only the screenshot portal is served here: `org.freedesktop.impl.portal.Screenshot`
-//! (`Screenshot` and `PickColor`). Everything else keeps the GTK backend, as
-//! `des-ui-portals.conf` says.
+//! Screenshots and colour picking are handled by the shell. File chooser
+//! requests are forwarded to GTK unless Des has selected a file in a browser.
 
+mod files;
 mod protocol;
 
 use async_io::{Async, Timer};
@@ -144,6 +144,7 @@ fn main() {
 async fn serve() -> zbus::Result<()> {
     let connection = Connection::session().await?;
     connection.object_server().at(PATH, Screenshot).await?;
+    connection.object_server().at(PATH, files::Files).await?;
     connection.request_name(NAME).await?;
     // Nothing more to do here: the object server answers on the connection's own task.
     future::pending::<()>().await;

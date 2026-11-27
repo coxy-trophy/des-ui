@@ -17,6 +17,20 @@ description, argument schema and validator in the shared tool catalog, and
 connect it to the authorized operation. Des uses these descriptions instead of
 requiring dedicated phrases for each action.
 
+### Browser drafts
+
+With **Allow desktop actions** on, open a draft in a Chromium-based browser
+from the DesOS launcher and work in a single visible tab. In Chat or voice,
+ask Des to find a local file and attach it to the draft. Des uses the page’s
+attachment control and checks for the filename on that same page. Sending
+the message is a separate action. Web labels and the page title are shared
+with the conversation provider to identify the destination.
+
+An existing browser process may need to be fully quit and reopened from the
+launcher once to expose its page through Linux accessibility. The browser must
+use the Wayland file chooser portal. An inaccessible or ambiguous page is
+reported before Des selects a file.
+
 ### File access and background work
 
 With **Allow desktop actions** enabled, Des can find files and folders by name,
