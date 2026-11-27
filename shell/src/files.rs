@@ -88,7 +88,7 @@ enum Navigation { New, History(usize), Refresh }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clipboard { pub sources: Vec<PathBuf>, pub cut: bool }
 pub enum Event {
-    Open(PathBuf), Choose(PathBuf), Drag(PathBuf), Close, Clipboard(Clipboard),
+    Open(PathBuf), Choose(PathBuf), Drag(PathBuf), Close, Clipboard(Clipboard), Paste(PathBuf),
     /// Operations to run one after another, in order.
     Operate(Vec<crate::file_ops::Operation>),
     CancelOperation,
@@ -391,12 +391,7 @@ impl Browser {
         }
         if (act.copy || act.cut) && !self.in_trash && !chosen.is_empty() { return Some(Event::Clipboard(Clipboard { sources: chosen, cut: act.cut })); }
         if act.paste && !self.in_trash && !self.loading {
-            if let Some(clipboard) = &self.clipboard {
-                let directory = self.path.clone();
-                return Some(Event::Operate(clipboard.sources.iter().cloned().map(|source| if clipboard.cut {
-                    crate::file_ops::Operation::Move { source, directory: directory.clone(), conflict: Default::default() }
-                } else { crate::file_ops::Operation::Copy { source, directory: directory.clone(), conflict: Default::default() } }).collect()));
-            }
+            if self.clipboard.is_some() { return Some(Event::Paste(self.path.clone())); }
         }
         None
     }
@@ -1702,7 +1697,7 @@ mod interaction_tests {
         browser.configure_operations(Some(Clipboard { sources: vec!["/tmp/source.txt".into()], cut: false }), Default::default());
         render(&mut browser, &ctx, Vec::new(), 700.0);
         let action = render(&mut browser, &ctx, vec![egui::Event::Paste("unrelated system clipboard text".into())], 700.0).1;
-        assert!(matches!(action.as_ref().map(|event| match event { Event::Operate(ops) => ops.as_slice(), _ => &[] }), Some([crate::file_ops::Operation::Copy { source, .. }]) if *source == PathBuf::from("/tmp/source.txt")));
+        assert!(matches!(action, Some(Event::Paste(folder)) if folder == PathBuf::from("/tmp/destination")));
     }
 
     #[test]
@@ -1715,7 +1710,7 @@ mod interaction_tests {
         let _ = ctx.run(egui::RawInput { modifiers: Modifiers::CTRL, events: vec![egui::Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: false, repeat: false, modifiers: Modifiers::CTRL }], ..Default::default() }, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| action = browser.show(ui, &Theme::load("signal")));
         });
-        assert!(matches!(action.as_ref().map(|event| match event { Event::Operate(ops) => ops.as_slice(), _ => &[] }), Some([crate::file_ops::Operation::Copy { source, .. }]) if *source == PathBuf::from("/tmp/source.txt")));
+        assert!(matches!(action, Some(Event::Paste(folder)) if folder == PathBuf::from("/tmp/destination")));
     }
 
     #[test]
@@ -1725,7 +1720,7 @@ mod interaction_tests {
         browser.configure_operations(Some(Clipboard { sources: vec!["/tmp/source.txt".into()], cut: false }), Default::default());
         render(&mut browser, &ctx, Vec::new(), 700.0);
         let mut run = |events| { let mut action = None; let _ = ctx.run(egui::RawInput { modifiers: Modifiers::CTRL, events, ..Default::default() }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| action = browser.show(ui, &Theme::load("signal"))); }); action };
-        assert!(matches!(run(vec![egui::Event::Paste("text".into())]), Some(Event::Operate(_))));
+        assert!(matches!(run(vec![egui::Event::Paste("text".into())]), Some(Event::Paste(_))));
         assert!(run(vec![egui::Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: false, repeat: false, modifiers: Modifiers::CTRL }]).is_none());
     }
 

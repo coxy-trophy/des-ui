@@ -1,12 +1,12 @@
 //! Files as an application of its own: `des-ui --files [FOLDER|FILE|URI...]` opens a
 //! window with the shell's Files view, its tabs, split view and file work, so other
 //! applications can show a folder ("Show in folder") and it has a place in the dock.
-use crate::file_ops::Operation;
+use crate::file_clipboard::SharedClipboard;
 use crate::files::{self, Event};
 use crate::theme::Theme;
 use crate::transfers;
 use eframe::egui;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,7 @@ fn percent_decode(text: &str) -> std::ffi::OsString {
 pub struct FilesApp {
     window: files::Window,
     theme: Theme,
-    clipboard: Option<files::Clipboard>,
+    clipboard: SharedClipboard,
     work: transfers::Transfers,
     job: Option<files::Task>,
     batch: u64,
@@ -65,7 +65,7 @@ impl FilesApp {
     pub fn new(folder: PathBuf, select: Option<PathBuf>, theme: Theme, screenshot: Option<PathBuf>) -> Self {
         let mut window = files::Window::new(folder);
         if let Some(entry) = select { window.reveal(entry); }
-        FilesApp { window, theme, clipboard: None, work: Default::default(), job: None, batch: 0, openers: Vec::new(), message: None, screenshot, frames: 0 }
+        FilesApp { window, theme, clipboard: SharedClipboard::default(), work: Default::default(), job: None, batch: 0, openers: Vec::new(), message: None, screenshot, frames: 0 }
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
@@ -74,21 +74,8 @@ impl FilesApp {
             self.work.finished(self.batch, &task.operation, &result);
             match result {
                 Ok(completed) => {
-                    // What was moved, renamed or binned is no longer where the clipboard says.
-                    let source = match &task.operation {
-                        Operation::Rename { source, .. } | Operation::Copy { source, .. } | Operation::Move { source, .. }
-                        | Operation::Trash { source } | Operation::Restore { source } => Some(source.clone()),
-                        _ => None,
-                    };
-                    if let (Some(source), Some(clip), false) = (source, self.clipboard.as_mut(), completed.skipped) {
-                        if let Some(at) = clip.sources.iter().position(|s| *s == source) {
-                            match task.operation {
-                                Operation::Rename { .. } | Operation::Restore { .. } => clip.sources[at] = completed.path.clone(),
-                                Operation::Move { .. } | Operation::Trash { .. } => { clip.sources.remove(at); }
-                                _ => {}
-                            }
-                            if clip.sources.is_empty() { self.clipboard = None; }
-                        }
+                    if let Err(error) = self.clipboard.finished(&task.operation, &completed) {
+                        self.message = Some((error, Instant::now()));
                     }
                     self.window.operation_result(ctx, Ok(&completed.message));
                 }
@@ -117,7 +104,13 @@ impl FilesApp {
     fn handle(&mut self, ctx: &egui::Context, event: Event) {
         match event {
             Event::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Event::Clipboard(clipboard) => self.clipboard = Some(clipboard),
+            Event::Clipboard(selection) => {
+                if let Err(error) = self.clipboard.set(selection) { self.window.operation_result(ctx, Err(&error)); }
+            }
+            Event::Paste(directory) => match self.clipboard.paste(&directory) {
+                Ok(operations) => { self.work.enqueue(operations); }
+                Err(error) => self.window.operation_result(ctx, Err(&error)),
+            },
             Event::Operate(operations) => { self.work.enqueue(operations); }
             Event::Undo => { let _ = self.work.undo(); }
             Event::Resolve(choice, all) => { self.work.resolve(choice, all); }
@@ -127,26 +120,25 @@ impl FilesApp {
             Event::Open(path) => {
                 if self.openers.len() < 32 { self.openers.push(crate::apps::open_document(path, ctx.clone())); }
             }
-            Event::Terminal(folder) => self.terminal(ctx, &folder),
+            Event::Terminal(folder) => {
+                if self.openers.len() < 32 {
+                    self.openers.push(crate::control::request_terminal(folder, ctx.clone()));
+                } else { self.message = Some(("Wait for the other open requests to finish.".into(), Instant::now())); }
+            }
             Event::SendTo(..) => self.message = Some(("Sending to a phone is in the desktop's Files.".into(), Instant::now())),
             // Dragging out and tabs of choosers belong to the desktop.
             _ => {}
         }
     }
 
-    /// A terminal belongs to the desktop: the way there goes on the clipboard.
-    fn terminal(&mut self, ctx: &egui::Context, folder: &Path) {
-        let quoted = format!("'{}'", folder.display().to_string().replace('\'', "'\\''"));
-        ctx.copy_text(format!("cd {quoted}"));
-        self.message = Some(("Copied “cd” to this folder: paste it in a terminal tab.".into(), Instant::now()));
-    }
+
 }
 
 impl eframe::App for FilesApp {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.pump(ctx);
         let progress = self.job.as_ref().map(|task| task.progress.load(std::sync::atomic::Ordering::Relaxed));
-        self.window.configure_operations(self.clipboard.clone(), self.work.view(progress.unwrap_or(0)));
+        self.window.configure_operations(self.clipboard.snapshot(ctx), self.work.view(progress.unwrap_or(0)));
         let frame = egui::Frame::NONE.fill(crate::ui::GROUND).inner_margin(egui::Margin::symmetric(18, 14));
         let event = egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.window.show_with_keyboard(ui, &self.theme, true)).inner;
         if let Some(event) = event { self.handle(ctx, event); }

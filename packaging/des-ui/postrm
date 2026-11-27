@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+[ "$1" = purge ] || exit 0
+store=${DPKG_ROOT:-}/usr/lib/des-ui
+previous=$(readlink "$store/previous" || :)
+case "$previous" in
+    build.????????)
+        rm -f -- "$store/previous"
+        rm -rf -- "$store/$previous" ;;
+esac

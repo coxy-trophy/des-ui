@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::Duration;
 
 const MAX_CLIENTS: usize = 8;
-const MAX_LINE: usize = 4096;
+const MAX_LINE: usize = 8192;
 /// How long a client may take to send a line, and the shell to answer it.
 const REQUEST_TIME: Duration = Duration::from_secs(10);
 /// How long an answer may wait on the user: a picture being marked out, a pixel chosen.
@@ -53,6 +53,7 @@ pub enum Request {
     Settings(Option<String>),
     Files { path: PathBuf, reveal: bool },
     CompanionTerminal(String),
+    TerminalHere(PathBuf),
     Music(MusicWord),
     Panel(Panel, Option<bool>),
     Screenshot(ShotMode),
@@ -144,6 +145,16 @@ pub fn parse(line: &str) -> Result<Request, String> {
                 .ok_or_else(|| format!("'{verb}' takes a JSON-quoted absolute path"))?;
             Ok(Request::Files { path, reveal: verb == "reveal-file" })
         }
+        "terminal-here" => {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = match rest.strip_prefix("base64 ") {
+                Some(encoded) => STANDARD.decode(encoded).ok(),
+                None => serde_json::from_str::<String>(rest).ok().map(String::into_bytes),
+            }.filter(|p| p.starts_with(b"/") && !p.contains(&0) && p.len() < 4096)
+                .ok_or("'terminal-here' takes a JSON-quoted absolute folder path")?;
+            Ok(Request::TerminalHere(PathBuf::from(std::ffi::OsString::from_vec(bytes))))
+        }
         "companion-terminal" => {
             let valid = rest.strip_prefix("des-agent-").is_some_and(|id|
                 id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
@@ -190,6 +201,29 @@ pub fn parse(line: &str) -> Result<Request, String> {
         "calculator" => none(Request::Calculator),
         "" => Err("nothing asked".to_string()),
         other => Err(format!("unknown request '{}'; des-ui-ctl --help lists them", other.chars().take(32).collect::<String>())),
+    }
+}
+
+/// Standalone Files asks its desktop for a terminal without modifying either clipboard.
+pub fn request_terminal(folder: PathBuf, ctx: egui::Context) -> Receiver<Result<(), String>> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(request_terminal_at(&des_common::control::socket_path(), &folder));
+        ctx.request_repaint();
+    });
+    receive
+}
+
+fn request_terminal_at(socket: &Path, folder: &Path) -> Result<(), String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::os::unix::ffi::OsStrExt;
+    let mut stream = UnixStream::connect(socket).map_err(|e| format!("Cannot reach the DesOS desktop: {e}"))?;
+    stream.set_write_timeout(Some(WRITE_TIME)).and_then(|()|stream.set_read_timeout(Some(REQUEST_TIME + WRITE_TIME))).map_err(|e|e.to_string())?;
+    writeln!(stream, "terminal-here base64 {}", STANDARD.encode(folder.as_os_str().as_bytes())).map_err(|e|e.to_string())?;
+    let response = read_line_bounded(&mut BufReader::new(stream)).map_err(|e|e.to_string())?.ok_or("The desktop did not confirm a terminal")?;
+    match response.trim_end() {
+        "ok" => Ok(()),
+        reply => Err(reply.strip_prefix("error ").unwrap_or("Unexpected response from the desktop").to_owned()),
     }
 }
 
@@ -479,6 +513,30 @@ mod tests {
     use super::*;
     use des_common::ipc::AppInfo;
     use std::time::Instant;
+
+    #[test]
+    fn files_terminal_request_round_trips_a_literal_folder_and_propagates_rejection() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let folder = dir.path().join(std::ffi::OsString::from_vec(b"quote' dollar$ space\n\xff".to_vec()));
+        let expected = folder.clone();
+        let server = std::thread::spawn(move || {
+            for answer in ["ok\n", "error locked\n"] {
+                let (mut client, _) = listener.accept().unwrap();
+                let line = read_line_bounded(&mut BufReader::new(&client)).unwrap().unwrap();
+                assert_eq!(parse(&line).unwrap(),Request::TerminalHere(expected.clone()));
+                client.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        request_terminal_at(&socket,&folder).unwrap();
+        assert_eq!(request_terminal_at(&socket,&folder).unwrap_err(),"locked");
+        server.join().unwrap();
+        assert!(request_terminal_at(&socket,&folder).is_err());
+        assert!(parse("terminal-here \"some/relative\"").is_err());
+        assert!(parse("terminal-here base64 AA==").is_err());
+    }
 
     #[test]
     fn disconnected_held_request_cancels_only_its_own_reply() {

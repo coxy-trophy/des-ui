@@ -1,0 +1,41 @@
+#!/bin/sh
+# Save a complete desktop pair before dpkg unpacks its replacements.
+set -eu
+case "$1" in upgrade) ;; *) exit 0 ;; esac
+root=${DPKG_ROOT:-}
+bin=$root/usr/bin
+store=$root/usr/lib/des-ui
+[ -x "$bin/des-comp" ] && [ -x "$bin/des-ui" ] || exit 0
+LC_ALL=C grep -aFq DES_UI_SESSION_READY "$bin/des-ui" || exit 0
+# dpkg can retry an interrupted unpack. The two installed files must belong to
+# the same configured package, even on the first upgrade with this hook.
+sums=$root/var/lib/dpkg/info/des-ui.md5sums
+[ -r "$sums" ] || exit 0
+matches=$(awk '$2 == "usr/bin/des-ui" || $2 == "usr/bin/des-comp" {print}' "$sums")
+[ "$(printf '%s\n' "$matches" | wc -l)" -eq 2 ] || exit 0
+(cd "${root:-/}" && printf '%s\n' "$matches" | md5sum --check --status) || exit 0
+install -d -m 0755 "$store"
+if [ -x "$store/previous/des-comp" ]; then
+    # Only replace a retained pair when both currently installed programs are
+    # running. This also preserves the fallback across unattended upgrades.
+    for program in des-comp des-ui; do
+        active=false
+        for pid in $(pidof "$program" 2>/dev/null || :); do
+            if [ "$root/proc/$pid/exe" -ef "$bin/$program" ]; then active=true; break; fi
+        done
+        "$active" || exit 0
+    done
+fi
+stage=$(mktemp -d "$store/build.XXXXXXXX")
+pointer=$(mktemp -d "$store/select.XXXXXXXX")
+# An interruption before promotion leaves the previous symlink untouched.
+trap 'rm -rf -- "$pointer"; if [ "$(readlink "$store/previous" || :)" != "${stage##*/}" ]; then rm -rf -- "$stage"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+install -m 0755 "$bin/des-ui" "$bin/des-comp" "$stage"
+chmod 0755 "$stage"
+previous=$(readlink "$store/previous" || :)
+ln -s "${stage##*/}" "$pointer/previous"
+mv -Tf "$pointer/previous" "$store/previous"
+case "$previous" in
+    build.????????) rm -rf -- "$store/$previous" ;;
+esac

@@ -38,6 +38,7 @@ mod file_dialogs;
 mod files;
 mod files_app;
 mod file_ops;
+mod file_clipboard;
 mod lock;
 mod login_share;
 mod music;
@@ -170,7 +171,7 @@ struct App {
     pet: pet::Pet,
     fs: FsView,
     files_browser: Option<files::Window>,
-    file_clipboard: Option<files::Clipboard>,
+    file_clipboard: file_clipboard::SharedClipboard,
     file_job: Option<files::Task>,
     /// File operations in order, the questions they raise, and their undo.
     file_work: transfers::Transfers,
@@ -417,7 +418,7 @@ impl App {
             pet: pet::Pet::new(&config.pet),
             fs: FsView::new(),
             files_browser: None,
-            file_clipboard: None,
+            file_clipboard: Default::default(),
             file_job: None,
             file_work: Default::default(),
             happenings: None,
@@ -553,35 +554,51 @@ impl App {
             .get(self.focus_tab())
             .and_then(|t| t.cwd())
             .unwrap_or_else(|| PathBuf::from("/"));
-        self.new_tab_in(cwd);
+        if let Err(error) = self.new_tab_in(cwd, false) {
+            self.notices.post("Terminal not opened", &error, false);
+        }
     }
 
-    /// Opens a new tab in `cwd`.
-    fn new_tab_in(&mut self, cwd: PathBuf) {
-        if self.tabs.len() >= MAX_TABS {
-            return;
-        }
+    /// A fresh interactive tab may fall back to a temporary PTY. An explicit
+    /// Files request must reach the chosen directory before reporting success.
+    fn new_tab_in(&mut self, cwd: PathBuf, check_folder: bool) -> Result<(), String> {
+        if self.tabs.len() >= MAX_TABS { return Err("Close one of your terminal tabs to make room.".into()); }
+        let checked = if check_folder {
+            let folder = std::fs::metadata(&cwd).map_err(|e| format!("Cannot open {}: {e}", cwd.display()))?;
+            if !folder.is_dir() { return Err("The requested path is not a directory.".into()); }
+            Some(folder)
+        } else { None };
         let preserve = self.config.keep_terminal_sessions && self.live_terminal_lease.is_some();
-        match TermTab::spawn_managed(&self.shell, &cwd, self.ctx.clone(), self.config.scrollback,
+        let (tab, warning) = match TermTab::spawn_managed(&self.shell, &cwd, self.ctx.clone(), self.config.scrollback,
             preserve, term::SessionRole::Tab) {
-            Ok(tab) => {
-                self.tabs.push(tab);
-                self.show_tab(self.tabs.len() - 1);
-            }
+            Ok(tab) => (tab, None),
             Err(error) if preserve => {
-                // Only a fresh interactive shell may fall back. Never replay a
-                // terminal command or replace an existing managed session.
-                match TermTab::spawn(&self.shell, &cwd, self.ctx.clone(), self.config.scrollback) {
-                    Ok(tab) => {
-                        self.tabs.push(tab);
-                        self.show_tab(self.tabs.len() - 1);
-                        self.notices.post("Temporary terminal opened", &format!("Live terminal backend: {error}. This tab will close on shell restart. Existing terminals were left alone."), false);
-                    }
-                    Err(fallback) => self.notices.post("Terminal not opened", &format!("{error}. Temporary terminal also failed: {fallback}. Existing terminals are still running."), false),
-                }
+                let tab = TermTab::spawn(&self.shell, &cwd, self.ctx.clone(), self.config.scrollback)
+                    .map_err(|fallback| format!("{error}. Temporary terminal also failed: {fallback}"))?;
+                (tab, Some(error.to_string()))
             }
-            Err(error) => self.notices.post("Terminal not opened", &format!("{error}. Existing terminals are still running."), false),
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(folder) = checked { tab.check_initial_directory(&folder)?; }
+        if let Some(error) = warning {
+            self.notices.post("Temporary terminal opened", &format!("Live terminal backend: {error}. This tab will close on shell restart."), false);
         }
+        self.tabs.push(tab);
+        self.show_tab(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    fn terminal_here(&mut self, folder: PathBuf) -> Result<(), String> {
+        self.new_tab_in(folder, true)?;
+        self.settings.open = false;
+        self.launcher.open = false;
+        self.music.open = false;
+        self.scratchpad.close_now();
+        self.notices.open = false;
+        self.power_menu.open = false;
+        self.fs.blur();
+        self.send(Command::Terminal);
+        Ok(())
     }
 
     /// The tab that has the keyboard.

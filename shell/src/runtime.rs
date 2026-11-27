@@ -664,13 +664,19 @@ impl eframe::App for App {
                     let action = region(ui, mine, vec2(20.0, 16.0), Layout::top_down(Align::Min), |ui| {
                         let progress = self.file_job.as_ref().map(|task| task.progress.load(std::sync::atomic::Ordering::Relaxed));
                         let browser = self.files_browser.as_mut().unwrap();
-                        browser.configure_operations(self.file_clipboard.clone(), self.file_work.view(progress.unwrap_or(0)));
+                        browser.configure_operations(self.file_clipboard.snapshot(ctx), self.file_work.view(progress.unwrap_or(0)));
                         browser.set_phones(self.connect.file_targets());
                         browser.show_with_keyboard(ui, &theme, !scratch_keys && !self.dock.captures_keyboard())
                     });
                     match action {
                         Some(files::Event::Close) => self.files_browser = None,
-                        Some(files::Event::Clipboard(clipboard)) => self.file_clipboard = Some(clipboard),
+                        Some(files::Event::Clipboard(selection)) => {
+                            if let Err(error) = self.file_clipboard.set(selection) { self.notices.post("File clipboard", &error, false); }
+                        },
+                        Some(files::Event::Paste(directory)) => match self.file_clipboard.paste(&directory) {
+                            Ok(operations) => { self.file_work.enqueue(operations); self.pump_file_queue(); },
+                            Err(error) => self.notices.post("Paste", &error, false),
+                        },
                         Some(files::Event::Drag(path)) => self.start_file_drag(ctx, &path),
                         Some(files::Event::Operate(operations)) => { self.file_work.enqueue(operations); self.pump_file_queue(); },
                         Some(files::Event::Undo) => { if self.file_work.undo().is_some() { self.pump_file_queue(); } },
@@ -684,7 +690,7 @@ impl eframe::App for App {
                                 Err(error) => self.notices.post("Not sent", &error, false),
                             }
                         },
-                        Some(files::Event::Terminal(folder)) => { self.files_browser = None; self.new_tab_in(folder); },
+                        Some(files::Event::Terminal(folder)) => { if let Err(error) = self.terminal_here(folder) { self.notices.post("Terminal not opened", &error, false); } },
                         Some(files::Event::CancelOperation) => { if let Some(task) = &self.file_job { task.cancel(); } },
                         Some(files::Event::Open(path)) => {
                             if self.document_openers.len() < 32 { self.document_openers.push(apps::open_document(path, ctx.clone())); }
@@ -1162,6 +1168,11 @@ impl App {
                     } else {
                         Answer::Error("file or folder not found".into())
                     }
+                }
+                Request::TerminalHere(folder) => {
+                    if self.polkit.active() || self.lock.preparing() || self.capture.marking() {
+                        Answer::Error("the terminal is unavailable during this desktop interaction".into())
+                    } else { self.terminal_here(folder).map_or_else(Answer::Error, |()| Answer::Ok) }
                 }
                 Request::CompanionTerminal(id) => {
                     if self.polkit.active() || self.lock.preparing() || self.capture.marking() {
