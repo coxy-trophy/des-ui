@@ -172,7 +172,7 @@ print(json.dumps({'type':'item.completed','item':{'type':'command_execution','ex
                 self.options = options
             def stop(self, reason):
                 pass
-            def desktop_result(self, call_id, summary):
+            def desktop_result(self, call_id, summary, *, followup=False):
                 self.outputs.append((call_id, summary))
 
         emitted = []

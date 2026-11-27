@@ -526,7 +526,7 @@ class LocalFiles:
     def signature(info):
         return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
 
-    def write(self, path, content, expected, cancel):
+    def write(self, path, content, expected, cancel, *, transform=None):
         if content is None:
             raise FileError('Provide the text to write.')
         with self.directory(path.parent) as directory:
@@ -543,7 +543,9 @@ class LocalFiles:
                             if original.st_nlink != 1 or original.st_mode & (stat.S_ISUID | stat.S_ISGID):
                                 raise FileError('That file has special permissions or multiple hard links.')
                             member = office_documents.member(path)
-                            if member:
+                            if transform is not None:
+                                transform(current, output)
+                            elif member:
                                 try:
                                     office_documents.replace(current, output, member, expected, content, cancel)
                                 except office_documents.DocumentError as error:

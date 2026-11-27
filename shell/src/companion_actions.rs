@@ -4,7 +4,7 @@ use crate::{
     desktop::Desktop,
     sensors,
 };
-use des_common::ipc::{Command, DesktopState, Place};
+use des_common::ipc::{Command, DesktopState, Place, WORKSPACES};
 use eframe::egui;
 use serde::Deserialize;
 use serde_json::Value;
@@ -33,6 +33,8 @@ enum Kind {
     MoveApp,
     SetVolume,
     InspectDesktop,
+    FindApps,
+    SwitchWorkspace,
 }
 
 enum Step {
@@ -41,6 +43,8 @@ enum Step {
     Move(String, usize),
     Volume(u8),
     Inspect,
+    FindApps(String),
+    Workspace(usize),
 }
 
 fn decode(value: &Value) -> Result<VecDeque<Step>, &'static str> {
@@ -65,6 +69,10 @@ fn decode(value: &Value) -> Result<VecDeque<Step>, &'static str> {
                     Step::Move(name.to_owned(), usize::from(screen) - 1)
                 }
                 (Kind::SetVolume, None, Some(percent @ 0..=100)) => Step::Volume(percent),
+                (Kind::FindApps, Some(query), None) => Step::FindApps(query.to_owned()),
+                (Kind::SwitchWorkspace, None, Some(number)) if (1..=WORKSPACES).contains(&usize::from(number)) => {
+                    Step::Workspace(usize::from(number) - 1)
+                }
                 (Kind::InspectDesktop, None, None) => Step::Inspect,
                 _ => return Err(bad),
             })
@@ -148,6 +156,7 @@ impl WindowCheck {
 }
 
 enum Wait {
+    Workspace { index: usize, deadline: Instant },
     Open {
         name: String,
         entry: AppEntry,
@@ -174,6 +183,7 @@ pub struct Task {
     wait: Option<Wait>,
     results: Vec<String>,
     catalog: Option<Vec<AppEntry>>,
+    failed: bool,
     pub progress: String,
 }
 
@@ -187,8 +197,13 @@ impl Task {
             wait: None,
             results: Vec::new(),
             catalog: None,
+            failed: false,
             progress,
         })
+    }
+
+    pub fn succeeded(&self) -> bool {
+        !self.failed
     }
 
     pub fn will_focus_app(&self) -> bool {
@@ -229,6 +244,7 @@ impl Task {
             Advance::Wait(wait) => self.wait = Some(wait),
             Advance::Done(summary) => self.results.push(summary),
             Advance::Failed(reason) => {
+                self.failed = true;
                 self.results.push(reason);
                 if !self.steps.is_empty() {
                     self.results
@@ -249,6 +265,19 @@ impl Task {
             Step::Open(name) => (name, Intent::Open),
             Step::Focus(name) => (name, Intent::Focus),
             Step::Move(name, screen) => (name, Intent::Move(screen)),
+            Step::FindApps(query) => {
+                let entries = self.catalog.get_or_insert_with(apps::scan);
+                return Advance::Done(discover(entries, &query));
+            }
+            Step::Workspace(index) => {
+                if desktop.state.workspace == index {
+                    return Advance::Done(format!("Workspace {} is already active.", index + 1));
+                }
+                if desktop.send(Command::Workspace(index)).is_err() {
+                    return Advance::Failed(NO_DESKTOP.into());
+                }
+                return Advance::Wait(Wait::Workspace { index, deadline: Instant::now() + WINDOW_TIMEOUT });
+            }
             Step::Inspect => return Advance::Done(inspect(&desktop.state)),
             Step::Volume(percent) => {
                 let (send, receive) = mpsc::channel();
@@ -325,6 +354,15 @@ enum Intent {
 
 fn observe(wait: Wait, state: &DesktopState) -> Advance {
     match &wait {
+        Wait::Workspace { index, deadline } => {
+            if state.workspace == *index {
+                return Advance::Done(format!("Workspace {} is active.", index + 1));
+            }
+            if Instant::now() >= *deadline {
+                return Advance::Failed("Could not confirm the workspace switch.".into());
+            }
+        }
+
         Wait::Open {
             name,
             entry,
@@ -367,18 +405,16 @@ fn observe(wait: Wait, state: &DesktopState) -> Advance {
 }
 
 fn inspect(state: &DesktopState) -> String {
-    let apps = state
-        .apps
-        .iter()
+    let focused = state.focus.and_then(|index| state.apps.get(index));
+    let safe_title = |title: &str| title.chars().filter(|c| !c.is_control()).take(100).collect::<String>();
+    let focus = focused.map_or_else(|| "DesOS shell".to_owned(), |app| {
+        format!("{} ({})", safe_title(&app.app_id), safe_title(&app.title))
+    });
+    let apps = state.apps.iter()
         .filter(|app| !app.dialog && !app.app_id.is_empty())
-        .take(8)
-        .map(|app| {
-            format!(
-                "{} (display {})",
-                app.app_id.chars().take(48).collect::<String>(),
-                app.screen + 1
-            )
-        })
+        .take(12)
+        .map(|app| format!("{} (display {}, workspace {})",
+                           safe_title(&app.app_id), app.screen + 1, app.workspace + 1))
         .collect::<Vec<_>>();
     let displays = if state.screens == 1 {
         "1 display".into()
@@ -390,7 +426,21 @@ fn inspect(state: &DesktopState) -> String {
     } else {
         apps.join(", ")
     };
-    format!("{displays}. {windows}")
+    format!("{displays}. Current workspace {}. Focused: {focus}. Open windows: {windows}", state.workspace + 1)
+}
+
+fn discover(entries: &[AppEntry], query: &str) -> String {
+    let query = query.to_lowercase();
+    let matches = entries.iter().filter(|entry| {
+        entry.name.to_lowercase().contains(&query) || entry.desktop_id.to_lowercase().contains(&query)
+            || entry.group().to_lowercase().contains(&query)
+            || entry.categories.iter().any(|category| category.to_lowercase().contains(&query))
+    }).take(12).map(|entry| {
+        let label: String = entry.name.chars().filter(|c| !c.is_control()).take(80).collect();
+        let id: String = entry.desktop_id.chars().filter(|c| !c.is_control()).take(128).collect();
+        format!("{label} ({id})")
+    }).collect::<Vec<_>>();
+    if matches.is_empty() { "No matching installed apps.".into() } else { matches.join("\n") }
 }
 
 fn set_volume(percent: u8) -> Result<String, &'static str> {
@@ -428,6 +478,18 @@ mod tests {
         let mut invalid = batch;
         invalid[2]["value"] = json!(101);
         assert!(decode(&invalid).is_err());
+    }
+
+    #[test]
+    fn workspace_switch_waits_for_the_target_and_rejects_invalid_numbers() {
+        let action = |number| json!([{"action":"switch_workspace","value":number,"app":null}]);
+        assert!(decode(&action(0)).is_err());
+        assert!(decode(&action(WORKSPACES + 1)).is_err());
+        assert!(matches!(decode(&action(2)).unwrap().front(), Some(Step::Workspace(1))));
+        let wait = || Wait::Workspace { index: 1, deadline: Instant::now() + WINDOW_TIMEOUT };
+        assert!(matches!(observe(wait(), &DesktopState::default()), Advance::Wait(_)));
+        let switched = DesktopState {workspace: 1, ..Default::default()};
+        assert!(matches!(observe(wait(), &switched), Advance::Done(_)));
     }
 
     #[test]
