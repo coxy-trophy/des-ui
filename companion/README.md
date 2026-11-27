@@ -8,6 +8,15 @@ Turn on **Listen for Des** in Companion Settings for hands-free voice. Say “De
 
 Turn on **Allow desktop actions** in Companion Settings to open installed apps, focus their windows, move them to a numbered display, list open apps and displays, and set output volume. Ask in Chat or in a fresh voice session. For example, ask “Open Files, move it to display 2, and set the volume to 30%.” DesOS checks each result before proceeding. If a step fails, the Companion reports the completed steps and skips the rest. Use **Stop** in Chat or **Super+Ctrl+Shift+J** to stop the pending steps. An already-started operation can still finish.
 
+### Tool selection
+
+Describe the outcome you want in voice or Chat. Des uses the conversation and
+the current tool results to choose actions. Both channels offer the same tools
+when the same permissions are active. When adding a capability, register its
+description, argument schema and validator in the shared tool catalog, and
+connect it to the authorized operation. Des uses these descriptions instead of
+requiring dedicated phrases for each action.
+
 ### File access and background work
 
 With **Allow desktop actions** enabled, Des can find files and folders by name,

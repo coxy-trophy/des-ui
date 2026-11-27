@@ -127,6 +127,17 @@ class TerminalTests(unittest.TestCase):
             self.assertIn('build logs', self.play('list'))
             self.assertIn('release notes', self.play('list'))
 
+    def test_followups_choose_named_work_and_ask_when_a_folder_is_ambiguous(self):
+        self.play('run', topic='build logs', argv=['/usr/bin/true'], request='logs')
+        self.wait('status', 'finished with exit status 0', topic='build logs')
+        self.play('run', topic='release tests', argv=['/usr/bin/true'], request='tests')
+        self.wait('status', 'finished with exit status 0', topic='release tests')
+
+        self.assertIn('build logs', self.play('status', topic='the logs build job'))
+        self.assertIn('build logs', self.play('status'))
+        with self.assertRaisesRegex(TerminalError, 'Several terminals match'):
+            self.play('status', folder=str(self.home))
+
     def test_stop_interrupts_the_command_without_closing_the_session(self):
         self.play('run', argv=['/usr/bin/sleep','30'], topic='long test')
         self.wait('status', 'running')
@@ -158,7 +169,7 @@ class TerminalTests(unittest.TestCase):
         service.terminals = self.terminals
         service.command({'type':'configure', 'enabled':True, 'desktop_enabled':True})
         service.command({'type':'voice_start', 'id':12})
-        self.assertEqual(service.voice.options['terminal_tool'], TOOL)
+        self.assertIn(TOOL, service.voice.options['tools'])
         service.voice.transcript('user', 'Run a simple test command')
         service.voice.options['desktop']({'name':TOOL['name'], 'call_id':'start',
             'arguments':json.dumps(args('run', topic='voice test', argv=['/usr/bin/printf','voice fixture']))})
@@ -176,6 +187,37 @@ class TerminalTests(unittest.TestCase):
 
 
 class ToolTests(unittest.TestCase):
+    def test_chat_and_voice_share_the_catalog_and_authorized_terminal_context(self):
+        class Voice:
+            def __init__(self, emit, transcript):
+                pass
+
+            def start(self, context, instructions, key, model, **options):
+                self.tools = options['tools']
+                self.instructions = instructions
+
+            def stop(self, reason):
+                pass
+
+        with tempfile.TemporaryDirectory() as folder:
+            service = Service(Store(Path(folder)), lambda event: None,
+                              environment_key='fixture', voice_factory=Voice)
+            try:
+                service.command({'type':'configure','enabled':True,'desktop_enabled':True})
+                with service.terminals.db() as db:
+                    db.execute("INSERT INTO sessions(id,folder,topic,agent,touched) VALUES(?,?,?,?,?)",
+                               ('fixture-private-id', folder, 'test failures', 'codex', time.time()))
+                chat = Responses.body('model', service.instructions(True), [], desktop=True)
+                service.command({'type':'voice_start','id':12})
+                self.assertEqual(chat['tools'], service.voice.tools)
+                self.assertEqual(chat['instructions'], service.voice.instructions)
+                for channel in (chat['instructions'], service.voice.instructions):
+                    self.assertIn('test failures', channel)
+                    self.assertNotIn('fixture-private-id', channel)
+                self.assertNotIn('test failures', service.instructions())
+            finally:
+                service.close()
+
     def test_terminal_tool_only_appears_with_desktop_actions(self):
         self.assertNotIn('tools', Responses.body('model', 'instructions', []))
         self.assertIn(TOOL, Responses.body('model', 'instructions', [], desktop=True)['tools'])

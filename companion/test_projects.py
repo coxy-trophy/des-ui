@@ -181,7 +181,7 @@ print(json.dumps({'type':'item.completed','item':{'type':'command_execution','ex
         try:
             service.command({'type':'configure','enabled':True,'desktop_enabled':True})
             service.command({'type':'voice_start','id':12})
-            self.assertEqual(service.voice.options['project_tool'], TOOL)
+            self.assertIn(TOOL, service.voice.options['tools'])
             service.voice.transcript('user', 'Find the source file')
             service.voice.options['desktop']({
                 'name':TOOL['name'], 'call_id':'fixture-call',
