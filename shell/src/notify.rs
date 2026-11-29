@@ -227,6 +227,10 @@ impl Notice {
         NoticeKey(self.id, self.revision)
     }
 
+    pub fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+
     pub fn shown_for(&self) -> Option<Duration> {
         self.shown.map(|shown| shown.elapsed())
     }
@@ -638,41 +642,38 @@ impl Center {
         self.open = !self.open;
     }
 
-    /// For the status island, in place of the toasts: the notification coming in
-    /// (the first waiting except for the one already open) and its progress,
-    /// how many are waiting, and the newest. One shows at a time, for
-    /// `island::ARRIVING_FOR` or its own shorter time; an urgent one until it is
-    /// dealt with. Then it settles into the count and stays in the list.
-    pub fn island(&mut self, arriving_for: Duration, selected: Option<NoticeKey>) -> (Option<(Notice, f32)>, usize, Option<Notice>) {
-        let stay = |notice: &Notice| notice.stay.map(|stay| stay.min(arriving_for));
+    /// One temporary Island notice at a time, apart from the one already open.
+    /// Expiring an appearance leaves the notification in the center.
+    pub fn island(&mut self, ctx: &egui::Context, arriving_for: Duration, selected: Option<NoticeKey>) -> Option<(Notice, f32)> {
+        let now = Instant::now();
+        let stay = |notice: &Notice| notice.stay.unwrap_or(arriving_for).min(arriving_for);
         for notice in &mut self.notices {
-            if let (Some(shown), Some(stay)) = (notice.shown, stay(notice)) {
-                if shown.elapsed() >= stay {
+            if let Some(shown) = notice.shown {
+                let duration = stay(notice);
+                let elapsed = now.saturating_duration_since(shown);
+                if elapsed >= duration {
                     notice.fresh = false;
                     notice.shown = None;
+                } else {
+                    ctx.request_repaint_after(duration - elapsed);
                 }
             }
         }
-        let arriving = waiting_order(&self.notices).into_iter().find(|&index| {
+        let index = waiting_order(&self.notices).into_iter().find(|&index| {
             Some(self.notices[index].key()) != selected
-        }).map(|index| {
-            let notice = &mut self.notices[index];
-            let shown = *notice.shown.get_or_insert_with(Instant::now);
-            let through = stay(notice).map_or(0.0, |stay| shown.elapsed().as_secs_f32() / stay.as_secs_f32().max(0.001));
-            (notice.clone(), through)
+        })?;
+        let notice = &mut self.notices[index];
+        let duration = stay(notice);
+        let shown = *notice.shown.get_or_insert_with(|| {
+            ctx.request_repaint_after(duration);
+            now
         });
-        (arriving, self.notices.len(), self.notices.last().cloned())
+        let through = now.saturating_duration_since(shown).as_secs_f32() / duration.as_secs_f32().max(0.001);
+        Some((notice.clone(), through))
     }
 
     pub fn island_notice(&self, key: NoticeKey) -> Option<Notice> {
         self.notices.iter().find(|notice| notice.key() == key).cloned()
-    }
-
-    /// The pointer rests on the notification in the island: its time stands still.
-    pub fn island_hold(&mut self, id: u32, frame: Duration) {
-        if let Some(shown) = self.notices.iter_mut().find(|n| n.id == id).and_then(|n| n.shown.as_mut()) {
-            *shown += frame;
-        }
     }
 
     /// Looked at in the island: it leaves the island and stays in the list.
@@ -1552,6 +1553,25 @@ mod tests {
         let long = "é".repeat(REPLY_LIMIT);
         assert!(clean_reply(&long).len() <= REPLY_LIMIT);
         assert_eq!(clean_reply("two\nlines"), "two\nlines");
+    }
+
+    #[test]
+    fn island_appearances_expire_and_notifications_stay_in_the_center() {
+        let ctx = egui::Context::default();
+        let max = Duration::from_secs(4);
+        for (stay, duration) in [(None, max), (Some(STAY), max), (Some(Duration::from_secs(2)), Duration::from_secs(2))] {
+            let mut center = center();
+            let mut notice = from(10, "Mail", &[]);
+            notice.urgent = stay.is_none();
+            notice.stay = stay;
+            center.add(notice, 0);
+            let (shown, progress) = center.island(&ctx, max, None).unwrap();
+            assert_eq!(progress, 0.0);
+            center.notices[0].shown = Some(Instant::now() - duration);
+            assert!(center.island(&ctx, max, None).is_none());
+            assert_eq!(center.count(), 1);
+            assert!(!center.island_notice(shown.key()).unwrap().is_fresh());
+        }
     }
 
     #[test]

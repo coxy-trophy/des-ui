@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 /// Height of the island in the strip, as the other islands.
 pub const REST_HEIGHT: f32 = crate::panels::ISLAND_HEIGHT;
-/// How long a notification shows in the island before it settles into the count.
+/// The maximum time a notification gets for an automatic appearance.
 pub const ARRIVING_FOR: Duration = Duration::from_secs(4);
 const CARD_WIDTH: f32 = 400.0;
 const MUSIC_CARD: Vec2 = vec2(CARD_WIDTH, 156.0 + REST_HEIGHT);
@@ -55,7 +55,7 @@ const ORANGE: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x0A);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
     Resting,
-    /// Notifications not yet looked at, beside the resting content.
+    /// A recent ordinary notification, beside the resting content.
     Waiting,
     Music,
     MusicOpen,
@@ -274,9 +274,8 @@ pub struct Feed {
     pub level: Option<(osd::Kind, u8)>,
     /// The notification coming in, and how far through its time it is (0 to 1).
     pub arriving: Option<(notify::Notice, f32)>,
-    /// How many notifications are waiting, and the newest one.
+    /// How many notifications are in the notification center.
     pub waiting: usize,
-    pub newest: Option<notify::Notice>,
     pub selected_notice: Option<notify::Notice>,
     /// Show only the application name, including while recording.
     pub private: bool,
@@ -295,7 +294,7 @@ impl Feed {
             level: self.level.is_some(),
             recording: self.recording.is_some(),
             music: self.song.is_some(),
-            waiting: self.waiting > 0,
+            waiting: self.arriving.is_some(),
             blip: self.blip.is_some(),
             task: self.task.is_some(),
         }
@@ -303,8 +302,7 @@ impl Feed {
 
     fn note(&self, mode: Mode) -> Option<&notify::Notice> {
         match mode {
-            Mode::Arriving => self.arriving.as_ref().map(|(notice, _)| notice),
-            Mode::Waiting => self.newest.as_ref(),
+            Mode::Arriving | Mode::Waiting => self.arriving.as_ref().map(|(notice, _)| notice),
             Mode::NoteOpen => self.selected_notice.as_ref(),
             _ => None,
         }
@@ -338,8 +336,6 @@ pub enum Deed {
     Note(u32, NoteDeed),
     /// The notification list.
     OpenNotes,
-    /// The pointer rests on a notification coming in: its time stands still.
-    Holding(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -425,7 +421,9 @@ impl Island {
         let ended = match self.open {
             Some(Card::Music) => !facts.music,
             Some(Card::Recording) => !facts.recording,
-            Some(Card::Notice(key)) => feed.selected_notice.as_ref().is_none_or(|notice| notice.key() != key),
+            Some(Card::Notice(key)) => feed.selected_notice.as_ref().is_none_or(|notice| {
+                notice.key() != key || (self.by_hover && !notice.is_fresh())
+            }),
             None => false,
         };
         if ended {
@@ -558,9 +556,6 @@ impl Island {
                 } else if !ui.input(|input| input.pointer.any_down()) {
                     // A long hold makes no click on release: nothing left to swallow.
                     self.held = false;
-                }
-                if deed == Deed::Nothing && response.hovered() && let Some(notice) = note {
-                    deed = Deed::Holding(notice.id);
                 }
                 response.widget_info(|| {
                     let summary = label(mode, feed);
@@ -898,7 +893,7 @@ fn draw(ui: &mut Ui, theme: &Theme, mode: Mode, rect: Rect, feed: &Feed, control
                 ui.painter().rect_filled(chip, 15.0, tint);
                 let face = Rect::from_center_size(pos2(chip.left() + 15.0, middle), Vec2::splat(22.0));
                 ui.painter().circle_filled(face.center(), 11.0, accent);
-                let who = feed.newest.as_ref().map(|notice| initials(NoticeText::new(notice, feed.private).heading())).unwrap_or_default();
+                let who = feed.note(mode).map(|notice| initials(NoticeText::new(notice, feed.private).heading())).unwrap_or_default();
                 ui.painter().text(face.center(), Align2::CENTER_CENTER, who, ui::mono(10.0), ui::GROUND);
                 // The newest one's face, and how many more there are, if any.
                 if feed.waiting > 1 {
@@ -1160,7 +1155,6 @@ mod tests {
             level: None,
             arriving: None,
             waiting: 0,
-            newest: None,
             selected_notice: None,
             private: false,
             blip: None,
@@ -1262,13 +1256,15 @@ mod tests {
             notice.urgent = urgent;
             Feed {
                 holder: "TEST".into(), apps: None, song: None, recording: None, hands: des_common::ipc::Hands::Off, level: None,
-                arriving: Some((notice, 0.0)), waiting: 1, newest: None, selected_notice: None, private: false,
+                arriving: Some((notice, 0.0)), waiting: 1, selected_notice: None, private: false,
                 blip: None, task: None, watching: (false, false),
             }
         };
         let mut quiet = make_feed(false);
         assert_eq!(mode(quiet.facts(), None), Mode::Waiting);
         assert!(!quiet.facts().arriving);
+        quiet.arriving = None;
+        assert_eq!(mode(quiet.facts(), None), Mode::Resting, "the inbox count is not an activity");
         quiet.song = Some(Song { title: "Track".into(), artists: "Artist".into(), cover: None, position_ms: 0, duration_ms: 1000, playing: true, stale: false });
         assert_eq!(mode(quiet.facts(), None), Mode::Music);
         let urgent = make_feed(true);
@@ -1375,9 +1371,9 @@ mod tests {
             let mut feed = example_feed();
             feed.private = true;
             feed.waiting = 1;
-            feed.newest = Some(notice.clone());
             let mut island = Island::default();
             match mode {
+                Mode::Waiting => feed.arriving = Some((notice.clone(), 0.0)),
                 Mode::Arriving => {
                     notice.urgent = true;
                     feed.arriving = Some((notice.clone(), 0.0));
@@ -1411,14 +1407,12 @@ mod tests {
         ui::install_fonts(&ctx, None, None);
         let mut center = notify::Center::new(ctx.clone(), false, false);
         center.post("First notice", "Contents", false);
-        let first = center.island(ARRIVING_FOR, None).2.unwrap();
+        let (first, _) = center.island(&ctx, ARRIVING_FOR, None).unwrap();
         let mut island = Island { open: Some(Card::Notice(first.key())), ..Default::default() };
         center.post("Urgent notice", "Urgent details", true);
-        let (arriving, waiting, newest) = center.island(ARRIVING_FOR, island.selected_notice());
         let mut feed = example_feed();
-        feed.arriving = arriving;
-        feed.waiting = waiting;
-        feed.newest = newest;
+        feed.arriving = center.island(&ctx, ARRIVING_FOR, island.selected_notice());
+        feed.waiting = center.count();
         feed.selected_notice = center.island_notice(first.key());
         frame(&mut island, &ctx, &feed, 600.0, vec![]);
         let (_, _, output) = frame(&mut island, &ctx, &feed, 600.0, vec![]);
@@ -1432,7 +1426,35 @@ mod tests {
             center.island_mark_read(id);
         }
         assert!(center.island_notice(first.key()).is_none());
-        assert_eq!(center.island(ARRIVING_FOR, None).0.unwrap().0.title, "Urgent notice");
+        assert_eq!(center.island(&ctx, ARRIVING_FOR, None).unwrap().0.title, "Urgent notice");
+    }
+
+    #[test]
+    fn expiration_closes_a_hover_preview_but_keeps_an_explicitly_open_card() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx, None, None);
+        let mut center = notify::Center::new(ctx.clone(), false, false);
+        center.post("Urgent notice", "Contents", true);
+        let (notice, _) = center.island(&ctx, ARRIVING_FOR, None).unwrap();
+        let mut feed = example_feed();
+        feed.waiting = center.count();
+        feed.selected_notice = Some(notice.clone());
+        let card = Card::Notice(notice.key());
+        let mut preview = Island::default();
+        preview.open_now(card, true);
+        let (rect, _, _) = frame(&mut preview, &ctx, &feed, 600.0, vec![]);
+
+        // End the automatic appearance while the preview is selected.
+        assert!(center.island(&ctx, Duration::ZERO, Some(notice.key())).is_none());
+        feed.selected_notice = center.island_notice(notice.key());
+        frame(&mut preview, &ctx, &feed, 600.0, vec![egui::Event::PointerMoved(rect.center())]);
+        assert!(preview.open.is_none());
+        assert_eq!(preview.mode, Some(Mode::Resting));
+
+        let mut pinned = Island::default();
+        pinned.open_now(card, false);
+        frame(&mut pinned, &ctx, &feed, 600.0, vec![]);
+        assert_eq!(pinned.open, Some(card));
     }
 
     #[test]
@@ -1481,7 +1503,7 @@ mod tests {
                 Card::Music => feed.song = Some(example_song()),
                 Card::Notice(_) => {
                     feed.waiting = 1;
-                    feed.newest = Some(notice.clone());
+                    feed.arriving = Some((notice.clone(), 0.0));
                     feed.selected_notice = Some(notice.clone());
                 }
                 Card::Recording => feed.recording = Some(Duration::from_secs(3)),
@@ -1493,7 +1515,7 @@ mod tests {
             for next in [Some(card), None] {
                 frame(&mut island, &ctx, &feed, 600.0, vec![pointer_button(toggle, true)]);
                 let (_, deed, _) = frame(&mut island, &ctx, &feed, 600.0, vec![pointer_button(toggle, false)]);
-                assert!(deed == Deed::Nothing || deed == Deed::Holding(notice.id), "{deed:?}");
+                assert_eq!(deed, Deed::Nothing);
                 assert_eq!(island.open, next);
                 assert!(!island.by_hover);
                 frame(&mut island, &ctx, &feed, 600.0, vec![]);
