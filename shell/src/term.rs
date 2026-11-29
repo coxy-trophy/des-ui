@@ -296,6 +296,21 @@ impl TermTab {
         })
     }
 
+    pub fn close(&mut self) -> Result<(), String> {
+        if self.busy() {
+            return Err("A command is running. End it before closing this tab.".into());
+        }
+        if let Some(id) = &self.persistent_id {
+            let dir = des_common::terminal::directory().map_err(|error| error.to_string())?
+                .ok_or_else(|| "The live terminal backend is unavailable.".to_string())?;
+            persistent::close(&dir, id).map_err(|error| error.to_string())?;
+        } else {
+            self.child.kill().map_err(|error| error.to_string())?;
+        }
+        self.exited = true;
+        Ok(())
+    }
+
     /// Feeds pending shell output into the parser and notices when the shell has exited.
     pub fn pump(&mut self) {
         let started = Instant::now();

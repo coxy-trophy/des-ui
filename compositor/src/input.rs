@@ -32,6 +32,7 @@ enum Action {
     /// Move the current application to the next display.
     MoveDisplay,
     Launcher,
+    Terminal,
     Dock,
     Settings,
     Shortcuts,
@@ -108,6 +109,7 @@ fn registered_action(id: &str) -> Option<Action> {
         "desktop.close" => Action::Close,
         "desktop.move_display" => Action::MoveDisplay,
         "desktop.launcher" => Action::Launcher,
+        "desktop.terminal" => Action::Terminal,
         "desktop.dock" => Action::Dock,
         "desktop.settings" => Action::Settings,
         "desktop.music" => Action::Music,
@@ -313,6 +315,8 @@ impl DesComp {
                 self.tell(des_common::ipc::Event::dock_on(screen));
             }
             Action::Launcher => self.open_launcher(),
+            Action::Terminal if !self.picking => self.show_focused_terminal(),
+            Action::Terminal => {},
             Action::Settings => self.open_settings(),
             Action::VoiceCompanion => {
                 if let Some(line) = self.companion_pointer_event() { self.tell(line); }

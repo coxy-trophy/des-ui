@@ -1012,6 +1012,7 @@ pub enum Event {
     DockDismissed(usize),
     /// The launcher shortcut was pressed.
     Launcher,
+    PrimaryTerminal,
     /// The settings shortcut was pressed.
     Settings,
     /// Open the full keyboard shortcut reference.
@@ -1074,6 +1075,7 @@ impl Event {
 
     pub fn dock() -> String { "dock\n".to_string() }
 
+    pub const PRIMARY_TERMINAL: &str = "primary-terminal\n";
     pub const LAUNCHER: &str = "launcher\n";
     pub const SETTINGS: &str = "settings\n";
     /// ```
@@ -1152,6 +1154,7 @@ impl Event {
             "window-shelf" => return Some(Event::WindowShelf),
             "dock" => return Some(Event::Dock),
             "launcher" => return Some(Event::Launcher),
+            "primary-terminal" => return Some(Event::PrimaryTerminal),
             "settings" => return Some(Event::Settings),
             "shortcuts" => return Some(Event::Shortcuts),
             "companion" => return Some(Event::Companion),
@@ -1250,6 +1253,7 @@ pub enum Command {
     SendTo(usize, usize),
     /// Uncover the terminal and give it the keyboard.
     Terminal,
+    TerminalOn(usize),
     /// Split the workspace in use between two windows, or undo that.
     Split,
     /// Let the applications on the display in use cover all of it, or undo that.
@@ -1403,6 +1407,7 @@ impl Command {
             Command::Workspace(workspace) => format!("workspace {workspace}\n"),
             Command::SendTo(index, workspace) => format!("send-to {index}:{workspace}\n"),
             Command::Terminal => "terminal\n".to_string(),
+            Command::TerminalOn(screen) => format!("terminal {screen}\n"),
             Command::Split => "split\n".to_string(),
             Command::Fullscreen => "fullscreen\n".to_string(),
             Command::TogglePanel(panel) => format!("panel {}\n", panel.word()),
@@ -1676,6 +1681,7 @@ impl Command {
                 }
             }
             ("terminal", None) => Command::Terminal,
+            ("terminal", Some(screen)) => Command::TerminalOn(screen.parse::<usize>().ok().filter(|&screen| screen < 32)?),
             ("split", None) => Command::Split,
             ("fullscreen", None) => Command::Fullscreen,
             ("displays-keep", None) => Command::KeepDisplays,
@@ -2078,6 +2084,7 @@ mod tests {
     #[test]
     fn events_and_commands_round_trip() {
         assert_eq!(Event::decode(&Event::dock()), Some(Event::Dock));
+        assert_eq!(Event::decode(Event::PRIMARY_TERMINAL), Some(Event::PrimaryTerminal));
         assert_eq!(Event::decode(Event::LAUNCHER), Some(Event::Launcher));
         assert_eq!(Event::decode(Event::SETTINGS), Some(Event::Settings));
         assert_eq!(Event::decode(Event::MUSIC), Some(Event::Music));
@@ -2115,6 +2122,7 @@ mod tests {
             Command::Workspace(3),
             Command::SendTo(1, 2),
             Command::Terminal,
+            Command::TerminalOn(1),
             Command::Split,
             Command::Fullscreen,
             Command::TogglePanel(Panel::Left),
@@ -2158,7 +2166,7 @@ mod tests {
         for line in ["displays-apply", "displays-apply eDP-1", "displays-apply eDP-1=big", "displays-keep 1"] {
             assert_eq!(Command::decode(line), None, "{line}");
         }
-        for line in ["activate", "activate -1", "terminal 1", "close 1 2", "panel top", "split 1"] {
+        for line in ["activate", "activate -1", "terminal 32", "terminal -1", "close 1 2", "panel top", "split 1"] {
             assert_eq!(Command::decode(line), None, "{line}");
         }
     }

@@ -1,4 +1,4 @@
-//! Wallpaper, lock and screensaver surfaces for independent secondary displays.
+//! Terminal, lock and screensaver surfaces for independent secondary displays.
 use super::*;
 impl App {
     /// The Apps command for an extended display opens its chooser on the primary shell.
@@ -45,6 +45,11 @@ impl App {
         );
         let snap = self.desktop.as_ref().and_then(|desktop| desktop.overview.as_ref())
             .filter(|layout| layout.kind == des_common::ipc::OverviewKind::Snap);
+        use des_common::ipc::Usage;
+        let mut monitors: Vec<_> = self.desktop.as_ref().into_iter().flat_map(|desktop| &desktop.displays.monitors)
+            .filter(|monitor| monitor.setup.usage == Usage::Own).collect();
+        monitors.sort_by_key(|monitor| (!monitor.main, monitor.x, monitor.y));
+        let connectors: Vec<_> = monitors.into_iter().map(|monitor| monitor.name.clone()).collect();
         for screen in 1..count {
             if let Some(started) = saver {
                 // This surface has never painted desktop content. The compositor
@@ -80,6 +85,12 @@ impl App {
             if locked {
                 continue;
             }
+            // Keep sessions with their connector when a display is re-ordered or unplugged.
+            // Wait for the display report to name this output before starting a session.
+            let connector = connectors.get(screen);
+            let covered = state.is_some_and(|state| state.apps.iter().any(|app| app.screen == screen
+                && app.workspace == state.workspace && app.place.slot().is_some()));
+            let visible = !covered && snap.is_none();
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("des-display", screen + 1)),
                 ViewportBuilder::default()
@@ -89,7 +100,12 @@ impl App {
                     if class != egui::ViewportClass::Embedded {
                         self.wallpaper.publish(ctx, &self.config.appearance);
                         CentralPanel::default().frame(Frame::new().fill(ui::GROUND)).show(ctx, |ui| {
-                            material::paint(ctx, ui.painter(), ctx.screen_rect(), 0.0, material::Role::Background);
+                            let bounds = ctx.screen_rect();
+                            material::paint(ctx, ui.painter(), bounds, 0.0, material::Role::Background);
+                            if let Some(connector) = connector.filter(|_| visible) {
+                                let terminal = self.extended_terminals.entry(connector.clone()).or_default();
+                                terminal.show_extended(ui, &self.theme, &self.config, &self.shell, &mut self.notices);
+                            }
                         });
                         if let Some(layout) = snap {
                             overview::show_on(ctx, &self.theme, layout, state, screen);
