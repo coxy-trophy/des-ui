@@ -12,7 +12,7 @@ use smithay::{
             utils::CropRenderElement,
         },
         gles::GlesRenderer,
-        utils::{CommitCounter, DamageSet, OpaqueRegions},
+        utils::{CommitCounter, DamageSet, OpaqueRegions, SurfaceView},
     },
     desktop::Window,
     utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Transform},
@@ -259,6 +259,18 @@ pub struct IslandShader {
     broken: bool,
 }
 
+/// Map the shell's surface coordinates into the logical source of its buffer.
+/// A viewport can scale or crop that buffer independently of wl_surface's integer scale.
+fn viewport_source(area: Rectangle<i32, Logical>, view: SurfaceView) -> Rectangle<f64, Logical> {
+    let source_per_point = Scale::from((
+        view.src.size.w / f64::from(view.dst.w),
+        view.src.size.h / f64::from(view.dst.h),
+    ));
+    let mut source = area.to_f64().upscale(source_per_point);
+    source.loc += view.src.loc;
+    source
+}
+
 /// The island on the display whose top left corner is at `origin`: the shell's
 /// window inside the rounded `area`. `None` when there is nothing to draw, or the
 /// shader is not available (the caller then draws a plain crop).
@@ -299,31 +311,68 @@ pub fn island_element(
     let surface = shell.toplevel()?.wl_surface().clone();
     import_surface_tree(renderer, &surface).ok()?;
     let context = renderer.context_id();
-    let (texture, buffer_scale, transform) = smithay::wayland::compositor::with_states(&surface, |states| {
+    let (texture, buffer_scale, view) = smithay::wayland::compositor::with_states(&surface, |states| {
         let data = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().ok()?;
-        Some((data.texture::<GlesTexture>(context.clone())?.clone(), data.buffer_scale(), data.buffer_transform()))
+        // The shell uses an upright buffer. The generic surface crop handles other
+        // transforms with the full buffer dimensions.
+        if data.buffer_transform() != Transform::Normal {
+            return None;
+        }
+        Some((data.texture::<GlesTexture>(context.clone())?.clone(), data.buffer_scale(), data.view()?))
     })?;
     // Where the island is in the shell's window, which starts at `primary`.
     let within = Rectangle::new(area.loc - primary, area.size);
+    let source = viewport_source(within, view);
     let element = TextureRenderElement::from_static_texture(
         smithay::backend::renderer::element::Id::new(),
         context,
         (area.loc - origin).to_f64().to_physical(scale),
         texture.clone(),
         buffer_scale,
-        transform,
+        Transform::Normal,
         None,
-        Some(within.to_f64()),
+        Some(source),
         Some(area.size),
         None,
         Kind::Unspecified,
     );
     let pixels = texture.size();
-    let at = within.to_f64().upscale(buffer_scale as f64);
+    let at = element.src();
+    let pixels_per_point = (at.size.w / f64::from(area.size.w)).min(at.size.h / f64::from(area.size.h));
     let uniforms = vec![
         Uniform::new("size", (pixels.w as f32, pixels.h as f32)),
         Uniform::new("card", [at.loc.x as f32, at.loc.y as f32, at.size.w as f32, at.size.h as f32]),
-        Uniform::new("radius", radius as f32 * buffer_scale as f32),
+        Uniform::new("radius", (f64::from(radius) * pixels_per_point) as f32),
     ];
     Some(TextureShaderElement::new(element, shader.program.clone()?, uniforms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifted_crop_uses_the_fractional_viewport_even_at_integer_output_scales() {
+        let card = Rectangle::new((760, 908).into(), (400, 164).into());
+        let destination = (1920, 1080).into();
+        for (width, height, scale) in [(1920.0, 1080.0, 1.0), (2880.0, 1620.0, 1.5), (3840.0, 2160.0, 2.0)] {
+            let view = SurfaceView {
+                src: Rectangle::from_size((width, height).into()),
+                dst: destination,
+                ..Default::default()
+            };
+            assert_eq!(viewport_source(card, view), card.to_f64().upscale(scale));
+        }
+    }
+
+    #[test]
+    fn lifted_crop_retains_the_viewport_source_origin() {
+        let view = SurfaceView {
+            src: Rectangle::new((25.0, 30.0).into(), (1200.0, 800.0).into()),
+            dst: (600, 400).into(),
+            ..Default::default()
+        };
+        let card = Rectangle::new((100, 300).into(), (200, 60).into());
+        assert_eq!(viewport_source(card, view), Rectangle::new((225.0, 630.0).into(), (400.0, 120.0).into()));
+    }
 }

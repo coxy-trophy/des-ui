@@ -1244,7 +1244,7 @@ impl App {
             stale: island::stale(now.playing, now.age()),
         });
         let selected = self.island.selected_notice();
-        let (arriving, waiting, newest) = self.notices.island(island::ARRIVING_FOR, selected);
+        let arriving = self.notices.island(ctx, selected);
         let selected_notice = selected.and_then(|key| self.notices.island_notice(key));
         let level = self.osd.visible(std::time::Instant::now(), animate).map(|(kind, level, _)| (kind, level));
         let quiet = self.notices.quiet_now();
@@ -1261,8 +1261,7 @@ impl App {
             hands: self.desktop.as_ref().map_or(des_common::ipc::Hands::Off, |desktop| desktop.hands),
             level,
             arriving,
-            waiting,
-            newest,
+            waiting: self.notices.count(),
             selected_notice,
             // Recordings and the privacy preference both use app-only labels.
             private: self.config.island_private || self.capture.recording.is_some(),
@@ -1286,11 +1285,6 @@ impl App {
             island::Deed::StopRecording => { self.toggle_recording(); None }
             island::Deed::ToggleHands => { self.send(Command::ToggleHands); None }
             island::Deed::OpenNotes => { self.island.close(); if !self.notices.open { self.toggle_notices(); } None }
-            island::Deed::Holding(id) => {
-                let frame = std::time::Duration::from_secs_f32(ctx.input(|input| input.unstable_dt).clamp(0.0, 0.25));
-                self.notices.island_hold(id, frame);
-                None
-            }
             island::Deed::Note(id, island::NoteDeed::Read) => { self.notices.island_mark_read(id); self.island.close(); None }
             island::Deed::Note(id, island::NoteDeed::Reply) => {
                 self.island.close();
