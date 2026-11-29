@@ -284,6 +284,10 @@ impl DesComp {
         let Some(geometry) = self.screens.get(screen) else {
             return false;
         };
+        if screen != 0 && !self.apps.iter().any(|app| app.screen == screen && app.place.slot().is_some()) {
+            // An idle extended display contains a terminal, so there is no app to observe.
+            return false;
+        }
         if self.locked || self.picking || self.saver.active() || self.idle_lock_asked
             || self.recording.is_some() || self.drag_session.is_some() || self.resize.is_some()
             // Overview and switcher thumbnails can show otherwise unmapped windows during their exit animation too.

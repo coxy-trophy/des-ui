@@ -18,7 +18,7 @@ use crate::{
     saver::{Change, Control, Source},
     state::DesComp,
 };
-use des_common::ipc::OverviewKind;
+use des_common::ipc::{Event as DesktopEvent, OverviewKind};
 
 /// The left mouse button, as the kernel numbers it.
 const BTN_LEFT: u32 = 0x110;
@@ -32,6 +32,7 @@ enum Action {
     /// Move the current application to the next display.
     MoveDisplay,
     Launcher,
+    Terminal,
     Dock,
     Settings,
     Shortcuts,
@@ -108,6 +109,7 @@ fn registered_action(id: &str) -> Option<Action> {
         "desktop.close" => Action::Close,
         "desktop.move_display" => Action::MoveDisplay,
         "desktop.launcher" => Action::Launcher,
+        "desktop.terminal" => Action::Terminal,
         "desktop.dock" => Action::Dock,
         "desktop.settings" => Action::Settings,
         "desktop.music" => Action::Music,
@@ -313,6 +315,8 @@ impl DesComp {
                 self.tell(des_common::ipc::Event::dock_on(screen));
             }
             Action::Launcher => self.open_launcher(),
+            Action::Terminal if !self.picking => self.show_focused_terminal(),
+            Action::Terminal => {},
             Action::Settings => self.open_settings(),
             Action::VoiceCompanion => {
                 if let Some(line) = self.companion_pointer_event() { self.tell(line); }
@@ -829,12 +833,23 @@ impl DesComp {
                         } else { FilterResult::Forward }
 
                         };
-                        match decide() {
+                        let result = match decide() {
                             // An open overview or switcher is the desktop's own, whatever
                             // an application asked for.
                             FilterResult::Intercept(action) if inhibited && open.is_none() && inhibitable(&action) => FilterResult::Forward,
                             result => result,
+                        };
+                        // The Island leaves keyboard focus with the current app.
+                        // Also dismiss the Island when that app receives Escape.
+                        if matches!(&result, FilterResult::Forward)
+                            && pressed && open.is_none()
+                            && handle.modified_sym() == Keysym::Escape
+                            && !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.logo
+                            && state.island_area().is_some()
+                        {
+                            state.tell(DesktopEvent::ISLAND_AWAY.into());
                         }
+                        result
                     },
                 );
                 if std::mem::take(&mut self.overview_wanted) {

@@ -134,10 +134,14 @@ fn create_prefix(scrollback: usize) -> Vec<OsString> {
     commands.extend(scroll_configuration());
     commands
 }
+pub(super) fn close(dir: &Path, id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(role_of(id).is_some(), "Invalid live terminal ID");
+    run(dir, &args(&["kill-session", "-t", &format!("={id}")]))?;
+    Ok(())
+}
+
 pub(super) fn rollback(dir: &Path, id: &str) {
-    if role_of(id).is_some() {
-        let _ = run(dir, &args(&["kill-session", "-t", &format!("={id}")]));
-    }
+    let _ = close(dir, id);
 }
 pub(super) fn create(dir: &Path, cmd: &CommandBuilder, role: SessionRole, scrollback: usize) -> anyhow::Result<SessionRef> {
     let mut random = [0u8;16]; std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;

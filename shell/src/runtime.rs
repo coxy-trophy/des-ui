@@ -42,7 +42,7 @@ impl eframe::App for App {
         }
         // While the terminal in use is in an ssh session, the panels show that machine.
         let focused = self.focus_tab();
-        self.remote.follow_tab(self.tabs.get(focused), ctx);
+        self.remote.follow_tab(self.terminal.tabs.get(focused), ctx);
         let view = self.remote.view();
         let following = self.remote.target().map(|target| sysmon::Following {
             name: target.name(),
@@ -184,27 +184,31 @@ impl eframe::App for App {
         }
         if companion_voice_requested {self.summon_voice(ctx);}
         if companion_requested { self.toggle_companion(ctx); }
+        if self.desktop.as_mut().is_some_and(|desktop| std::mem::take(&mut desktop.primary_terminal_requested))
+            && !self.lock.locked && !self.polkit.active() && !self.capture.marking() {
+            self.dismiss_primary_workspace_panels();
+        }
         if let Some(screen)=apps_requested {self.focus_apps(screen);}
         if shortcut_requested && !self.polkit.active() { self.toggle_shortcut_reference(); }
-        for tab in &mut self.tabs {
-            tab.set_completions(self.config.terminal_completions);
-            tab.pump();
+        self.terminal.pump(self.config.terminal_completions);
+        for terminal in self.extended_terminals.values_mut() {
+            terminal.pump(self.config.terminal_completions);
         }
         self.scratchpad.set_completions(self.config.terminal_completions);
         self.scratchpad.pump();
-        // Tabs whose shell has exited go; the ones in view keep their places, and a
-        // split whose pane lost its tab becomes whole again.
-        let alive: Vec<bool> = self.tabs.iter().map(|tab| !tab.exited).collect();
-        let (active, side) = remap_panes(&alive, self.active, self.side);
-        self.tabs.retain(|tab| !tab.exited);
-        if self.tabs.is_empty() {
+        if self.terminal.tabs.is_empty() {
             self.checkpoint_live_terminals();
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
+            if self.desktop.is_some() {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                if let Err(error) = self.new_tab_in(home, false) {
+                    eprintln!("des-ui: cannot restart terminal: {error}");
+                }
+            }
+            if self.terminal.tabs.is_empty() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
         }
-        self.active = active;
-        self.side = side;
-        self.side_focused &= side.is_some();
 
         self.handle_screenshot(ctx);
 
@@ -463,6 +467,7 @@ impl eframe::App for App {
         // While the scratchpad is down it has the keyboard, not the panes.
         let mut scratch_keys = self.companion.open || self.shortcut_reference.open || self.scratchpad.visible() || self.polkit.active() || self.fs.has_keyboard() || self.connect.has_keyboard() || self.quick.open;
         let mut chat_area=None;
+        let mut header_menu = None;
         CentralPanel::default()
             .frame(Frame::new().fill(ui::GROUND))
             .show(ctx, |ui| {
@@ -615,7 +620,7 @@ impl eframe::App for App {
                             if self.companion.open {chat_area=Some(rect);}
                             None
                         } else {
-                            let cwd=self.tabs[self.focus_tab()].cwd();
+                            let cwd=self.terminal.tabs[self.focus_tab()].cwd();
                             let typed=self.fs.show(ui,&theme,cwd.as_deref(),|ui|{switch=panels::tabs(ui,&theme,&["FILES","CHAT"],0);});
                             if switch==Some(1){self.fs.blur();self.companion.open(ctx);}
                             typed
@@ -632,23 +637,9 @@ impl eframe::App for App {
                 // The top bar stays in view while an application covers what is below
                 // it, so it is also the way back to the terminal.
                 let bar = on_screen(frame_layout.header);
-                let actions = region(ui, bar, vec2(16.0, 0.0), Layout::left_to_right(Align::Center), |ui| {
+                header_menu = region(ui, bar, vec2(12.0, 0.0), Layout::left_to_right(Align::Center), |ui| {
                     self.top_bar(ui, &theme, state.as_ref())
                 });
-                if actions.find_terminal {
-                    self.launcher.open=false;self.settings.open=false;self.files_browser=None;self.music.open=false;self.notices.open=false;self.power_menu.open=false;self.calculator.open=false;self.connect.expanded=false;
-                    let i=self.focus_tab();self.tabs[i].open_search();
-                }
-                if actions.open_tab {
-                    self.new_tab();
-                }
-                if actions.split_terminal {
-                    self.split_terminal(false);
-                }
-                if actions.toggle_launcher {
-                    self.toggle_launcher();
-                }
-                command = actions.command.or(command.take());
 
                 let mut mine = workspace;
                 if state.as_ref().is_some_and(|state| state.terminal_split) {
@@ -663,7 +654,7 @@ impl eframe::App for App {
                     let changes = region(ui, mine, vec2(0.0, 0.0), Layout::top_down(Align::Min), |ui| {
                         let displays = self.desktop.as_ref().map(|desktop| &desktop.displays);
                         self.settings.set_music_status(self.music.connection_status());
-                        self.settings.set_live_terminal_counts(self.tabs.iter().filter(|tab| tab.persistent_id.is_some()).count(), self.tabs.len());
+                        self.settings.set_live_terminal_counts(self.terminal.tabs.iter().filter(|tab| tab.persistent_id.is_some()).count(), self.terminal.tabs.len());
                         self.settings.set_desktop_connected(self.desktop.as_ref().is_some_and(|d|d.connected()));
                         self.settings.show(ui, mine, &theme, &self.config, open, &self.mon, &places, displays, &self.input, &mut self.companion, &mut self.desos)
                     });
@@ -772,80 +763,11 @@ impl eframe::App for App {
                 // Keep pumping every PTY above, but do not lay out text, acquire
                 // keyboard focus or blink a cursor behind a covering native app.
                 let focused = self.focus_tab();
-                if skip_covered_terminal(state.as_ref(), &mut typed, |bytes| self.tabs[focused].input(bytes)) {
+                if skip_covered_terminal(state.as_ref(), &mut typed, |bytes| self.terminal.tabs[focused].input(bytes)) {
                     return;
                 }
-                // One pane, or two with a gap and a rule between them.
-                let panes: Vec<(usize, Rect)> = match self.side {
-                    None => vec![(self.active, inner)],
-                    Some(side) => {
-                        let gap = 25.0;
-                        let (first, second) = if self.stacked {
-                            let height = ((inner.height() - gap) / 2.0).floor().max(1.0);
-                            let rule = inner.top() + height + gap / 2.0;
-                            ui.painter().hline(inner.x_range(), rule, Stroke::new(1.0_f32, ui::LINE));
-                            (
-                                Rect::from_min_size(inner.min, vec2(inner.width(), height)),
-                                Rect::from_min_max(pos2(inner.left(), inner.top() + height + gap), inner.max),
-                            )
-                        } else {
-                            let width = ((inner.width() - gap) / 2.0).floor().max(1.0);
-                            let rule = inner.left() + width + gap / 2.0;
-                            ui.painter().vline(rule, inner.y_range(), Stroke::new(1.0_f32, ui::LINE));
-                            (
-                                Rect::from_min_size(inner.min, vec2(width, inner.height())),
-                                Rect::from_min_max(pos2(inner.left() + width + gap, inner.top()), inner.max),
-                            )
-                        };
-                        vec![(self.active, first), (side, second)]
-                    }
-                };
-                let responses: Vec<Response> = panes
-                    .iter()
-                    .enumerate()
-                    .map(|(n, (_, rect))| ui.interact(*rect, ui.id().with(("terminal-pane", n)), Sense::click_and_drag()))
-                    .collect();
-                // A click in a pane gives it the keyboard.
-                for (n, response) in responses.iter().enumerate() {
-                    if panes.len() > 1 && (response.clicked() || response.drag_started()) {
-                        self.side_focused = n == 1;
-                    }
-                }
-                let focused = if self.side_focused && panes.len() > 1 { 1 } else { 0 };
-                if panes.len() > 1 {
-                    // A mark over the pane in use.
-                    let rect = panes[focused].1;
-                    let mark = Rect::from_min_size(pos2(rect.left(), rect.top() - 10.0), vec2(36.0, 2.0));
-                    ui.painter().rect_filled(mark, 0.0, theme.main);
-                }
-                let response = &responses[focused];
-
-                // The terminal owns the keyboard: keep focus on it and stop egui from
-                // using Tab, arrows and Escape for its own widget navigation.
-                if !self.dock.captures_keyboard() && !scratch_keys && !self.tabs[panes[focused].0].searching() { ui.memory_mut(|m| {
-                    m.request_focus(response.id);
-                    m.set_focus_lock_filter(
-                        response.id,
-                        EventFilter {
-                            tab: true,
-                            horizontal_arrows: true,
-                            vertical_arrows: true,
-                            escape: true,
-                        },
-                    );
-                });
-
-                }
-                let (alt_held, shift_held) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
-                let tab = &mut self.tabs[panes[focused].0];
-                if !self.dock.captures_keyboard() && !scratch_keys { tab.handle_events(&events, alt_held, shift_held, ctx); }
-                if let Some(text) = typed.take() {
-                    tab.input(text.as_bytes());
-                }
-                let look = self.config.term_look();
-                for (n, (index, rect)) in panes.iter().enumerate() {
-                    self.tabs[*index].show(ui, *rect, &theme, &responses[n], &look, n == focused);
-                }
+                let keyboard = ctx.input(|input| input.focused) && header_menu.is_none() && !self.dock.captures_keyboard() && !scratch_keys;
+                self.terminal.show_panes(ui, inner, &theme, &self.config.term_look(), &events, keyboard, typed.take());
             });
         // Only one lifted dock surface is active at a time. Never union disjoint
         // left/right rectangles: doing so would cover native windows between them.
@@ -862,7 +784,8 @@ impl eframe::App for App {
             if rail.action.is_some() || rail.overlay.is_some() {apps_output=rail;}
         }
         if let Some(command) = command { self.send(command); }
-        if let Some(output) = self.tabs.iter_mut().find_map(TermTab::take_explain_output) {
+        let explanation = self.terminal_tabs_mut().find_map(TermTab::take_explain_output);
+        if let Some(output) = explanation {
             self.companion.prepare_terminal_explanation(ctx, &output);
         }
 
@@ -1056,7 +979,7 @@ impl eframe::App for App {
             self.display_switch.announced = display_picker;
             self.send(Command::DisplayPicker(display_picker));
         }
-        let overlay_area = if self.shortcut_reference.open {Some(screen)} else {display_mode_area.or(quick_area).or(chat_area).or(scratch)}.map(scratchpad::area);
+        let overlay_area = if self.shortcut_reference.open {Some(screen)} else {display_mode_area.or(quick_area).or(chat_area).or(scratch).or(header_menu)}.map(scratchpad::area);
         if scratchpad::changed(&mut self.overlay_area, overlay_area) {
             self.send(Command::CompanionChat(self.companion.open && chat_area.is_some() && quick_area.is_none() && display_mode_area.is_none()));
             self.send(Command::Overlay(overlay_area));
@@ -1265,7 +1188,7 @@ impl App {
             stale: island::stale(now.playing, now.age()),
         });
         let selected = self.island.selected_notice();
-        let (arriving, waiting, newest) = self.notices.island(island::ARRIVING_FOR, selected);
+        let arriving = self.notices.island(ctx, selected);
         let selected_notice = selected.and_then(|key| self.notices.island_notice(key));
         let level = self.osd.visible(std::time::Instant::now(), animate).map(|(kind, level, _)| (kind, level));
         let quiet = self.notices.quiet_now();
@@ -1282,8 +1205,7 @@ impl App {
             hands: self.desktop.as_ref().map_or(des_common::ipc::Hands::Off, |desktop| desktop.hands),
             level,
             arriving,
-            waiting,
-            newest,
+            waiting: self.notices.count(),
             selected_notice,
             // Recordings and the privacy preference both use app-only labels.
             private: self.config.island_private || self.capture.recording.is_some(),
@@ -1307,11 +1229,6 @@ impl App {
             island::Deed::StopRecording => { self.toggle_recording(); None }
             island::Deed::ToggleHands => { self.send(Command::ToggleHands); None }
             island::Deed::OpenNotes => { self.island.close(); if !self.notices.open { self.toggle_notices(); } None }
-            island::Deed::Holding(id) => {
-                let frame = std::time::Duration::from_secs_f32(ctx.input(|input| input.unstable_dt).clamp(0.0, 0.25));
-                self.notices.island_hold(id, frame);
-                None
-            }
             island::Deed::Note(id, island::NoteDeed::Read) => { self.notices.island_mark_read(id); self.island.close(); None }
             island::Deed::Note(id, island::NoteDeed::Reply) => {
                 self.island.close();

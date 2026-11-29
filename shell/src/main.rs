@@ -79,6 +79,7 @@ mod material;
 mod appearance_editor;
 mod sysmon;
 mod term;
+mod terminal_desk;
 mod theme;
 mod thumbs;
 mod transfers;
@@ -157,15 +158,8 @@ struct App {
     ctx: egui::Context,
     theme: Theme,
     shell: String,
-    tabs: Vec<TermTab>,
-    /// The tab in view; with the terminal split, the one on the left or on top.
-    active: usize,
-    /// The tab in the second pane of a split terminal.
-    side: Option<usize>,
-    /// Whether that second pane has the keyboard.
-    side_focused: bool,
-    /// Whether the panes are one above the other rather than side by side.
-    stacked: bool,
+    terminal: terminal_desk::Desk,
+    extended_terminals: std::collections::BTreeMap<String, terminal_desk::Desk>,
     mon: SysMon,
     /// The animal at the foot of the left column.
     pet: pet::Pet,
@@ -409,11 +403,8 @@ impl App {
             ctx,
             theme,
             shell,
-            tabs,
-            active,
-            side,
-            side_focused: saved_layout.side_focused && side.is_some(),
-            stacked: saved_layout.stacked,
+            terminal: terminal_desk::Desk { tabs, active, side, side_focused: saved_layout.side_focused && side.is_some(), stacked: saved_layout.stacked, ..Default::default() },
+            extended_terminals: Default::default(),
             mon: SysMon::new(),
             pet: pet::Pet::new(&config.pet),
             fs: FsView::new(),
@@ -549,7 +540,7 @@ impl App {
 
     /// Opens a new tab in the active tab's working directory.
     fn new_tab(&mut self) {
-        let cwd = self
+        let cwd = self.terminal
             .tabs
             .get(self.focus_tab())
             .and_then(|t| t.cwd())
@@ -562,7 +553,7 @@ impl App {
     /// A fresh interactive tab may fall back to a temporary PTY. An explicit
     /// Files request must reach the chosen directory before reporting success.
     fn new_tab_in(&mut self, cwd: PathBuf, check_folder: bool) -> Result<(), String> {
-        if self.tabs.len() >= MAX_TABS { return Err("Close one of your terminal tabs to make room.".into()); }
+        if self.terminal.tabs.len() >= MAX_TABS { return Err("Close one of your terminal tabs to make room.".into()); }
         let checked = if check_folder {
             let folder = std::fs::metadata(&cwd).map_err(|e| format!("Cannot open {}: {e}", cwd.display()))?;
             if !folder.is_dir() { return Err("The requested path is not a directory.".into()); }
@@ -583,8 +574,8 @@ impl App {
         if let Some(error) = warning {
             self.notices.post("Temporary terminal opened", &format!("Live terminal backend: {error}. This tab will close on shell restart."), false);
         }
-        self.tabs.push(tab);
-        self.show_tab(self.tabs.len() - 1);
+        self.terminal.tabs.push(tab);
+        self.show_tab(self.terminal.tabs.len() - 1);
         Ok(())
     }
 
@@ -601,56 +592,42 @@ impl App {
         Ok(())
     }
 
-    /// The tab that has the keyboard.
-    fn focus_tab(&self) -> usize {
-        match self.side {
-            Some(side) if self.side_focused => side,
-            _ => self.active,
-        }
+    fn terminal_tabs_mut(&mut self) -> impl Iterator<Item = &mut TermTab> {
+        self.terminal.tabs.iter_mut().chain(self.extended_terminals.values_mut().flat_map(|desk| &mut desk.tabs))
     }
 
-    /// Brings a tab into view: in the pane it is already in, or else the pane in use.
+    fn focus_tab(&self) -> usize {
+        self.terminal.focus_tab()
+    }
+
     fn show_tab(&mut self, index: usize) {
         self.files_browser = None;
         self.connect.expanded = false;
-        if self.side == Some(index) {
-            self.side_focused = true;
-        } else if index == self.active {
-            self.side_focused = false;
-        } else if self.side_focused {
-            self.side = Some(index);
-        } else {
-            self.active = index;
-        }
+        self.terminal.show_tab(index);
     }
 
-    /// Splits the terminal in two, side by side or one above the other, with a new
-    /// tab in the second pane; or, when it is split, makes it whole again around the
-    /// pane in use. Both tabs stay open either way.
     fn split_terminal(&mut self, stacked: bool) {
-        if let Some(side) = self.side.take() {
-            if self.side_focused {
-                self.active = side;
-            }
-            self.side_focused = false;
-            return;
-        }
-        let before = self.tabs.len();
-        self.side_focused = false;
-        let left = self.active;
+        if self.terminal.merge() { return; }
+        let left = self.terminal.active;
+        let before = self.terminal.tabs.len();
         self.new_tab();
-        // Out of tabs: put one that is already open in the second pane instead.
-        let second = if self.tabs.len() > before {
-            Some(self.tabs.len() - 1)
-        } else {
-            (0..self.tabs.len()).find(|index| *index != left)
-        };
-        self.active = left;
-        if let Some(second) = second {
-            self.side = Some(second);
-            self.side_focused = true;
-            self.stacked = stacked;
-        }
+        self.terminal.finish_split(left, before, stacked);
+    }
+
+    fn reveal_primary_terminal(&mut self) {
+        self.dismiss_primary_workspace_panels();
+        self.send(Command::Terminal);
+    }
+
+    fn dismiss_primary_workspace_panels(&mut self) {
+        self.launcher.open = false;
+        self.settings.open = false;
+        self.files_browser = None;
+        self.music.open = false;
+        self.notices.open = false;
+        self.power_menu.open = false;
+        self.calculator.open = false;
+        self.connect.expanded = false;
     }
 
     /// Opens or closes the settings, which like the launcher take the terminal's place.
@@ -753,11 +730,7 @@ impl App {
     /// Locks the screen, if a password can be checked to unlock it again.
     /// The output of the last command in the terminal in use goes to the clipboard.
     fn copy_last_output(&mut self) {
-        let index = self.focus_tab();
-        match self.tabs[index].copy_last_output_to_clipboard() {
-            Some(lines) => self.notices.post("Copied", &format!("The last command's output: {lines} lines."), false),
-            None => self.notices.post("Nothing to copy", "No command has finished in this terminal yet.", false),
-        }
+        self.terminal.copy_output(&mut self.notices);
     }
 
     /// Shows or hides the on-screen keyboard, and remembers it for the next start.
@@ -1051,7 +1024,7 @@ impl App {
         let words: Vec<String> = entry.exec.iter().map(|word| panels::shell_quote(word)).collect();
         let line = format!("{}\n", words.join(" "));
         let tab = self.focus_tab();
-        self.tabs[tab].input(line.as_bytes());
+        self.terminal.tabs[tab].input(line.as_bytes());
     }
 
     /// Implements `--screenshot`: captures one frame, writes it as a PPM, then quits.
@@ -1157,27 +1130,24 @@ impl App {
                     Some("shell.scratchpad") => self.scratchpad.toggle(),
                     Some("shell.keyboard") => self.toggle_osk(),
                     Some("shell.dock") => self.focus_apps(0),
-                    Some("shell.new_tab") => self.new_tab(),
+                    Some("shell.new_tab") => { self.new_tab(); self.reveal_primary_terminal(); }
                     Some("shell.launcher") => self.toggle_launcher(),
                     Some("shell.settings") => self.toggle_settings(),
                     Some("shell.music") => self.toggle_music(),
                     Some("shell.notifications") => self.toggle_notices(),
                     Some("shell.power") => self.toggle_power(),
-                    Some("shell.quit") => { ctx.send_viewport_cmd(ViewportCommand::Close); }
-                    Some("shell.split_right") => self.split_terminal(false),
-                    Some("shell.split_down") => self.split_terminal(true),
-                    Some("shell.focus_left" | "shell.focus_up") if self.side.is_some() => self.side_focused = false,
-                    Some("shell.focus_right" | "shell.focus_down") if self.side.is_some() => self.side_focused = true,
-                    Some(id @ ("shell.next_tab" | "shell.previous_tab")) => {
-                        let count = self.tabs.len();
-                        if count > 0 {
-                            let other = if self.side_focused { Some(self.active) } else { self.side };
-                            let step = if id == "shell.previous_tab" { count - 1 } else { 1 };
-                            let mut next = self.focus_tab();
-                            for _ in 0..count { next = (next + step) % count; if Some(next) != other { break; } }
-                            if Some(next) != other { self.show_tab(next); }
-                        }
+                    Some("shell.quit") if self.desktop.is_none() && self.terminal.tabs.len() == 1 => {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
+                    Some("shell.quit") => {
+                        self.terminal.close_tab(&mut self.notices);
+                        self.reveal_primary_terminal();
+                    }
+                    Some("shell.split_right" | "shell.split_down") => {
+                        self.split_terminal(action == Some("shell.split_down"));
+                        self.reveal_primary_terminal();
+                    }
+                    Some(id) if self.terminal.navigate(id) => self.reveal_primary_terminal(),
                     _ => { rest.push(event); continue; }
                 }
                 ctx.input_mut(|input| { input.consume_key(*modifiers, *key); });
@@ -1249,16 +1219,6 @@ fn layout_in_view(state: &DesktopState, layouts: &[des_common::ipc::LayoutInfo])
     }
 }
 
-/// What the top bar asks for in one frame.
-#[derive(Default)]
-struct BarActions {
-    command: Option<Command>,
-    open_tab: bool,
-    split_terminal: bool,
-    toggle_launcher: bool,
-    find_terminal: bool,
-}
-
 /// How one tab in the top bar looks.
 struct Tab<'a> {
     /// Its place among the tabs, from 1.
@@ -1277,44 +1237,43 @@ struct Tab<'a> {
 
 /// A terminal tab: its number in a badge, its folder, and what runs there; filled in
 /// the accent when it is the one in view, its program lit while it is busy.
-fn tab(ui: &mut Ui, theme: &Theme, tab: Tab, animate: bool) -> Response {
+fn tab(ui: &mut Ui, theme: &Theme, tab: Tab, width: f32, animate: bool) -> Response {
     let ink = if tab.selected || tab.current { ui::TEXT } else { ui::SECONDARY };
     let number_ink = if tab.selected { ui::GROUND } else if tab.current { theme.main } else { ui::LABEL };
     let number = ui::galley(ui, &tab.number.to_string(), ui::mono(10.5), number_ink, 0.0);
-    let name = ui::galley(ui, &crate::panels::truncate(tab.name, 24), if tab.selected { ui::display_bold(12.5) } else { ui::display(12.5) }, ink, 0.2);
-    let process = ui::galley(ui, &crate::panels::truncate(tab.process, 14), ui::mono(11.0), if tab.busy { theme.main } else { ui::LABEL }, 0.0);
-    let gap = 8.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 36.0_f32.min(ui.available_height())), Sense::click());
+    let name = tab_text(ui, tab.name, ui::display_bold(12.5), ink, width - 38.0);
+    let process = tab_text(ui, tab.process, ui::mono(10.0), if tab.busy { theme.main } else { ui::LABEL }, width - 38.0);
     let badge_side = 20.0;
-    let dot = if tab.busy { 7.0 + gap } else { 0.0 };
-    let width = 6.0 + badge_side + gap + name.size().x + gap + dot + process.size().x + 12.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click());
     let spoken = format!("Tab {}, {}, {}{}", tab.number, tab.name, tab.process, if tab.busy { ", busy" } else { "" });
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, tab.selected, &spoken));
     let painter = ui.painter();
     let surface = Rect::from_center_size(rect.center(), vec2(rect.width(), 32.0_f32.min(rect.height())));
     let lit = if animate { ui.ctx().animate_bool_with_time(response.id, tab.selected, 0.14) } else if tab.selected { 1.0 } else { 0.0 };
-    if lit > 0.0 {
+    if response.is_pointer_button_down_on() {
+        painter.rect_filled(surface, 9.0, theme.tint());
+    } else if lit > 0.0 {
         painter.rect_filled(surface, 9.0, theme.main.gamma_multiply(0.14 * lit));
         painter.rect_stroke(surface, 9.0, Stroke::new(1.0_f32, theme.main.gamma_multiply(0.6 * lit)), StrokeKind::Inside);
-    } else if response.hovered() {
+    } else if tab.current || response.hovered() {
         painter.rect_filled(surface, 9.0, ui::TRACK);
     }
     if ui::shows_focus(&response) { painter.rect_stroke(surface.expand(1.0), 10.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
     let badge = Rect::from_center_size(pos2(surface.left() + 6.0 + badge_side / 2.0, surface.center().y), vec2(badge_side, badge_side));
     painter.rect_filled(badge, 6.0, if tab.selected { theme.main } else { ui::TRACK });
     painter.galley(badge.center() - number.size() / 2.0, number, number_ink);
-    let mut x = badge.right() + gap;
-    let name_size = name.size();
-    painter.galley(pos2(x, surface.center().y - name_size.y / 2.0), name, ink);
-    x += name_size.x + gap;
-    if tab.busy {
-        painter.circle_filled(pos2(x + 3.5, surface.center().y), 5.0, theme.main.gamma_multiply(0.2));
-        painter.circle_filled(pos2(x + 3.5, surface.center().y), 3.0, theme.main);
-        x += 7.0 + gap;
-    }
-    let process_size = process.size();
-    painter.galley(pos2(x, surface.center().y - process_size.y / 2.0), process, ui::LABEL);
+    let x = badge.right() + 6.0;
+    painter.galley(pos2(x, surface.center().y - 13.0), name, ink);
+    painter.galley(pos2(x, surface.center().y + 1.0), process, if tab.busy { theme.main } else { ui::LABEL });
     response
+}
+
+fn tab_text(ui: &Ui, text: &str, font: egui::FontId, color: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap.max_width = width.max(0.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    ui.fonts(|fonts| fonts.layout_job(job))
 }
 
 /// The short name of a terminal's folder: `~` at home, `~/Name` just under it, else
@@ -1339,185 +1298,36 @@ fn well<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 
 impl App {
-    /// Draws terminal tabs and workspace controls. Graphical apps live in the right Apps panel.
-    fn top_bar(&mut self, ui: &mut Ui, theme: &Theme, state: Option<&DesktopState>) -> BarActions {
-        let layouts = self.desktop.as_ref().map(|desktop| desktop.layouts.clone());
-        let mut actions = BarActions::default();
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let covered = state.and_then(|s| s.covering()).is_some();
-        let terminal_in_use = !covered && !self.launcher.open && !self.settings.open && self.files_browser.is_none() && !self.music.open && !self.notices.open && !self.power_menu.open && !self.calculator.open;
-
-        // Reserve the right-hand controls first; tabs can scroll in their own clipped area.
-        let available = ui.available_rect_before_wrap();
-        let controls_width: f32 = if state.is_some() { 360.0 } else { 76.0 };
-        let right_width = controls_width.min((available.width() * 0.6).max(0.0));
-        let gap = 4.0_f32.min((available.width() - right_width).max(0.0));
-        let right_rect = Rect::from_min_max(pos2(available.right() - right_width, available.top()), available.max);
-        let left_rect = Rect::from_min_max(available.min, pos2((right_rect.left() - gap).max(available.left()), available.bottom()));
-        let active_id = egui::Id::new("terminal-header-active");
-        let active_changed = ui.data_mut(|data| {
-            let changed = data.get_temp::<usize>(active_id) != Some(self.active);
-            data.insert_temp(active_id, self.active);
-            changed
-        });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
-            egui::ScrollArea::horizontal().id_salt("header-controls").auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_min_width(controls_width);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            // A new tab: the bar's one filled button, round, at its end.
-            let available = self.tabs.len() < MAX_TABS;
-            let hint = if available { "New terminal tab" } else { "Maximum of 9 terminal tabs" };
-            let (plus, response) = ui.allocate_exact_size(vec2(32.0, 32.0), if available { Sense::click() } else { Sense::hover() });
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, available, "New terminal tab"));
-            let fill = if !available { ui::TRACK } else if response.hovered() { theme.main.gamma_multiply(0.85) } else { theme.main };
-            ui.painter().circle_filled(plus.center(), 16.0, fill);
-            if ui::shows_focus(&response) { ui.painter().circle_stroke(plus.center(), 18.0, Stroke::new(1.0_f32, theme.main)); }
-            let ink = Stroke::new(2.2_f32, if available { ui::GROUND } else { ui::LABEL });
-            ui.painter().line_segment([plus.center() - vec2(6.0, 0.0), plus.center() + vec2(6.0, 0.0)], ink);
-            ui.painter().line_segment([plus.center() - vec2(0.0, 6.0), plus.center() + vec2(0.0, 6.0)], ink);
-            if response.on_hover_text(hint).clicked() {
-                actions.open_tab = true;
-                self.launcher.open = false;
-                actions.command = Some(Command::Terminal);
-            }
-            let hint = if self.launcher.open { "Close applications (Esc)".into() } else { shortcuts::hint(ui.ctx(), "Applications", "desktop.launcher") };
-            if ui::icon_button(ui, theme, Icon::Apps, 28.0, self.launcher.open).on_hover_text(hint).clicked() {
-                actions.toggle_launcher = true;
-            }
-            if let Some(state) = state {
-                let (line, _) = ui.allocate_exact_size(vec2(9.0, 18.0), Sense::hover());
-                ui.painter().line_segment([line.center_top(), line.center_bottom()], Stroke::new(1.0_f32, ui::LINE));
-                if state.apps.iter().any(|app| app.workspace == state.workspace)
-                    && ui::icon_button(ui, theme, Icon::Fullscreen, 28.0, false)
-                        .on_hover_text(shortcuts::hint(ui.ctx(), "Let the application cover the whole display", "desktop.fullscreen"))
-                        .clicked()
-                {
-                    actions.command = Some(Command::Fullscreen);
-                }
-                if state.apps.iter().any(|app| app.workspace == state.workspace && app.screen == 0
-                    && app.place.slot().is_some() && !app.dialog && !app.pinned)
-                    && ui.small_button("Snap")
-                        .on_hover_text(shortcuts::hint(ui.ctx(), "Choose where to place windows", "desktop.snap"))
-                        .clicked()
-                {
-                    actions.command = Some(Command::Snap);
-                }
-                // How the main display shares the workspace in view; laid out right to
-                // left, so the last of the four comes first.
-                let shown = layout_in_view(state, layouts.as_deref().unwrap_or(&[]));
-                well(ui, |ui| {
-                    for kind in des_common::ipc::LayoutKind::ALL.into_iter().rev() {
-                        let hint = match kind {
-                            des_common::ipc::LayoutKind::Single => "One application at a time",
-                            des_common::ipc::LayoutKind::Split | des_common::ipc::LayoutKind::SnapSplit | des_common::ipc::LayoutKind::SnapRows => "Two windows; drag the gap to resize",
-                            des_common::ipc::LayoutKind::Columns | des_common::ipc::LayoutKind::SnapColumns => "Three columns side by side",
-                            des_common::ipc::LayoutKind::Master => "A master and up to four stacked beside it",
-                        };
-                        if ui::icon_button(ui, theme, Icon::of_layout(kind), 26.0, shown == kind).on_hover_text(hint).clicked() {
-                            actions.command = Some(Command::Layout(kind));
-                        }
+    fn top_bar(&mut self, ui: &mut Ui, theme: &Theme, state: Option<&DesktopState>) -> Option<Rect> {
+        let layouts = self.desktop.as_ref().map(|desktop| desktop.layouts.as_slice()).unwrap_or(&[]);
+        let showing = state.is_none_or(|state| state.terminal_split || state.covering().is_none())
+            && !self.launcher.open && !self.settings.open && self.files_browser.is_none()
+            && !self.music.open && !self.notices.open && !self.power_menu.open
+            && !self.calculator.open && !self.connect.expanded;
+        let desktop = terminal_desk::DesktopControls { state, layouts, launcher_open: self.launcher.open };
+        let (action, popup) = self.terminal.header(ui, theme, &self.config, showing, Some(desktop));
+        let acted = action.is_some();
+        match action {
+            Some(terminal_desk::Action::Desktop(command)) => self.send(command),
+            Some(terminal_desk::Action::Launcher) => self.toggle_launcher(),
+            Some(terminal_desk::Action::Copy) => self.copy_last_output(),
+            Some(action) => {
+                match action {
+                    terminal_desk::Action::Select(index) => self.show_tab(index),
+                    terminal_desk::Action::New => self.new_tab(),
+                    terminal_desk::Action::Close => self.terminal.close_tab(&mut self.notices),
+                    terminal_desk::Action::Find => {
+                        let index = self.focus_tab();
+                        self.terminal.tabs[index].open_search();
                     }
-                });
-                // The workspaces, last to first since this side fills from the right.
-                well(ui, |ui| {
-                    for workspace in (0..des_common::ipc::WORKSPACES).rev() {
-                        let here = workspace == state.workspace;
-                        let count = state.apps.iter().filter(|app| app.workspace == workspace).count();
-                        let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                        let painter = ui.painter();
-                        if here {
-                            painter.rect_filled(rect, 7.0, theme.main);
-                        } else if response.hovered() {
-                            painter.rect_filled(rect, 7.0, ui::TRACK);
-                        }
-                        if ui::shows_focus(&response) { painter.rect_stroke(rect, 7.0, Stroke::new(1.0_f32, theme.main), StrokeKind::Inside); }
-                        let ink = if here { ui::GROUND } else if count > 0 { ui::TEXT } else { ui::LABEL };
-                        painter.text(rect.center() - vec2(0.0, 1.0), egui::Align2::CENTER_CENTER, (workspace + 1).to_string(), ui::display_bold(11.5), ink);
-                        // A mark on those that hold something.
-                        if count > 0 && !here {
-                            painter.rect_filled(Rect::from_center_size(rect.center_bottom() - vec2(0.0, 4.0), vec2(8.0, 2.0)), 1.0, theme.main);
-                        }
-                        let name = shortcuts::hint(ui.ctx(), &format!("Workspace {}", workspace + 1), &format!("desktop.workspace_{}", workspace + 1));
-                        let about = match count { 0 => format!("{name}: empty"), 1 => format!("{name}: 1 application"), many => format!("{name}: {many} applications") };
-                        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, here, &about));
-                        let send = shortcuts::hint(ui.ctx(), "Shift+click sends the application here", &format!("desktop.send_{}", workspace + 1));
-                        let response = response.on_hover_text(format!("{about}\n{send}"));
-                        if response.clicked() {
-                            let shift = ui.input(|i| i.modifiers.shift);
-                            actions.command = Some(match state.focus.filter(|_| shift) {
-                                Some(index) => Command::SendTo(index, workspace),
-                                None => Command::Workspace(workspace),
-                            });
-                        }
-                    }
-                });
+                    terminal_desk::Action::Split => self.split_terminal(false),
+                    _ => {}
+                }
+                self.reveal_primary_terminal();
             }
-        });
-            });
-        });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
-            egui::ScrollArea::horizontal().id_salt("terminal-tabs").auto_shrink([false, false]).show(ui, |ui| {
-                ui.horizontal(|ui| {
-        for i in 0..self.tabs.len() {
-            let process = self.tabs[i]
-                .foreground_process()
-                .unwrap_or_else(|| "shell".to_string());
-            let folder = folder_label(self.tabs[i].cwd().as_deref());
-            let in_view = i == self.active || Some(i) == self.side;
-            let look = Tab {
-                number: i + 1,
-                name: &folder,
-                process: &process,
-                busy: self.tabs[i].busy(),
-                selected: in_view && terminal_in_use,
-                current: in_view && !terminal_in_use,
-            };
-            let persistence = if self.tabs[i].persistent_id.is_some() {
-                "Live terminal: reconnects after a graphical-shell restart"
-            } else { "Temporary terminal: closes when the graphical shell restarts" };
-            let response = tab(ui, theme, look, self.config.terminal_tab_animation && self.config.animate && !self.config.appearance.reduce_motion).on_hover_text(persistence);
-            if response.gained_focus() || (active_changed && i == self.active) { response.scroll_to_me(None); }
-            if response.clicked() {
-                self.show_tab(i);
-                self.launcher.open = false;
-                self.settings.open = false; self.files_browser = None;
-                self.music.open = false;
-                self.notices.open = false;
-                self.power_menu.open = false; self.calculator.open = false;
-                actions.command = Some(Command::Terminal);
-            }
+            None => {}
         }
-        ui.add_space(6.0);
-        well(ui, |ui| {
-        if ui::icon_button(ui, theme, Icon::Copy, 26.0, false).on_hover_text("Copy last command output").clicked() { self.copy_last_output(); }
-        if ui::icon_button(ui,theme,Icon::Search,26.0,self.tabs[self.focus_tab()].searching()).on_hover_text(shortcuts::hint(ui.ctx(), "Find in terminal", "terminal.find")).clicked() { actions.find_terminal=true; actions.command=Some(Command::Terminal); }
-
-        let split_hint = if self.side.is_some() {
-            shortcuts::hint(ui.ctx(), "Make the terminal whole again", "shell.split_right")
-        } else {
-            format!("{}; {}", shortcuts::hint(ui.ctx(), "Split side by side", "shell.split_right"), shortcuts::hint(ui.ctx(), "Split above and below", "shell.split_down"))
-        };
-        if ui::icon_button(ui, theme, Icon::SplitPane, 26.0, self.side.is_some())
-            .on_hover_text(split_hint)
-            .clicked()
-        {
-            actions.split_terminal = true;
-            self.launcher.open = false;
-            self.settings.open = false; self.files_browser = None;
-            self.music.open = false;
-            self.notices.open = false;
-            self.power_menu.open = false; self.calculator.open = false;
-            actions.command = Some(Command::Terminal);
-        }
-        });
-
-                });
-            });
-        });
-        actions
+        popup.filter(|_| !acted)
     }
 }
 

@@ -113,6 +113,10 @@ fn extended_workspace(display: Rectangle<i32, Logical>, fullscreen: bool) -> Rec
     )
 }
 
+fn terminal_focus_screen(focused: usize, primary_modal: bool, dock: Option<usize>) -> usize {
+    if primary_modal { 0 } else { dock.unwrap_or(focused) }
+}
+
 fn is_toplevel(window: &Window, surface: &WlSurface) -> bool {
     window.wl_surface().as_deref() == Some(surface)
 }
@@ -161,6 +165,15 @@ fn command_allowed(locked: bool, picking:bool, command: &Command) -> bool {
 #[cfg(test)]
 mod lock_command_tests {
     use super::*;
+
+    #[test]
+    fn secondary_terminal_focus_respects_primary_modals_and_the_dock() {
+        assert_eq!(terminal_focus_screen(2, false, None), 2);
+        assert_eq!(terminal_focus_screen(2, false, Some(0)), 0);
+        assert_eq!(terminal_focus_screen(0, false, Some(2)), 2);
+        assert_eq!(terminal_focus_screen(2, true, Some(2)), 0);
+    }
+
     #[test]
     fn outside_dock_press_before_divider_drag_respects_all_focus_guards() {
         for active in [false, true] {
@@ -518,6 +531,8 @@ impl DesComp {
             }
         }
         let focus_app = self.keyboard_app().filter(|_| !self.locked);
+        let shell_screen = terminal_focus_screen(self.focus_screen, self.locked || self.picking || self.overlay_area().is_some(),
+            self.dock_keyboard.then_some(self.dock_keyboard_screen));
         // The application with the keyboard is the one used most recently.
         if let Some(i) = focus_app {
             if self.apps[i].used != self.use_clock || self.use_clock == 0 {
@@ -536,14 +551,14 @@ impl DesComp {
         }
 
         if let Some(shell) = self.shell.clone() {
-            configure(&shell, primary, true, focus_app.is_none());
+            configure(&shell, primary, true, focus_app.is_none() && shell_screen == 0);
             self.space.map_element(shell, primary.loc, false);
         }
         for (i, backdrop) in self.backdrops.clone().into_iter().enumerate() {
             if self.locked {self.space.unmap_elem(&backdrop);continue;}
             match self.screens.get(i + 1).copied() {
                 Some(rect) => {
-                    configure(&backdrop, rect, true, false);
+                    configure(&backdrop, rect, true, focus_app.is_none() && shell_screen == i + 1);
                     self.space.map_element(backdrop, rect.loc, false);
                 }
                 None => self.space.unmap_elem(&backdrop),
@@ -635,7 +650,7 @@ impl DesComp {
         // launcher or the like in a layer surface takes it while it asks to.
         let focus = self.layer_keyboard().filter(|_| !self.dock_keyboard && self.overlay_area().is_none()).or_else(|| keyboard.filter(|_| !self.dock_keyboard && self.overlay_area().is_none())
             .and_then(|i|focus_of(&self.apps[i].window))
-            .or_else(||self.shell_on(if self.dock_keyboard{self.dock_keyboard_screen}else{0}).and_then(focus_of)));
+            .or_else(|| self.shell_on(shell_screen).or(self.shell.as_ref()).and_then(focus_of)));
         let keyboard = self.seat.get_keyboard().unwrap();
         keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
     }
@@ -1304,15 +1319,30 @@ impl DesComp {
         self.arrange();
     }
 
-    /// Uncovers the terminal and gives it the keyboard.
+    /// Uncovers the primary terminal for shell UI requests.
     fn show_terminal(&mut self) {
+        self.show_terminal_on(0);
+    }
+
+    pub(crate) fn show_focused_terminal(&mut self) {
+        if self.focus_screen == 0 {
+            self.tell(Event::PRIMARY_TERMINAL.into());
+        }
+        self.show_terminal_on(self.focus_screen);
+    }
+
+    fn show_terminal_on(&mut self, screen: usize) {
+        let Some(mode) = self.modes.get_mut(screen) else { return };
+        if self.locked || self.picking { return; }
         self.dock_keyboard = false;
         self.pin_focused = false;
-        for app in self.apps.iter_mut().filter(|app| app.screen == 0 && app.place == Place::Main) {
-            app.place = Place::Hidden;
+        for app in &mut self.apps {
+            if app.screen == screen && (app.place == Place::Main || (screen != 0 && app.place.slot().is_some())) {
+                app.place = Place::Hidden;
+            }
         }
-        self.modes[0].focus_slot = 0;
-        self.focus_screen = 0;
+        mode.focus_slot = 0;
+        self.focus_screen = screen;
         self.arrange();
     }
 
@@ -1931,6 +1961,7 @@ impl DesComp {
                 Command::Workspace(workspace) => self.switch_workspace(workspace),
                 Command::SendTo(index, workspace) => self.send_to_workspace(index, workspace),
                 Command::Terminal => self.show_terminal(),
+                Command::TerminalOn(screen) => self.show_terminal_on(screen),
                 Command::Split => self.toggle_split(),
                 Command::Fullscreen => self.toggle_fullscreen(),
                 Command::TogglePanel(panel) => self.toggle_panel(panel),
