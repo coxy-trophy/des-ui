@@ -175,7 +175,6 @@ impl Switcher {
         let busy = self.pending.is_some() || displays.pending > 0;
         let mut picked = None;
         let mut close = false;
-        let mut tile_has_focus = false;
         let focus_target = self.selected.filter(|_| focus_choice && !busy);
         let frame = egui::Frame::NONE
             .inner_margin(16)
@@ -229,24 +228,26 @@ impl Switcher {
                                         for &profile in row {
                                             let response = ui
                                                 .push_id(profile.word(), |ui| {
-                                                    let focus = focus_target == Some(profile);
                                                     tile(
                                                         ui,
                                                         theme,
                                                         profile,
                                                         vec2(card_width, card_height),
                                                         current == Some(profile),
-                                                        focus,
+                                                        self.selected == Some(profile),
                                                         busy,
                                                     )
                                                 })
                                                 .inner;
+                                            if focus_target == Some(profile) {
+                                                response.request_focus();
+                                                response.scroll_to_me(None);
+                                            }
                                             let has_focus = response.has_focus()
                                                 && focus_target
                                                     .is_none_or(|target| target == profile);
                                             if has_focus {
                                                 self.selected = Some(profile);
-                                                tile_has_focus = true;
                                             }
                                             if response.clicked() || (has_focus && press_enter) {
                                                 picked = Some(profile);
@@ -283,9 +284,9 @@ impl Switcher {
         if close || matches!(action, Some(Action::Settings)) {
             self.close();
         } else if !busy && action.is_none() {
-            let keyboard_fallback =
-                press_enter && !tile_has_focus && ctx.memory(|m| m.focused().is_none());
-            if let Some(profile) = picked.or(self.selected.filter(|_| keyboard_fallback)) {
+            // The overlay owns Enter even while a workspace widget still holds
+            // egui focus. Picker controls with Tab focus handled it above.
+            if let Some(profile) = picked.or(self.selected.filter(|_| press_enter)) {
                 if Some(profile) == current {
                     self.close();
                 } else {
@@ -337,16 +338,12 @@ fn tile(
     profile: DisplayProfile,
     size: egui::Vec2,
     current: bool,
-    focus: bool,
+    selected: bool,
     busy: bool,
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(size, if busy { Sense::hover() } else { Sense::click() });
-    if focus {
-        response.request_focus();
-        response.scroll_to_me(None);
-    }
-    let focused = !busy && response.has_focus();
+    let focused = !busy && (selected || response.has_focus());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,
@@ -508,6 +505,7 @@ mod tests {
         picker.shortcut(1);
         assert!(frame(&ctx, &mut picker, &[]).is_none());
         assert_eq!(picker.selected, Some(DisplayProfile::External));
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("background-editor")));
         let Some(Action::Command(Command::SwitchDisplays {
             ticket, profile, ..
         })) = frame(&ctx, &mut picker, &[Key::Enter])
