@@ -85,10 +85,21 @@ impl eframe::App for App {
             if !desktop.connected() || desktop.locked || desktop.lock_requested || desktop.idle_lock_requested || desktop.shots.iter().any(|shot| !companion::Companion::accepts_capture(shot.request)) {self.companion.close();}
             else if desktop.launcher_requested || desktop.settings_requested || desktop.music_requested || desktop.notifications_requested || desktop.quick_requested || desktop.power_requested {self.companion.blur_text();}
             shortcut_requested = std::mem::take(&mut desktop.shortcuts_requested);
-            if desktop.launcher_requested || desktop.settings_requested || desktop.music_requested || desktop.notifications_requested || desktop.quick_requested || desktop.power_requested { self.shortcut_reference.close(); }
-            if !desktop.connected() { self.dock_area = None; self.overlay_area = None; self.dock_keyboard.clear(); self.display_switch.open = false; }
-            if std::mem::take(&mut desktop.display_switch_requested) {
-                self.display_switch.toggle();
+            if desktop.launcher_requested || desktop.settings_requested || desktop.music_requested || desktop.notifications_requested || desktop.quick_requested || desktop.power_requested {
+                self.shortcut_reference.close();
+                self.display_switch.close();
+            }
+            if !desktop.connected() { self.dock_area = None; self.overlay_area = None; self.dock_keyboard.clear(); self.display_switch.disconnected(); }
+            if let Some((ticket, result)) = desktop.display_switch_result.take() {
+                self.display_switch.finished(ticket, result);
+            }
+            if std::mem::take(&mut desktop.display_picker_dismissed) {
+                self.display_switch.close();
+                self.display_switch.announced = false;
+            }
+            let presses = std::mem::take(&mut desktop.display_switch_requested);
+            if presses != 0 {
+                self.display_switch.shortcut(presses);
                 self.display_dock = None;
                 self.dock.reset();
                 self.quick.open = false;
@@ -295,7 +306,8 @@ impl eframe::App for App {
             power::Act::Suspend.run();
         }
         if self.lock.locked {
-            self.display_switch.open = false;
+            self.display_switch.close();
+            self.display_switch.announced = false;
             self.display_dock = None;
             self.island.close();
             self.lift_island(None);
@@ -1025,16 +1037,25 @@ impl eframe::App for App {
             } else { self.companion.capture_failed(id, "Screen capture requires the DEs-UI compositor."); }
         }
         if self.polkit.active() || self.capture.marking() {
-            self.display_switch.open = false;
+            self.display_switch.close();
         }
         let display_mode_area = if self.display_switch.open {
             if let Some(desktop) = &self.desktop {
                 ctx.input_mut(|input| input.events.extend(display_mode_keys));
-                let (area, command) = self.display_switch.show(ctx, &theme, &desktop.displays);
-                if let Some(command) = command { self.send(command); }
+                let (area, action) = self.display_switch.show(ctx, &theme, &desktop.displays);
+                match action {
+                    Some(display_switch::Action::Command(command)) => self.send(command),
+                    Some(display_switch::Action::Settings) => self.quick_action(ctx, quick::Action::SettingsAt("displays")),
+                    None => {}
+                }
                 area
             } else { None }
         } else { None };
+        let display_picker = display_mode_area.is_some();
+        if self.display_switch.announced != display_picker {
+            self.display_switch.announced = display_picker;
+            self.send(Command::DisplayPicker(display_picker));
+        }
         let overlay_area = if self.shortcut_reference.open {Some(screen)} else {display_mode_area.or(quick_area).or(chat_area).or(scratch)}.map(scratchpad::area);
         if scratchpad::changed(&mut self.overlay_area, overlay_area) {
             self.send(Command::CompanionChat(self.companion.open && chat_area.is_some() && quick_area.is_none() && display_mode_area.is_none()));
@@ -1321,6 +1342,13 @@ impl App {
                 spawn_quietly("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]);
             }
             quick::Action::Keyboard => self.toggle_osk(),
+            quick::Action::Displays => {
+                self.quick.open = false;
+                self.shortcut_reference.close();
+                self.scratchpad.close_now();
+                self.companion.blur_text();
+                self.display_switch.open();
+            }
             quick::Action::DoNotDisturb(quiet) => {
                 self.notices.quiet = quiet;
                 if let Err(e) = config::set("do_not_disturb", quiet.then_some("on")) {

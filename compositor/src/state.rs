@@ -154,6 +154,7 @@ pub struct DesComp {
     /// as its drop-down terminal; the keyboard is the shell's while it shows.
     pub overlay: Option<Rectangle<i32, Logical>>,
     pub companion_chat: bool,
+    pub display_picker: bool,
     pub overlay_id: smithay::backend::renderer::element::Id,
     /// Whether the pinned application has the keyboard, having been clicked.
     pub pin_focused: bool,
@@ -173,6 +174,7 @@ pub struct DesComp {
     /// The displays, in logical coordinates; the first is the one with the frame.
     pub screens: Vec<Rectangle<i32, Logical>>,
     pub physical_screens: Vec<Rectangle<i32, Logical>>,
+    pub display_placement: crate::displays::DisplayPlacement,
     pub virtual_output: Option<crate::virtual_display::VirtualOutput>,
     pub virtual_server: Option<crate::virtual_display::Server>,
     /// How each display's workspace is being used; parallel to `screens`.
@@ -370,6 +372,7 @@ impl DesComp {
             toast_id: smithay::backend::renderer::element::Id::new(),
             overlay: None,
             companion_chat: false,
+            display_picker: false,
             overlay_id: smithay::backend::renderer::element::Id::new(),
             pin_focused: false,
             dialog_focus: None,
@@ -381,6 +384,7 @@ impl DesComp {
             apps: Vec::new(),
             screens: Vec::new(),
             physical_screens: Vec::new(),
+            display_placement: crate::displays::DisplayPlacement::default(),
             virtual_output: None,
             virtual_server: std::env::var_os("DES_VIRTUAL_SOCKET").and_then(|p| match crate::virtual_display::Server::bind(p.into()) {Ok(s)=>Some(s),Err(e)=>{tracing::error!("virtual socket: {e}");None}}),
             modes: Vec::new(),
@@ -581,6 +585,7 @@ impl DesComp {
         self.docks.clear();
         self.dock_keyboard = false;
         self.overlay = None;
+        self.display_picker = false;
         let Some(spec) = &self.shell_spec else {
             return Err("no shell configured".into());
         };

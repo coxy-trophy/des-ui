@@ -31,6 +31,7 @@ pub enum Action {
     /// Silence the default output, or let it speak again.
     Mute,
     Keyboard,
+    Displays,
     DoNotDisturb(bool),
     Settings,
     /// The settings, at the page of this name.
@@ -272,6 +273,7 @@ impl Quick {
             ui.spacing_mut().item_spacing.x = 8.0;
             if round(ui, theme, ui::Icon::Lock, "Lock", false).clicked() { actions.push(Action::Lock); }
             if round(ui, theme, ui::Icon::Settings, "Settings", false).clicked() { actions.push(Action::Settings); }
+            if round(ui, theme, ui::Icon::Display, "Display mode", false).clicked() { actions.push(Action::Displays); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if round(ui, theme, ui::Icon::Power, "Power", true).clicked() { actions.push(Action::Power); }
             });

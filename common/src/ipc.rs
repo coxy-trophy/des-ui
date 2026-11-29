@@ -1117,6 +1117,7 @@ pub enum Event {
     /// The quick settings shortcut was pressed.
     Quick,
     DisplaySwitch,
+    DisplayPickerDismissed,
     DisplaySwitched { ticket: u64, result: DisplaySwitchResult },
     /// The power key or shortcut was pressed.
     Power,
@@ -1172,6 +1173,7 @@ impl Event {
     pub const NOTIFICATIONS: &str = "notifications\n";
     pub const QUICK: &str = "quick\n";
     pub const DISPLAY_SWITCH: &str = "display-switch\n";
+    pub const DISPLAY_PICKER_DISMISSED: &str = "display-picker-dismissed\n";
     pub const POWER: &str = "power\n";
 
     pub fn shot(mode: ShotMode, width: i32, height: i32, window: Option<(i32, i32, i32, i32)>, path: &str) -> String {
@@ -1259,6 +1261,7 @@ impl Event {
             "notifications" => return Some(Event::Notifications),
             "quick" => return Some(Event::Quick),
             "display-switch" => return Some(Event::DisplaySwitch),
+            "display-picker-dismissed" => return Some(Event::DisplayPickerDismissed),
             "power" => return Some(Event::Power),
             "recording on" => return Some(Event::Recording(Recording::On)),
             "recording off" => return Some(Event::Recording(Recording::Off)),
@@ -1356,6 +1359,7 @@ pub enum Command {
     ApplyDisplays(Vec<DisplayChoice>),
     SwitchDisplays { ticket: u64, profile: DisplayProfile, connectors: Vec<String> },
     CancelDisplaySwitch(u64),
+    DisplayPicker(bool),
     KeepDisplays,
     RevertDisplays,
     /// The keyboard, mouse or touchpad settings were changed: read them again.
@@ -1505,6 +1509,7 @@ impl Command {
             Command::SwitchDisplays { ticket, profile, connectors } =>
                 format!("displays-switch {ticket} {} {}\n", profile.word(), connectors.join(" ")),
             Command::CancelDisplaySwitch(ticket) => format!("displays-cancel {ticket}\n"),
+            Command::DisplayPicker(open) => format!("display-picker {}\n", if *open { "on" } else { "off" }),
             Command::KeepDisplays => "displays-keep\n".to_string(),
             Command::RevertDisplays => "displays-revert\n".to_string(),
             Command::ReloadInput => "reload-input\n".to_string(),
@@ -1787,6 +1792,8 @@ impl Command {
             }
             ("displays-cancel", Some(ticket)) =>
                 Command::CancelDisplaySwitch(ticket.parse::<u64>().ok().filter(|&ticket| ticket != 0)?),
+            ("display-picker", Some("on")) => Command::DisplayPicker(true),
+            ("display-picker", Some("off")) => Command::DisplayPicker(false),
             ("displays-keep", None) => Command::KeepDisplays,
             ("displays-revert", None) => Command::RevertDisplays,
             ("reload-input", None) => Command::ReloadInput,

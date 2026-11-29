@@ -17,7 +17,9 @@ in UNTESTED.md requires an actual result, not an automated test of a policy func
 | Lock and shell restart | Lock; restart shell; attempt ordinary app keys; authenticate | Applications remain hidden and unfocused until password succeeds | | | Pending |
 | Recording and lock | Start recording; lock; inspect saved recording | Capture stops before any locked frame | | | Pending |
 | Suspend and resume | Suspend from menu and lid; resume | Lock appears before application content | | | Pending |
-| Display rollback | Change scale, orientation, mirror/off; leave confirmation unanswered | Prior usable layout returns within 15 seconds | | | Pending |
+| Display Settings rollback | Change scale or orientation in Settings and let the confirmation expire | Prior usable layout returns within 15 seconds | | | Pending |
+| Super+P projection | Cycle all available modes on a laptop with an external monitor and on a dock with two monitors | Each working mode is saved automatically | | | Pending |
+| Super+P recovery and recall | Disconnect an external target during a switch, reconnect it, then select Extend | A usable display returns automatically. Extend restores the prior monitor positions and live window placement | | | Pending |
 | Saved display layout | Confirm layout; relogin; unplug/replug | Confirmed topology restored; input coordinates match display | | | Pending |
 | Wi-Fi secrets | Join new open, WPA2, WPA3, WEP networks; retry wrong password | Correct connection or actionable error; no secret in process arguments/logs | | | Pending |
 | Music IPC | Play; remain idle over two minutes; restart shell | Playback continues; state reconnects without repeated sign-in | | | Pending |

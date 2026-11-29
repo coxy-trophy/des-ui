@@ -64,7 +64,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// What travels with each frame to its page flip: whom to tell it was shown.
 struct Feedback {
     queued_at: Instant,
-    presentation: Option<smithay::desktop::utils::OutputPresentationFeedback>,
+    presentation: smithay::desktop::utils::OutputPresentationFeedback,
 }
 type Manager =
     DrmOutputManager<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, Feedback, DrmDeviceFd>;
@@ -348,11 +348,9 @@ pub fn init_udev(
                 };
                 if let Some(monitor) = udev.monitors.iter_mut().find(|monitor| monitor.crtc == crtc) {
                     match monitor.surface.frame_submitted() {
-                        Ok(Some(frame)) => {
+                        Ok(Some(mut frame)) => {
                             monitor.presented_at = Some(frame.queued_at);
-                            if let Some(mut feedback) = frame.presentation {
-                                crate::handlers::presentation::presented(&mut feedback, metadata.as_ref(), monitor.refresh);
-                            }
+                            crate::handlers::presentation::presented(&mut frame.presentation, metadata.as_ref(), monitor.refresh);
                             if !std::mem::replace(&mut monitor.lit, true) {
                                 tracing::info!(output = %monitor.output.name(), "first frame on screen");
                             }
@@ -915,6 +913,7 @@ impl DesComp {
             main.setup.usage = Usage::Own;
         }
         let mut screens: Vec<Rectangle<i32, smithay::utils::Logical>> = Vec::new();
+        let mut screen_names = Vec::new();
         let mut next_x = 0;
         for monitor in &udev.monitors {
             let Some(mode) = monitor.output.current_mode() else {
@@ -956,9 +955,10 @@ impl DesComp {
                 let size = logical_screen_size(turned, scale);
                 next_x += size.w;
                 screens.push(Rectangle::new(position.into(), size));
+                screen_names.push(monitor.output.name());
             }
         }
-        self.set_screens(screens);
+        self.set_display_screens(screens, screen_names);
         cleared
     }
 
@@ -993,18 +993,23 @@ impl DesComp {
             .filter_map(|(index, monitor)| {
                 let mode = monitor.output.current_mode()?;
                 let location = self.space.output_geometry(&monitor.output)?.loc;
+                let current = DisplayMode {
+                    width: mode.size.w as u32,
+                    height: mode.size.h as u32,
+                    refresh: mode.refresh as u32,
+                };
+                let mut modes = monitor.modes.clone();
+                if !modes.contains(&current) {
+                    modes.push(current);
+                }
                 Some(DisplayInfo {
                     name: monitor.output.name(),
                     // The main display is kept first.
                     main: index == 0,
                     x: location.x,
                     y: location.y,
-                    current: DisplayMode {
-                        width: mode.size.w as u32,
-                        height: mode.size.h as u32,
-                        refresh: mode.refresh as u32,
-                    },
-                    modes: monitor.modes.clone(),
+                    current,
+                    modes,
                     setup: monitor.setup,
                 })
             })
@@ -1044,7 +1049,22 @@ impl DesComp {
         self.rescan_monitors()
     }
 
-    pub(crate) fn recover_display_defaults(&mut self) {
+    pub(crate) fn recover_display_defaults(&mut self, since: Instant) {
+        if let Some(udev) = &mut self.udev {
+            udev.monitors.retain(|monitor| {
+                if monitor.presented_at.is_some_and(|at| at >= since) {
+                    return true;
+                }
+                // Reopen a stalled output at its preferred mode. Keep any
+                // display that already presented during recovery running.
+                if let Err(error) = monitor.surface.with_compositor(|compositor| compositor.clear()) {
+                    tracing::warn!(%error, output = %monitor.output.name(), "cannot clear a stalled display");
+                }
+                self.space.unmap_output(&monitor.output);
+                self.display_handle.remove_global::<DesComp>(monitor.global.clone());
+                false
+            });
+        }
         self.rescan_displays(true);
     }
 
@@ -1221,7 +1241,7 @@ impl DesComp {
             match drawn {
                 Ok(true) => match monitor.surface.queue_frame(Feedback {
                     queued_at: began,
-                    presentation: Some(crate::handlers::presentation::feedback_for(&self.space, &monitor.output)),
+                    presentation: crate::handlers::presentation::feedback_for(&self.space, &monitor.output),
                 }) {
                     Ok(()) => {
                         monitor.pending_since = Some(Instant::now());

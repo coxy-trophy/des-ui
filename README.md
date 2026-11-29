@@ -489,10 +489,15 @@ Esc closes. Changes apply at once and are saved.
 - **Session** — your picture for the lock and login screens, locking, where the
   logs are, and logging out
 
-A display change is tried for 15 seconds and kept only if you confirm it; otherwise
-it goes back by itself, so a mode your monitor cannot show does not strand you.
-Confirmed layouts are saved in `~/.config/des-ui/displays`, one per set of
-monitors, and come before GNOME's saved layout.
+**Super+P** opens Displays. Press it again or use the arrow keys to choose a
+mode, then press Enter or click the choice. The display icon in Quick Settings
+opens the same picker. DesOS saves the mode once the requested outputs start
+presenting. If the switch fails, it restores a working layout. It remembers the
+last working arrangement for each mode and set of connectors.
+
+Changes made in **Settings → Displays**, such as changing resolution, have a
+15-second confirmation period. DesOS saves working layouts in
+`~/.config/des-ui/displays` and gives them priority over GNOME's saved layout.
 
 The rest are kept in `~/.config/des-ui/config` as `key = value` lines, which can also
 be edited by hand. The compositor reads the keyboard, mouse and touchpad

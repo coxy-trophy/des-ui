@@ -4,7 +4,7 @@
 
 use std::{io::Write, path::PathBuf};
 
-use des_common::ipc::Usage;
+use des_common::ipc::{DisplayProfile, Usage, built_in_display};
 
 /// One monitor's saved settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -192,8 +192,13 @@ pub fn parse_own(text: &str) -> Vec<Vec<Saved>> {
     configurations
 }
 
-pub fn format_own(configurations: &[Vec<Saved>]) -> String {
-    let mut text = String::from("# Display layouts chosen in the des-ui settings. One block per set of monitors.\n");
+fn format_own(configurations: &[Vec<Saved>]) -> String {
+    let mut text = String::from("# Current display layouts, one block per connected set.\n");
+    write_layouts(&mut text, configurations);
+    text
+}
+
+fn write_layouts(text: &mut String, configurations: &[Vec<Saved>]) {
     for block in configurations {
         text.push('\n');
         for saved in block {
@@ -218,7 +223,6 @@ pub fn format_own(configurations: &[Vec<Saved>]) -> String {
             ));
         }
     }
-    text
 }
 
 fn own_path() -> Option<PathBuf> {
@@ -240,25 +244,98 @@ pub fn replace(configurations: &mut Vec<Vec<Saved>>, layout: &[Saved]) {
     configurations.push(layout.to_vec());
 }
 
-/// Saves a layout chosen in the settings, for the next time these monitors are connected.
-pub fn save_own(layout: &[Saved]) -> std::io::Result<()> {
+#[derive(Default)]
+struct DisplayLayouts {
+    active: Vec<Vec<Saved>>,
+    projections: [Vec<Vec<Saved>>; 4],
+}
+
+impl DisplayLayouts {
+    fn parse(text: &str) -> Self {
+        let mut sections = text.split("\n# projection ");
+        let mut layouts = Self {
+            active: parse_own(sections.next().unwrap_or("")),
+            ..Self::default()
+        };
+        for section in sections {
+            let Some((name, body)) = section.split_once('\n') else { continue };
+            if let Some(index) = DisplayProfile::ALL.iter().position(|profile| profile.word() == name) {
+                layouts.projections[index].extend(parse_own(body));
+            }
+        }
+        layouts
+    }
+
+    fn format(&self) -> String {
+        let mut text = format_own(&self.active);
+        for (profile, layouts) in DisplayProfile::ALL.into_iter().zip(&self.projections) {
+            if !layouts.is_empty() {
+                text.push_str(&format!("\n# projection {}\n", profile.word()));
+                write_layouts(&mut text, layouts);
+            }
+        }
+        text
+    }
+
+    fn remember(&mut self, layout: &[Saved]) {
+        if layout.len() < 2 {
+            return;
+        }
+        let laptop = layout.iter().any(|saved| built_in_display(&saved.connector))
+            && layout.iter().any(|saved| !built_in_display(&saved.connector));
+        let index = DisplayProfile::ALL.iter().position(|profile| {
+            (laptop || matches!(profile, DisplayProfile::Duplicate | DisplayProfile::Extend))
+                && layout.iter().all(|saved| saved.usage == profile.usage(&saved.connector, saved.primary))
+        });
+        if let Some(index) = index {
+            replace(&mut self.projections[index], layout);
+        }
+    }
+}
+
+fn save_layout(layout: &[Saved], previous: Option<&[Saved]>) -> std::io::Result<()> {
     let path = own_path().ok_or_else(|| std::io::Error::other("no home directory"))?;
-    let mut configurations = std::fs::read_to_string(&path).map(|text| parse_own(&text)).unwrap_or_default();
-    replace(&mut configurations, layout);
+    let mut layouts = match std::fs::read_to_string(&path) {
+        Ok(text) => DisplayLayouts::parse(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DisplayLayouts::default(),
+        Err(error) => return Err(error),
+    };
+    if let Some(previous) = previous {
+        layouts.remember(previous);
+    }
+    layouts.remember(layout);
+    replace(&mut layouts.active, layout);
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no display settings directory"))?;
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(format_own(&configurations).as_bytes())?;
+    file.write_all(layouts.format().as_bytes())?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 
-/// Every saved layout: this desktop's own first, so they win, then GNOME's.
+/// Saves the settings and the latest working arrangement for its projection mode.
+pub fn save_own(layout: &[Saved]) -> std::io::Result<()> {
+    save_layout(layout, None)
+}
+
+/// Remember the arrangement left by a quick switch and the one just verified.
+pub fn save_switch(previous: &[Saved], layout: &[Saved]) -> std::io::Result<()> {
+    save_layout(layout, Some(previous))
+}
+
+pub fn remembered_projection(profile: DisplayProfile, layout: &[Saved]) -> Option<Vec<Saved>> {
+    let text = std::fs::read_to_string(own_path()?).ok()?;
+    let layouts = DisplayLayouts::parse(&text);
+    let index = DisplayProfile::ALL.iter().position(|candidate| *candidate == profile)?;
+    layouts.projections[index].iter().find(|saved| same_set(saved, layout)).cloned()
+}
+
+/// Every saved active layout, with this desktop's own layout ahead of GNOME's.
 pub fn load_all() -> Vec<Vec<Saved>> {
     let mut configurations = own_path()
         .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| parse_own(&text))
+        .map(|text| DisplayLayouts::parse(&text).active)
         .unwrap_or_default();
     configurations.extend(load());
     configurations
@@ -312,6 +389,29 @@ mod tests {
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn active_projection_and_alternate_geometries_survive_a_file_round_trip() {
+        let mut extended = parse_own("eDP-1 1920x1080@60 800,300 main scale=1.25\nDP-1 1920x1080@60 -1120,0 turn=90\n").remove(0);
+        let mut external = extended.clone();
+        external[0].usage = Usage::Off;
+        external[0].primary = false;
+        external[1].primary = true;
+        external[1].x = 0;
+        let mut layouts = DisplayLayouts::default();
+        layouts.remember(&extended);
+        layouts.remember(&external);
+        replace(&mut layouts.active, &external);
+
+        let mut reopened = DisplayLayouts::parse(&layouts.format());
+        assert_eq!(reopened.active, [external.clone()]);
+        assert_eq!(reopened.projections[2], [extended.clone()]);
+        assert_eq!(reopened.projections[3], [external.clone()]);
+        extended[0].x = 960;
+        reopened.remember(&extended);
+        assert_eq!(reopened.projections[2], [extended]);
+        assert_eq!(reopened.projections[3], [external]);
     }
 
     #[test]
