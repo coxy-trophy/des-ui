@@ -6,4 +6,4 @@ license = "MIT"
 description = "Frame geometry and desktop protocol shared by the DEs-UI shell and compositor"
 
 [dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "time"] }

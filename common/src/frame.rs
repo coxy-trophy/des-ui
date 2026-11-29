@@ -1,10 +1,58 @@
 //! Shared separated-panel geometry for shell drawing and native window placement.
 
 use crate::{Panels, PanelBehavior, Rect, TOP_BAR_HEIGHT, STATUS_HEIGHT, COLLAPSED_SIDE_WIDTH};
+use std::time::Duration;
 
 pub const GAP: f32 = 8.0;
 pub const RADIUS: f32 = 8.0;
 const RIM: f32 = 4.0;
+pub const MOVE_TIME: Duration = Duration::from_millis(180);
+
+pub fn ease_out(progress: f32) -> f32 {
+    1.0 - (1.0 - progress.clamp(0.0, 1.0)).powi(3)
+}
+
+/// A clock shared by the shell and compositor on this machine.
+pub fn monotonic_ms() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+}
+
+/// The visible amount of each full-width side panel. Zero is the rail or hidden edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidePanels {
+    pub left: f32,
+    pub right: f32,
+}
+
+impl From<Panels> for SidePanels {
+    fn from(panels: Panels) -> Self {
+        Self { left: u8::from(panels.left) as f32, right: u8::from(panels.right) as f32 }
+    }
+}
+
+/// The compositor publishes the transition once, along with its original start time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelSlide {
+    pub from: SidePanels,
+    pub to: Panels,
+    pub started_ms: u64,
+}
+
+impl PanelSlide {
+    pub fn live_at(self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.started_ms) < MOVE_TIME.as_millis() as u64
+    }
+
+    pub fn at(self, now_ms: u64) -> SidePanels {
+        let progress = ease_out(now_ms.saturating_sub(self.started_ms) as f32 / MOVE_TIME.as_millis() as f32);
+        let to = SidePanels::from(self.to);
+        SidePanels {
+            left: self.from.left + (to.left - self.from.left) * progress,
+            right: self.from.right + (to.right - self.from.right) * progress,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
@@ -22,13 +70,20 @@ impl Layout {
         Self::with_keyboard(width, height, panels, behavior, 0.0)
     }
     pub fn with_keyboard(width: f32, height: f32, panels: Panels, behavior: PanelBehavior, keyboard_height: f32) -> Self {
+        Self::with_sides(width, height, panels, behavior, keyboard_height, panels.into())
+    }
+
+    pub fn with_sides(width: f32, height: f32, panels: Panels, behavior: PanelBehavior, keyboard_height: f32, sides: SidePanels) -> Self {
         let width=width.max(1.0); let height=height.max(STATUS_HEIGHT+1.0);
         let edge=GAP.min(width/8.0).min((height-STATUS_HEIGHT)/8.0);
-        let occupied=|open| if open {crate::side_width(width).min(width*0.4)}
-            else if behavior==PanelBehavior::Collapse {COLLAPSED_SIDE_WIDTH.min(width*0.4)} else {0.0};
-        let left=occupied(panels.left);let right=occupied(panels.right);
-        let x=if left>0.0 {left+edge/2.0}else{edge};
-        let end=if right>0.0 {width-right-edge/2.0}else{width-edge};
+        let open_edge = crate::side_width(width).min(width*0.4) + edge/2.0;
+        let closed_edge = match behavior {
+            PanelBehavior::Collapse => COLLAPSED_SIDE_WIDTH.min(width*0.4) + edge/2.0,
+            PanelBehavior::Hide => edge,
+        };
+        let extent = |progress| closed_edge + (open_edge - closed_edge) * progress;
+        let x = extent(sides.left);
+        let end = width - extent(sides.right);
         let floor=(height-STATUS_HEIGHT-edge).max(edge+1.0);
         let keyboard_height = if keyboard_height.is_finite() { keyboard_height.max(0.0) } else { 0.0 };
         let keyboard = (keyboard_height > 0.0).then(|| {
@@ -49,10 +104,20 @@ impl Layout {
             width:(center.width-2.0*rim).max(1.0),height:(center.height-header_height-rim).max(1.0)};
         let header=Rect{x:workspace.x,y:center.y+rim,width:workspace.width,
             height:(workspace.y-center.y-2.0*rim).max(1.0)};
-        let side=|start: f32,end: f32|Rect{x:start,y:edge,width:(end-start).max(1.0),height:(floor-edge).max(1.0)};
+        let open_width = (open_edge - 2.0 * edge).max(1.0);
+        let closed_width = if behavior == PanelBehavior::Collapse { (closed_edge - 2.0 * edge).max(1.0) } else { 0.0 };
+        let side = |progress, right| {
+            let size = closed_width + (open_width - closed_width) * progress;
+            (size > 0.0).then(|| Rect {
+                x: if right { width-edge-size } else { edge },
+                y: edge,
+                width: size,
+                height: (floor-edge).max(1.0),
+            })
+        };
         Self {center,workspace,header,bottom,keyboard,
-            left:(left>0.0).then(||side(edge,center.x-edge)),
-            right:(right>0.0).then(||side(center.x+center.width+edge,width-edge))}
+            left: side(sides.left, false),
+            right: side(sides.right, true)}
     }
 }
 
@@ -62,6 +127,28 @@ mod tests {
     use crate::{Panels, PanelBehavior, Rect, STATUS_HEIGHT};
     fn right(rect: Rect) -> f32 { rect.x + rect.width }
     fn bottom(rect: Rect) -> f32 { rect.y + rect.height }
+
+    #[test]
+    fn side_panel_reveal_moves_the_workspace_edge_and_reverses_from_its_current_position() {
+        let open = Panels::default();
+        let closed = Panels { left: false, ..open };
+        let slide = PanelSlide { from: closed.into(), to: open, started_ms: 100 };
+        let sample = 146;
+        let reverse = PanelSlide { from: slide.at(sample), to: closed, started_ms: sample };
+        assert_eq!(slide.at(sample), reverse.at(sample));
+        assert_eq!(reverse.at(sample + 180), closed.into());
+        assert!(!reverse.live_at(sample + 180));
+
+        for behavior in [PanelBehavior::Collapse, PanelBehavior::Hide] {
+            let before = Layout::new(1920.0, 1080.0, closed, behavior);
+            let during = Layout::with_sides(1920.0, 1080.0, open, behavior, 0.0, slide.at(sample));
+            let after = Layout::new(1920.0, 1080.0, open, behavior);
+            assert!(before.workspace.x < during.workspace.x && during.workspace.x < after.workspace.x);
+            assert_eq!(during.right, before.right);
+            assert_eq!(during.left.unwrap().x, after.left.unwrap().x);
+            assert!(right(during.left.unwrap()) < during.workspace.x);
+        }
+    }
     #[test]
     fn keyboard_reserves_only_the_center_and_never_overlaps_native_workspace() {
         for (width, height) in [(1920.0,1080.0),(1280.0,720.0),(640.0,480.0),(320.0,240.0)] {

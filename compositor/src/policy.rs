@@ -514,6 +514,10 @@ impl DesComp {
     /// Applies the layout to every window and gives the keyboard to the right one: the
     /// application in use on the display in use, or else the shell's terminal.
     pub fn arrange(&mut self) {
+        self.arrange_at(Instant::now());
+    }
+
+    fn arrange_at(&mut self, now: Instant) {
         let Some(primary) = self.screens.first().copied() else {
             return;
         };
@@ -544,10 +548,12 @@ impl DesComp {
         let keyboard = self.dialog_in_front(focus_app).or(focus_app);
         // Nothing moves behind the lock or while the display stands still for a
         // screenshot: whatever was on its way arrives at once.
-        let now = Instant::now();
         let animate = crate::motion::allowed(self.motions.enabled, self.locked, self.picking);
         if !animate {
             self.motions.settle();
+            if self.panel_slide.take().is_some() {
+                self.tell(Event::panel_slide(None));
+            }
         }
 
         if let Some(shell) = self.shell.clone() {
@@ -1313,8 +1319,24 @@ impl DesComp {
 
     /// Opens or collapses one of the frame's panels.
     pub fn toggle_panel(&mut self, panel: Panel) {
-        self.panels.toggle(panel);
-        self.arrange();
+        self.set_panel(panel, !self.panels.is_open(panel));
+    }
+
+    fn set_panel(&mut self, panel: Panel, open: bool) {
+        if self.panels.is_open(panel) == open {
+            return;
+        }
+        let previous = self.panels;
+        self.panels.set_open(panel, open);
+        let now = Instant::now();
+        if panel != Panel::Bottom && crate::motion::allowed(self.motions.enabled, self.locked, self.picking) {
+            let started_ms = des_common::frame::monotonic_ms();
+            let from = self.panel_slide.map_or(previous.into(), |slide| slide.at(started_ms));
+            let slide = des_common::frame::PanelSlide { from, to: self.panels, started_ms };
+            self.panel_slide = Some(slide);
+            self.tell(Event::panel_slide(Some(slide)));
+        }
+        self.arrange_at(now);
     }
 
     /// Uncovers the primary terminal for shell UI requests.
@@ -1785,14 +1807,16 @@ impl DesComp {
         }
     }
 
-    /// A press (click or tap; touch arrives as the pointer) outside the status island
-    /// The primary shell handles its own presses, including other activity chips
-    /// in the strip. Tell it about presses routed elsewhere.
-    pub(crate) fn dismiss_island_on_press(&mut self, pos: Point<f64, Logical>, target: Option<&WlSurface>) {
-        if self.island_area().is_some_and(|area| !area.to_f64().contains(pos))
-            && !self.shell.as_ref().zip(target).is_some_and(|(shell, surface)| is_toplevel(shell, surface))
-        {
+    /// The primary shell gets its own presses. Tell it about presses routed elsewhere.
+    pub(crate) fn report_outside_press(&mut self, pos: Point<f64, Logical>, target: Option<&WlSurface>) {
+        if self.shell.as_ref().zip(target).is_some_and(|(shell, surface)| is_toplevel(shell, surface)) {
+            return;
+        }
+        if self.island_area().is_some_and(|area| !area.to_f64().contains(pos)) {
             self.tell(Event::ISLAND_AWAY.into());
+        }
+        if self.overlay_area().is_some_and(|area| !area.to_f64().contains(pos)) {
+            self.tell(Event::OVERLAY_AWAY.into());
         }
     }
 
@@ -1960,12 +1984,7 @@ impl DesComp {
                 Command::Split => self.toggle_split(),
                 Command::Fullscreen => self.toggle_fullscreen(),
                 Command::TogglePanel(panel) => self.toggle_panel(panel),
-                Command::SetPanel(panel, open) => {
-                    if self.panels.is_open(panel) != open {
-                        self.panels.set_open(panel, open);
-                        self.arrange();
-                    }
-                }
+                Command::SetPanel(panel, open) => self.set_panel(panel, open),
                 Command::ApplyDisplays(choices) => self.apply_displays(choices),
                 Command::KeepDisplays => self.keep_displays(),
                 Command::RevertDisplays => self.revert_displays(),

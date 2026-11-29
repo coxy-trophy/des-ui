@@ -1198,6 +1198,17 @@ fn frame_region<R>(ui: &mut Ui, rect: Rect, margin: egui::Vec2, layout: Layout, 
     region_surface(ui, rect, margin, layout, des_common::frame::RADIUS, add)
 }
 
+/// The panel surface follows its reveal. Its controls keep their full-size layout.
+fn side_region<R>(ui: &mut Ui, rect: Rect, visible: Rect, margin: egui::Vec2, reveal: f32, open: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    material::paint(ui.ctx(), ui.painter(), visible, des_common::frame::RADIUS, material::Role::Panel);
+    let builder = UiBuilder::new().max_rect(rect.shrink2(margin)).layout(Layout::top_down(Align::Min));
+    let opacity = ((reveal - 0.6) / 0.4).clamp(0.0, 1.0);
+    let mut child = ui.new_child(if open && opacity > 0.0 { builder } else { builder.disabled() });
+    child.set_clip_rect(visible.intersect(ui.clip_rect()));
+    child.set_opacity(opacity);
+    add(&mut child)
+}
+
 fn region_surface<R>(ui: &mut Ui, rect: Rect, margin: egui::Vec2, layout: Layout, radius: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     material::paint(ui.ctx(), ui.painter(), rect, radius, material::Role::Panel);
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(margin)).layout(layout));

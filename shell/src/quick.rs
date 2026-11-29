@@ -23,6 +23,8 @@ const PADDING: f32 = 18.0;
 const MARGIN: f32 = 12.0;
 /// How long a level just set is shown before the system's reading takes over again.
 const HOLD: Duration = Duration::from_millis(1500);
+const RISE: Duration = Duration::from_millis(140);
+const RISE_DISTANCE: f32 = 8.0;
 
 /// What the quick settings ask the shell to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,7 +65,13 @@ pub struct Quick {
     brightness: Option<(u8, Instant)>,
     content_height: Option<f32>,
     drawn_area: Option<Rect>,
+    rise: Option<Rise>,
     view: View,
+}
+
+enum Rise {
+    Pending,
+    Running(Instant),
 }
 
 /// Where the panel goes: at the right of the screen, its foot just above the status strip.
@@ -96,17 +104,35 @@ impl Quick {
 
     pub fn toggle(&mut self) {
         self.open = !self.open;
+        self.rise = None;
+    }
+
+    pub fn toggle_from_strip(&mut self, animate: bool) {
+        self.toggle();
+        self.rise = (self.open && animate).then_some(Rise::Pending);
     }
 
     /// Draws the panel when open. A click outside it, other than on the status strip
     /// (whose button toggles it), or Escape closes it.
-    pub fn show(&mut self, ctx: &egui::Context, theme: &Theme, screen: Rect, status_top: f32, readings: &Readings) -> Vec<Action> {
+    pub fn show(&mut self, ctx: &egui::Context, theme: &Theme, screen: Rect, status_top: f32, readings: &Readings, animate: bool) -> Vec<Action> {
         let mut actions = Vec::new();
+        self.drawn_area = None;
         if !self.open {
+            self.rise = None;
             return actions;
         }
-        let rect = self.area(screen, status_top);
-        self.drawn_area = Some(rect);
+        let elapsed = animate.then_some(self.rise.as_ref()).flatten().map(|rise| match rise {
+            Rise::Pending => Duration::ZERO,
+            Rise::Running(start) => start.elapsed(),
+        });
+        let mut rect = self.area(screen, status_top);
+        if let Some(elapsed) = elapsed.filter(|elapsed| *elapsed < RISE) {
+            let progress = des_common::frame::ease_out(elapsed.as_secs_f32() / RISE.as_secs_f32());
+            rect = rect.translate(vec2(0.0, RISE_DISTANCE * (1.0 - progress)));
+            ctx.request_repaint();
+        } else {
+            self.rise = None;
+        }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             self.open = false;
             return actions;
@@ -122,12 +148,19 @@ impl Quick {
         let mut measured = None;
         egui::Area::new(egui::Id::new("quick-settings"))
             .order(Order::Foreground)
+            .fade_in(false)
             .fixed_pos(rect.min)
             .show(ctx, |ui| {
                 ui.set_min_size(rect.size());
                 ui.set_max_size(rect.size());
-                crate::material::paint(ui.ctx(), ui.painter(), rect, ui::SURFACE_RADIUS, crate::material::Role::Floating);
-                ui.painter().rect_stroke(rect, ui::SURFACE_RADIUS, Stroke::new(1.0_f32, ui::LINE_STRONG), StrokeKind::Inside);
+                if !ui.is_sizing_pass() {
+                    self.drawn_area = Some(rect);
+                    if matches!(self.rise, Some(Rise::Pending)) {
+                        self.rise = Some(Rise::Running(Instant::now()));
+                    }
+                    crate::material::paint(ui.ctx(), ui.painter(), rect, ui::SURFACE_RADIUS, crate::material::Role::Floating);
+                    ui.painter().rect_stroke(rect, ui::SURFACE_RADIUS, Stroke::new(1.0_f32, ui::LINE_STRONG), StrokeKind::Inside);
+                }
                 let inner = rect.shrink(PADDING);
                 let mut content = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
                 let scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(inner.height()).show(&mut content, |ui| {
@@ -613,15 +646,27 @@ mod tests {
         let mut quick = Quick { open: true, ..Default::default() };
         let readings = Readings { volume: Some(40), brightness: Some(100), ..Default::default() };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
-        let initial = quick.area(screen, 772.0);
         frame(&mut quick, &ctx, Vec::new(), &readings);
-        assert_eq!(quick.drawn_area(), Some(initial));
+        assert_eq!(quick.drawn_area(), None);
         let next = quick.area(screen, 772.0);
         frame(&mut quick, &ctx, Vec::new(), &readings);
         assert_eq!(quick.drawn_area(), Some(next));
         assert!(quick.content_height.is_some());
         quick.open = false;
         assert_eq!(quick.drawn_area(), None);
+    }
+
+    #[test]
+    fn the_strip_starts_the_rise_and_other_open_paths_settle_it() {
+        let mut quick = Quick::default();
+        quick.toggle_from_strip(true);
+        assert!(quick.open && matches!(quick.rise, Some(Rise::Pending)));
+        quick.toggle();
+        quick.toggle();
+        assert!(quick.open && quick.rise.is_none());
+        quick.toggle();
+        quick.toggle_from_strip(false);
+        assert!(quick.open && quick.rise.is_none());
     }
 
     #[test]
@@ -641,7 +686,7 @@ mod tests {
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 800.0));
         let mut actions = Vec::new();
         let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-        let _ = ctx.run(input, |ctx| actions = quick.show(ctx, &Theme::load("signal"), screen, 772.0, readings));
+        let _ = ctx.run(input, |ctx| actions = quick.show(ctx, &Theme::load("signal"), screen, 772.0, readings, false));
         actions
     }
 
@@ -722,7 +767,7 @@ mod tests {
             let mut output = None;
             for _ in 0..3 {
                 output = Some(ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
-                    quick.show(ctx, &Theme::load("signal"), screen, 1052.0, &readings);
+                    quick.show(ctx, &Theme::load("signal"), screen, 1052.0, &readings, false);
                 }));
             }
             let panel = quick.drawn_area().unwrap();
@@ -745,7 +790,7 @@ mod tests {
         let render = |quick: &mut Quick, events| {
             let mut actions = Vec::new();
             let output = ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
-                actions = quick.show(ctx, &Theme::load("signal"), screen, 872.0, &readings);
+                actions = quick.show(ctx, &Theme::load("signal"), screen, 872.0, &readings, false);
             });
             (output, actions)
         };
@@ -779,7 +824,7 @@ mod tests {
         let render = |quick: &mut Quick, events| {
             let mut actions = Vec::new();
             let output = ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
-                actions = quick.show(ctx, &Theme::load("signal"), screen, 872.0, &readings);
+                actions = quick.show(ctx, &Theme::load("signal"), screen, 872.0, &readings, false);
             });
             (output, actions)
         };

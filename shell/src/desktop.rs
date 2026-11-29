@@ -31,6 +31,7 @@ pub struct Desktop {
     security: Arc<Mutex<Option<(u64, bool)>>>,
     rx: Receiver<Message>,
     pub state: DesktopState,
+    pub panel_slide: Option<des_common::frame::PanelSlide>,
     /// Set when the compositor's launcher shortcut was pressed; cleared by the reader.
     pub launcher_requested: bool,
     pub primary_terminal_requested: bool,
@@ -45,6 +46,7 @@ pub struct Desktop {
     pub companion_blur_requested: bool,
     /// A click landed outside the status island, somewhere the shell cannot see.
     pub island_away: bool,
+    pub overlay_away: bool,
     /// Pending fixed companion controls, drained by the runtime each frame.
     pub companion_controls: Vec<des_common::ipc::CompanionAction>,
     pub browser_results: Vec<(u64, bool)>,
@@ -117,6 +119,7 @@ impl Desktop {
             companion_voice_requested: false,
             companion_blur_requested: false,
             island_away: false,
+            overlay_away: false,
             companion_controls: Vec::new(),
             browser_results: Vec::new(),
             shortcut_result: None,
@@ -140,6 +143,7 @@ impl Desktop {
             heard: false,
             security_confirmed: None,
             security_generation: 0,
+            panel_slide: None,
         }
     }
 
@@ -153,6 +157,8 @@ impl Desktop {
                     self.heard = false;
                     self.shortcut_result = None;
                     self.overview = None;
+                    self.panel_slide = None;
+                    self.overlay_away = false;
                     self.window_shelf = false;
                     self.idle_lock_requested = false;
                     self.saver_active = false;
@@ -169,6 +175,7 @@ impl Desktop {
                 Event::State(state) => {
                     self.state = state;
                 }
+                Event::PanelSlide(slide) => self.panel_slide = slide,
                 Event::Launcher => self.launcher_requested = true,
                 Event::PrimaryTerminal => self.primary_terminal_requested = true,
                 Event::Dock => self.dock_requested = true,
@@ -180,6 +187,7 @@ impl Desktop {
                 Event::VoiceCompanion => self.companion_voice_requested = true,
                 Event::CompanionBlur => self.companion_blur_requested = true,
                 Event::IslandAway => self.island_away = true,
+                Event::OverlayAway => self.overlay_away = true,
                 Event::CompanionPointer { .. } => {},
                 Event::CompanionShortcutResult { ticket, accepted } => self.shortcut_result = Some((ticket, accepted)),
                 Event::CompanionBrowserResult { ticket, accepted } => {

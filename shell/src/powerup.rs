@@ -15,7 +15,6 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use des_common::Panels;
 use eframe::egui::{self, Id, Painter, Rect, Stroke, Ui};
 
 /// The whole sequence, from when it starts.
@@ -58,8 +57,7 @@ impl Part {
 
 /// Cubic out, as the compositor's motion and the dock use.
 pub fn ease(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+    des_common::frame::ease_out(t)
 }
 
 /// How far on a part is, eased, `since` the sequence started.
@@ -252,13 +250,10 @@ pub fn swept_span(center: f32, from: f32, to: f32, progress: f32) -> Option<(f32
 }
 
 /// Rounded panel outlines use the existing startup progress without bridging gaps.
-#[allow(clippy::too_many_arguments)]
-pub fn frame_lines(painter: &Painter, screen: Rect, _workspace: Rect, status_top: f32, keyboard_height: f32, open: Panels, collapse: bool, line: Stroke, stage: &Stage) {
-    let layout=des_common::frame::Layout::with_keyboard(screen.width(),status_top-screen.top()+des_common::STATUS_HEIGHT,open,
-        if collapse {des_common::PanelBehavior::Collapse}else{des_common::PanelBehavior::Hide}, keyboard_height);
+pub fn frame_lines(painter: &Painter, origin: egui::Pos2, layout: des_common::frame::Layout, line: Stroke, stage: &Stage) {
     let progress=stage.progress(Part::Lines);
     for rect in [Some(layout.center),layout.left,layout.right,layout.bottom,layout.keyboard].into_iter().flatten() {
-        let rect=Rect::from_min_size(screen.min+egui::vec2(rect.x,rect.y),egui::vec2(rect.width,rect.height));
+        let rect=Rect::from_min_size(origin+egui::vec2(rect.x,rect.y),egui::vec2(rect.width,rect.height));
         if let Some((from,to))=swept_span(rect.center().x,rect.left(),rect.right(),progress) {
             let clip=Rect::from_min_max(egui::pos2(from,rect.top()),egui::pos2(to,rect.bottom())).intersect(painter.clip_rect());
             painter.with_clip_rect(clip).rect_stroke(rect,des_common::frame::RADIUS,line,egui::StrokeKind::Inside);

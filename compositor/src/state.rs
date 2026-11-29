@@ -191,6 +191,7 @@ pub struct DesComp {
     pub touch_pointer: Option<i32>,
     /// Which of the frame's panels are open.
     pub panels: Panels,
+    pub panel_slide: Option<des_common::frame::PanelSlide>,
     /// The display in use: its application has the keyboard, and shortcuts act on it.
     pub focus_screen: usize,
     /// What the client under the pointer wants the pointer to look like.
@@ -390,6 +391,7 @@ impl DesComp {
             resize_hover: None,
             touch_pointer: None,
             panels: Panels::default(),
+            panel_slide: None,
             focus_screen: 0,
             cursor_status: CursorImageStatus::default_named(),
             cursors: crate::handlers::cursor_shape::Cursors::new(),

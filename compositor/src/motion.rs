@@ -21,7 +21,7 @@ use smithay::{
 };
 
 /// How long a window takes to reach a new place or size.
-pub const GEOMETRY: Duration = Duration::from_millis(180);
+pub const GEOMETRY: Duration = des_common::frame::MOVE_TIME;
 /// How long a workspace takes to slide in or out.
 pub const SLIDE: Duration = Duration::from_millis(220);
 /// How much smaller a window is when it materialises, and how much smaller one that
@@ -31,8 +31,7 @@ const FADE_TO: f64 = 0.98;
 
 /// Cubic ease-out: fast to start, settling gently.
 pub fn ease(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+    des_common::frame::ease_out(t)
 }
 
 /// When something started and how long it takes.
