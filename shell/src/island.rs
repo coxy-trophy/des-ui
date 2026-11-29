@@ -3,10 +3,9 @@
 //!
 //! At rest it is what the centre always was: who has the keyboard and how many
 //! applications are open. Something live widens it (music, a recording), a
-//! notification or a volume change grows it for a moment. Resting the pointer on
-//! it (or pressing and holding, by touch) opens it upward into a card; a click
-//! opens what it shows: the music player, the app a notification came from
-//! (`click`). It never takes the keyboard (the compositor lifts it above
+//! notification or a volume change grows it for a moment. Hover previews a card.
+//! A click or hold keeps it open, and its own buttons perform actions.
+//! It never takes the keyboard (the compositor lifts it above
 //! the applications with `Command::Island`, which leaves focus alone), and it never
 //! grows over the left or right island.
 //!
@@ -24,9 +23,9 @@ pub const REST_HEIGHT: f32 = crate::panels::ISLAND_HEIGHT;
 /// How long a notification shows in the island before it settles into the count.
 pub const ARRIVING_FOR: Duration = Duration::from_secs(4);
 const CARD_WIDTH: f32 = 400.0;
-const MUSIC_CARD: Vec2 = vec2(CARD_WIDTH, 156.0);
-const NOTE_CARD: Vec2 = vec2(CARD_WIDTH, 164.0);
-const RECORDING_CARD: Vec2 = vec2(320.0, 116.0);
+const MUSIC_CARD: Vec2 = vec2(CARD_WIDTH, 156.0 + REST_HEIGHT);
+const NOTE_CARD: Vec2 = vec2(CARD_WIDTH, 164.0 + REST_HEIGHT);
+const RECORDING_CARD: Vec2 = vec2(320.0, 116.0 + REST_HEIGHT);
 const CHIP_GAP: f32 = 8.0;
 const RECORDING_CHIP_WIDTH: f32 = 116.0;
 const ALERT_HINT_FOR: Duration = Duration::from_secs(2);
@@ -44,8 +43,6 @@ const STIFFNESS: f32 = 16.0;
 /// Damping while growing: under 1, so it overshoots a little (about 2% at 60 fps) and
 /// comes back, the way Apple's island opens. Shrinking is critically damped (1).
 const GROW_DAMPING: f32 = 0.7;
-/// An open island left alone this long (the pointer not on it) closes by itself.
-pub const COLLAPSE_AFTER: Duration = Duration::from_secs(5);
 /// Music paused this long leaves the island, as an activity that has ended.
 pub const PAUSED_FOR: Duration = Duration::from_secs(60);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x5D, 0x5D);
@@ -242,11 +239,6 @@ pub fn music_shows(playing: bool, paused_for: Option<Duration>) -> bool {
     playing || paused_for.is_none_or(|paused| paused < PAUSED_FOR)
 }
 
-/// Whether an open island left alone for `idle` closes.
-pub fn collapse_due(idle: Duration) -> bool {
-    idle >= COLLAPSE_AFTER
-}
-
 /// The outline's colour: the colour of what the island shows, faint, or the
 /// usual line when it shows nothing of its own.
 pub fn outline(mode: Mode, accent: Color32) -> Color32 {
@@ -363,28 +355,6 @@ pub enum NoteDeed {
     Open,
 }
 
-/// What a click on the island does.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Click {
-    Nothing,
-    Open,
-    Close,
-    Do(Deed),
-}
-
-/// A click opens what the island shows: the music player, the app a notification
-/// came from. A recording has no app: a click opens its card, and only the card's
-/// button stops it, so a stray click never ends one.
-pub fn click(mode: Mode, note: Option<u32>) -> Click {
-    match mode {
-        Mode::Music | Mode::MusicOpen => Click::Do(Deed::OpenMusic),
-        Mode::Arriving | Mode::Waiting | Mode::NoteOpen => note.map_or(Click::Do(Deed::OpenNotes), |id| Click::Do(Deed::Note(id, NoteDeed::Open))),
-        Mode::Recording => Click::Open,
-        Mode::RecordingOpen => Click::Close,
-        Mode::Resting | Mode::Level | Mode::Blip | Mode::Task => Click::Nothing,
-    }
-}
-
 #[derive(Default)]
 pub struct Island {
     open: Option<Card>,
@@ -393,14 +363,12 @@ pub struct Island {
     mode: Option<Mode>,
     /// When the song showing was paused, while it is.
     paused_since: Option<Instant>,
-    /// While open: when the pointer was last on it (or when it opened).
-    touched: Option<Instant>,
     /// Opened by the pointer resting on it: it closes soon after the pointer leaves.
     by_hover: bool,
     /// Since when the pointer rests on it (closed) or has been off it (opened by hover).
     hover_since: Option<(Card, Instant)>,
     away_since: Option<Instant>,
-    /// After a click, the pointer still on it does not open it, until it leaves.
+    /// A dismissed card cannot preview again until the pointer leaves.
     hover_blocked: bool,
     /// A held press opened it: the click its release makes is not a click.
     held: bool,
@@ -409,8 +377,9 @@ pub struct Island {
 impl Island {
     /// Shuts the card, if it is open.
     pub fn close(&mut self) {
-        self.open = None;
-        self.touched = None;
+        if self.open.take().is_some() {
+            self.hover_blocked = true;
+        }
         self.by_hover = false;
         self.away_since = None;
         self.hover_since = None;
@@ -426,7 +395,6 @@ impl Island {
     fn open_now(&mut self, card: Card, by_hover: bool) {
         self.open = Some(card);
         self.by_hover = by_hover;
-        self.touched = None;
         self.away_since = None;
     }
 
@@ -473,7 +441,9 @@ impl Island {
             mode(facts, self.open)
         };
         let note = feed.note(mode);
-        let card = Card::for_mode(mode, note);
+        let card = self.open.or_else(|| Card::for_mode(mode, note));
+        let expanded = self.open.is_some();
+        let preview = self.by_hover;
         let secondary = secondary(facts, mode, room.width());
         let reserve = secondary.map_or(0.0, |(_, width)| width + CHIP_GAP);
         let hand_width = REST_HEIGHT + CHIP_GAP;
@@ -527,7 +497,10 @@ impl Island {
                 ui.set_clip_rect(rect.expand(24.0));
                 let identity = (mode, note.map(notify::Notice::key), note.is_some() && feed.private);
                 ui.allocate_space(rect.size());
-                let response = ui.interact(rect, ui.id().with(identity), Sense::click());
+                let footer = Rect::from_min_max(pos2(rect.left(), (rect.bottom() - REST_HEIGHT).max(rect.top())), rect.max);
+                let sense = if card.is_some() { Sense::click() } else { Sense::hover() };
+                let toggle = if expanded && !preview { footer } else { rect };
+                let response = ui.interact(toggle, ui.id().with(identity), sense);
                 let radius = radius_of(rect.size());
                 let line = match (&mode, &feed.blip) {
                     (Mode::Blip, Some(blip)) => blip_colour(blip, theme.main).gamma_multiply(0.55),
@@ -541,7 +514,17 @@ impl Island {
                 // Music that is not updating shows dimmed.
                 let dim = matches!(mode, Mode::Music | Mode::MusicOpen) && feed.song.as_ref().is_some_and(|song| song.stale);
                 inner.set_opacity(settled * if dim { 0.55 } else { 1.0 });
-                let done = draw(&mut inner, theme, mode, rect, feed);
+                // Treat the bottom strip as the card toggle in every state. In
+                // particular, a control must never appear under the compact click.
+                let content = if expanded {
+                    Rect::from_min_max(rect.min, pos2(rect.right(), footer.top()))
+                } else {
+                    rect
+                };
+                let done = draw(&mut inner, theme, mode, content, feed, !preview && settled > 0.0);
+                if expanded {
+                    inner.painter().text(footer.center(), Align2::CENTER_CENTER, if preview { "Click to keep open" } else { "Close" }, ui::display(12.0), ui::SECONDARY);
+                }
                 if self.open.is_some() && let Some((label, urgent)) = feed.interruption(self.selected_notice(), ctx) {
                     let at = pos2(rect.left() + 8.0, rect.bottom() - REST_HEIGHT / 2.0);
                     let response = ui.interact(Rect::from_center_size(at, Vec2::splat(12.0)), ui.id().with("interruption"), Sense::hover());
@@ -562,22 +545,15 @@ impl Island {
                 }
                 if done != Deed::Nothing {
                     deed = done;
-                } else if response.clicked() {
-                    if std::mem::take(&mut self.held) {
-                        // The release of the press that opened it.
-                    } else {
-                        self.hover_blocked = true;
-                        match click(mode, note.map(|notice| notice.id)) {
-                            Click::Nothing => {}
-                            Click::Open => {
-                                if let Some(card) = card {
-                                    self.open_now(card, false);
-                                    ctx.request_repaint();
-                                }
-                            }
-                            Click::Close => self.close(),
-                            Click::Do(done) => deed = done,
+                } else if response.clicked() && let Some(card) = card {
+                    // Ignore the release of the press that opened the card.
+                    if !std::mem::take(&mut self.held) {
+                        if expanded && !preview {
+                            self.close();
+                        } else {
+                            self.open_now(card, false);
                         }
+                        ctx.request_repaint();
                     }
                 } else if !ui.input(|input| input.pointer.any_down()) {
                     // A long hold makes no click on release: nothing left to swallow.
@@ -586,7 +562,16 @@ impl Island {
                 if deed == Deed::Nothing && response.hovered() && let Some(notice) = note {
                     deed = Deed::Holding(notice.id);
                 }
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label(mode, feed)));
+                response.widget_info(|| {
+                    let summary = label(mode, feed);
+                    let (kind, words) = match (card, expanded, preview) {
+                        (None, _, _) => (egui::WidgetType::Label, summary),
+                        (Some(_), true, true) => (egui::WidgetType::Button, format!("Keep open. {summary}")),
+                        (Some(_), true, false) => (egui::WidgetType::Button, format!("Close. {summary}")),
+                        (Some(_), false, _) => (egui::WidgetType::Button, format!("Show details. {summary}")),
+                    };
+                    egui::WidgetInfo::labeled(kind, true, words)
+                });
             });
         if let Some((activity, chip)) = chip
             && draw_chip(ctx, theme, activity, chip, feed.recording)
@@ -635,21 +620,6 @@ impl Island {
                     ctx.request_repaint_after(LEAVE_CLOSE - (now - away));
                 }
             }
-        }
-        // Left alone, it closes by itself; the pointer on it keeps it open.
-        if self.open.is_some() {
-            let touched = *self.touched.get_or_insert(now);
-            if on_it {
-                self.touched = Some(now);
-                ctx.request_repaint_after(COLLAPSE_AFTER);
-            } else if collapse_due(now - touched) {
-                self.close();
-                ctx.request_repaint();
-            } else {
-                ctx.request_repaint_after(COLLAPSE_AFTER - (now - touched));
-            }
-        } else {
-            self.touched = None;
         }
         // Away from it, or Escape, shuts the card. A click in an application never
         // reaches the shell: the compositor sends `island-away` for that (close()).
@@ -787,12 +757,11 @@ fn initials(source: &str) -> String {
 fn label(mode: Mode, feed: &Feed) -> String {
     match mode {
         Mode::Resting => format!("{} has the keyboard", feed.holder.to_lowercase()),
-        Mode::Waiting if feed.waiting == 1 => "1 notification waiting. Open it".to_string(),
-        Mode::Waiting => format!("{} notifications waiting. Open them", feed.waiting),
-        Mode::Music | Mode::MusicOpen => feed.song.as_ref().map_or_else(String::new, |song| format!("{}, {}. Open the player", song.title, song.artists)),
+        Mode::Waiting if feed.waiting == 1 => "1 notification waiting".to_string(),
+        Mode::Waiting => format!("{} notifications waiting", feed.waiting),
+        Mode::Music | Mode::MusicOpen => feed.song.as_ref().map_or_else(String::new, |song| format!("{}, {}", song.title, song.artists)),
         Mode::Arriving | Mode::NoteOpen => feed.note(mode).map_or_else(String::new, |notice| NoticeText::new(notice, feed.private).label()),
-        Mode::Recording => "Recording the screen. Open".into(),
-        Mode::RecordingOpen => "Recording the screen".into(),
+        Mode::Recording | Mode::RecordingOpen => "Recording the screen".into(),
         Mode::Level => "Level".into(),
         Mode::Blip => feed.blip.as_ref().map_or_else(String::new, |blip| format!("{}: {}", blip.title, blip.detail)),
         Mode::Task => feed.task.as_ref().map_or_else(String::new, |task| format!("{}: {}", task.title, task.detail)),
@@ -909,7 +878,7 @@ fn clock(ms: u32) -> String {
 }
 
 /// The content of each mode inside `rect`.
-fn draw(ui: &mut Ui, theme: &Theme, mode: Mode, rect: Rect, feed: &Feed) -> Deed {
+fn draw(ui: &mut Ui, theme: &Theme, mode: Mode, rect: Rect, feed: &Feed, controls: bool) -> Deed {
     let accent = theme.main;
     let middle = rect.center().y;
     let mut deed = Deed::Nothing;
@@ -990,6 +959,7 @@ fn draw(ui: &mut Ui, theme: &Theme, mode: Mode, rect: Rect, feed: &Feed) -> Deed
                 let galley = ui::galley(ui, &rest, ui::mono(11.0), ui::SECONDARY, 0.0);
                 ui.painter().galley(pos2(right - galley.size().x, bar.bottom() + 10.0 - galley.size().y / 2.0), galley, ui::SECONDARY);
             }
+            if !controls { return deed; }
             let row = rect.bottom() - 30.0;
             let centre = (left + right) / 2.0;
             let (toggle, r) = round_button(ui, pos2(centre, row), 38.0, accent, if song.playing { "Pause" } else { "Play" });
@@ -1049,13 +1019,14 @@ fn draw(ui: &mut Ui, theme: &Theme, mode: Mode, rect: Rect, feed: &Feed) -> Deed
                 ui.painter().galley(pos2(rect.right() - 18.0 - galley.size().x, rect.top() + 25.0 - galley.size().y / 2.0), galley, ui::SECONDARY);
             }
             let (body, colour) = text.body.map_or_else(
-                || ("Hidden in the island. Open to read it.".into(), ui::SECONDARY),
+                || ("Hidden in the island. Open Notifications to read it.".into(), ui::SECONDARY),
                 |body| (notify::plain(body), ui::TEXT),
             );
             let body = ui.painter().layout(body, ui::display(13.0), colour, (rect.width() - 36.0).max(0.0));
             let clip = Rect::from_min_max(pos2(rect.left() + 18.0, rect.top() + 58.0), pos2(rect.right() - 18.0, rect.bottom() - 48.0));
             ui.painter().with_clip_rect(clip).galley(clip.min, body, colour);
-            // Its own actions, then what is always possible.
+            if !controls { return deed; }
+            // Its own actions, then an explicit route out of the card.
             let mut actions: Vec<(String, String)> = if feed.private {
                 Vec::new()
             } else {
@@ -1063,7 +1034,11 @@ fn draw(ui: &mut Ui, theme: &Theme, mode: Mode, rect: Rect, feed: &Feed) -> Deed
             };
             let has_reply = actions.iter().any(|(key, _)| key == "inline-reply");
             if !has_reply && actions.len() < 2 { actions.push(("@read".into(), "Mark read".into())); }
-            actions.push(("@open".into(), "Open".into()));
+            if feed.private {
+                actions.push(("@notifications".into(), "Notifications".into()));
+            } else {
+                actions.push(("@open".into(), "Open app".into()));
+            }
             let row = Rect::from_min_max(pos2(rect.left() + 18.0, rect.bottom() - 44.0), pos2(rect.right() - 18.0, rect.bottom() - 12.0));
             let each = (row.width() - 8.0 * (actions.len() as f32 - 1.0)) / actions.len() as f32;
             for (i, (key, words)) in actions.iter().enumerate() {
@@ -1080,7 +1055,8 @@ fn draw(ui: &mut Ui, theme: &Theme, mode: Mode, rect: Rect, feed: &Feed) -> Deed
                 if response.clicked() {
                     deed = match key.as_str() {
                         "@read" => Deed::Note(notice.id, NoteDeed::Read),
-                        "@open" => Deed::OpenNotes,
+                        "@open" => Deed::Note(notice.id, NoteDeed::Open),
+                        "@notifications" => Deed::OpenNotes,
                         "inline-reply" => Deed::Note(notice.id, NoteDeed::Reply),
                         key => Deed::Note(notice.id, NoteDeed::Act(key.to_string())),
                     };
@@ -1107,6 +1083,7 @@ fn draw(ui: &mut Ui, theme: &Theme, mode: Mode, rect: Rect, feed: &Feed) -> Deed
             let time = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
             let galley = ui::galley(ui, &time, ui::mono(13.0), ui::SECONDARY, 0.0);
             ui.painter().galley(pos2(rect.right() - 20.0 - galley.size().x, dot.y - galley.size().y / 2.0), galley, ui::SECONDARY);
+            if !controls { return deed; }
             let inset = (rect.width() / 8.0).min(18.0);
             let button = Rect::from_min_max(pos2(rect.left() + inset, rect.bottom() - 50.0), pos2(rect.right() - inset, rect.bottom() - 16.0));
             let response = ui.interact(button, ui.id().with("island-stop-recording"), Sense::click());
@@ -1250,7 +1227,7 @@ mod tests {
         assert_eq!(mode(download, None), Mode::Task);
         assert_eq!(mode(Facts { recording: true, ..download }, None), Mode::Recording);
         assert_eq!(mode(Facts { music: true, ..download }, None), Mode::Music);
-        assert_eq!(click(Mode::Blip, None), Click::Nothing);
+        assert!(Card::for_mode(Mode::Blip, None).is_none());
         assert!(Card::for_mode(Mode::Task, None).is_none());
     }
 
@@ -1374,7 +1351,7 @@ mod tests {
             assert_eq!(island.open, Some(Card::Recording));
 
             let (recording, _, _) = frame(&mut island, &ctx, &feed, width, vec![]);
-            let stop = pos2(recording.center().x, recording.bottom() - 33.0);
+            let stop = pos2(recording.center().x, recording.bottom() - REST_HEIGHT - 33.0);
             frame(&mut island, &ctx, &feed, width, vec![egui::Event::PointerMoved(stop)]);
             let (_, deed, _) = frame(&mut island, &ctx, &feed, width, vec![pointer_button(stop, true)]);
             assert_eq!(deed, Deed::Nothing);
@@ -1493,36 +1470,80 @@ mod tests {
     }
 
     #[test]
-    fn a_click_opens_what_the_island_shows() {
-        assert_eq!(click(Mode::Music, None), Click::Do(Deed::OpenMusic));
-        assert_eq!(click(Mode::MusicOpen, None), Click::Do(Deed::OpenMusic));
-        assert_eq!(click(Mode::Arriving, Some(7)), Click::Do(Deed::Note(7, NoteDeed::Open)));
-        assert_eq!(click(Mode::Waiting, None), Click::Do(Deed::OpenNotes));
-        assert_eq!(click(Mode::Resting, None), Click::Nothing);
+    fn clicking_the_compact_spot_toggles_each_activity_without_performing_an_action() {
+        let notice = notify::Notice::sample("Mail", "Test notice", "Contents");
+        for card in [Card::Music, Card::Notice(notice.key()), Card::Recording] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx, None, None);
+            let mut island = Island::default();
+            let mut feed = example_feed();
+            match card {
+                Card::Music => feed.song = Some(example_song()),
+                Card::Notice(_) => {
+                    feed.waiting = 1;
+                    feed.newest = Some(notice.clone());
+                    feed.selected_notice = Some(notice.clone());
+                }
+                Card::Recording => feed.recording = Some(Duration::from_secs(3)),
+            }
+            frame(&mut island, &ctx, &feed, 600.0, vec![]);
+            let (compact, _, _) = frame(&mut island, &ctx, &feed, 600.0, vec![]);
+            let toggle = compact.center();
+            frame(&mut island, &ctx, &feed, 600.0, vec![egui::Event::PointerMoved(toggle)]);
+            for next in [Some(card), None] {
+                frame(&mut island, &ctx, &feed, 600.0, vec![pointer_button(toggle, true)]);
+                let (_, deed, _) = frame(&mut island, &ctx, &feed, 600.0, vec![pointer_button(toggle, false)]);
+                assert!(deed == Deed::Nothing || deed == Deed::Holding(notice.id), "{deed:?}");
+                assert_eq!(island.open, next);
+                assert!(!island.by_hover);
+                frame(&mut island, &ctx, &feed, 600.0, vec![]);
+            }
+        }
     }
 
     #[test]
-    fn a_stray_click_never_stops_a_recording() {
-        assert_eq!(click(Mode::Recording, None), Click::Open);
-        assert_eq!(click(Mode::RecordingOpen, None), Click::Close);
-        assert_eq!(Card::for_mode(Mode::Recording, None), Some(Card::Recording));
-        assert!(Card::for_mode(Mode::Resting, None).is_none());
-        assert!(Card::for_mode(Mode::Level, None).is_none());
-    }
-
-    #[test]
-    fn an_open_island_left_alone_closes() {
-        assert!(!collapse_due(Duration::ZERO));
-        assert!(!collapse_due(COLLAPSE_AFTER - Duration::from_millis(1)));
-        assert!(collapse_due(COLLAPSE_AFTER));
-    }
-
-    #[test]
-    fn closing_forgets_when_it_was_touched() {
-        let mut island = Island { open: Some(Card::Music), touched: Some(Instant::now()), ..Default::default() };
-        island.close();
+    fn hover_previews_click_pins_and_escape_waits_for_a_pointer_exit() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx, None, None);
+        let mut island = Island::default();
+        let mut feed = example_feed();
+        feed.recording = Some(Duration::from_secs(5));
+        frame(&mut island, &ctx, &feed, 600.0, vec![]);
+        let (compact, _, _) = frame(&mut island, &ctx, &feed, 600.0, vec![]);
+        let at = compact.center();
+        let away = pos2(20.0, 120.0);
+        let ready_to_preview = || Some((Card::Recording, Instant::now() - HOVER_OPEN));
+        island.hover_since = ready_to_preview();
+        frame(&mut island, &ctx, &feed, 600.0, vec![egui::Event::PointerMoved(at)]);
+        let (_, _, output) = frame(&mut island, &ctx, &feed, 600.0, vec![]);
+        assert!(island.by_hover);
+        assert!(painted_text(&output).any(|(text, _)| text == "Click to keep open"));
+        assert!(!painted_text(&output).any(|(text, _)| text == "Stop recording"));
+        frame(&mut island, &ctx, &feed, 600.0, vec![pointer_button(at, true)]);
+        let (_, deed, _) = frame(&mut island, &ctx, &feed, 600.0, vec![pointer_button(at, false)]);
+        assert_eq!(deed, Deed::Nothing);
+        assert_eq!(island.open, Some(Card::Recording));
+        assert!(!island.by_hover);
+        island.away_since = Some(Instant::now() - LEAVE_CLOSE);
+        frame(&mut island, &ctx, &feed, 600.0, vec![egui::Event::PointerMoved(away)]);
+        assert_eq!(island.open, Some(Card::Recording));
+        frame(&mut island, &ctx, &feed, 600.0, vec![egui::Event::PointerMoved(at)]);
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut island, &ctx, &feed, 600.0, vec![escape]);
         assert!(island.open.is_none());
-        assert!(island.touched.is_none());
+        island.hover_since = ready_to_preview();
+        frame(&mut island, &ctx, &feed, 600.0, vec![]);
+        assert!(island.open.is_none());
+        frame(&mut island, &ctx, &feed, 600.0, vec![egui::Event::PointerMoved(away)]);
+        assert!(!island.hover_blocked);
+        island.hover_since = ready_to_preview();
+        frame(&mut island, &ctx, &feed, 600.0, vec![egui::Event::PointerMoved(at)]);
+        assert!(island.by_hover);
+        island.away_since = Some(Instant::now() - LEAVE_CLOSE);
+        frame(&mut island, &ctx, &feed, 600.0, vec![egui::Event::PointerMoved(away)]);
+        assert!(island.open.is_none());
     }
 
     #[test]
