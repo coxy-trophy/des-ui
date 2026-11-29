@@ -21,7 +21,7 @@ impl App {
             palette::Action::Calculator=>{ if !self.calculator.open { self.toggle_calculator(); } },
             palette::Action::Lock=>self.lock_now(),
             palette::Action::Scratchpad=>{self.launcher.open=false;self.scratchpad.toggle();}
-            palette::Action::FindTerminal=>{self.launcher.open=false;self.send(Command::Terminal);let i=self.focus_tab();self.tabs[i].open_search();}
+            palette::Action::FindTerminal=>{self.launcher.open=false;self.send(Command::Terminal);let i=self.focus_tab();self.terminal.tabs[i].open_search();}
             palette::Action::CopyLastOutput=>{self.launcher.open=false;self.copy_last_output();}
             palette::Action::SaveSession=>self.save_session(),
             palette::Action::RestoreSession=>self.restore_session(),
@@ -105,16 +105,16 @@ impl App {
 
     pub(super) fn open_terminal_program(&mut self, argv: &[String]) -> Result<(), String> {
         self.launcher.open = false;
-        if self.tabs.len() >= MAX_TABS {
+        if self.terminal.tabs.len() >= MAX_TABS {
             return Err("Close one of your terminal tabs to make room.".into());
         }
-        let cwd = self.tabs.get(self.focus_tab()).and_then(|tab| tab.cwd())
+        let cwd = self.terminal.tabs.get(self.focus_tab()).and_then(|tab| tab.cwd())
             .unwrap_or_else(|| PathBuf::from("/"));
         let tab = TermTab::spawn_command_managed(argv, &cwd, self.ctx.clone(), self.config.scrollback,
             self.config.keep_terminal_sessions && self.live_terminal_lease.is_some(), term::SessionRole::Tab)
             .map_err(|error| error.to_string())?;
-        self.tabs.push(tab);
-        self.show_tab(self.tabs.len() - 1);
+        self.terminal.tabs.push(tab);
+        self.show_tab(self.terminal.tabs.len() - 1);
         self.send(Command::Terminal);
         Ok(())
     }
@@ -148,7 +148,7 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
         });
         let mut links = self.scratchpad.take_links();
-        for tab in &mut self.tabs { links.extend(tab.take_links()); }
+        for tab in self.terminal_tabs_mut() { links.extend(tab.take_links()); }
         for url in links {
             if self.lock.locked { continue; }
             if self.browser_openers.len() < 8 { self.browser_openers.push(apps::open_url(url, self.ctx.clone())); }
@@ -169,12 +169,12 @@ impl App {
         // A partial reconnect must not erase the layout of still-running work.
         if self.live_terminal_recovery_incomplete { return; }
         let Some(lease) = self.live_terminal_lease.as_ref() else { return; };
-        let tabs: Vec<String> = self.tabs.iter().filter_map(|tab| tab.persistent_id.clone()).collect();
-        let index = |old: usize| self.tabs.get(old).and_then(|tab| tab.persistent_id.as_ref()).and_then(|id| tabs.iter().position(|live| live == id));
-        let active = index(self.active).unwrap_or(0);
-        let side = self.side.and_then(index).filter(|side| *side != active);
-        let layout = live_terminals::Layout { tabs, active, side, side_focused: self.side_focused && side.is_some(),
-            stacked: self.stacked, scratchpad: self.scratchpad.persistent_id().map(str::to_owned) };
+        let tabs: Vec<String> = self.terminal.tabs.iter().filter_map(|tab| tab.persistent_id.clone()).collect();
+        let index = |old: usize| self.terminal.tabs.get(old).and_then(|tab| tab.persistent_id.as_ref()).and_then(|id| tabs.iter().position(|live| live == id));
+        let active = index(self.terminal.active).unwrap_or(0);
+        let side = self.terminal.side.and_then(index).filter(|side| *side != active);
+        let layout = live_terminals::Layout { tabs, active, side, side_focused: self.terminal.side_focused && side.is_some(),
+            stacked: self.terminal.stacked, scratchpad: self.scratchpad.persistent_id().map(str::to_owned) };
         if self.live_terminal_layout.as_ref() == Some(&layout) { return; }
         let result = live_terminals::save_in(lease.directory(), &layout);
         self.live_terminal_layout = Some(layout);
@@ -190,7 +190,7 @@ impl App {
 
     pub(super) fn save_session(&mut self){
         let home=std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(||PathBuf::from("/"));
-        let terminals=session_restore::TerminalLayout {directories:self.tabs.iter().map(|t|t.cwd().unwrap_or_else(||home.clone())).collect(),active:self.active,side:self.side,stacked:self.stacked};
+        let terminals=session_restore::TerminalLayout {directories:self.terminal.tabs.iter().map(|t|t.cwd().unwrap_or_else(||home.clone())).collect(),active:self.terminal.active,side:self.terminal.side,stacked:self.terminal.stacked};
         let state=self.desktop.as_ref().map(|d|d.state.clone()).unwrap_or_default();
         let mut session=session_restore::Session::capture(&state,&apps::scan(),terminals);
         // How each display shared its workspaces, beside where the applications were.
@@ -211,13 +211,13 @@ impl App {
         let mut restore=session_restore::Restore::new(&session,&entries,&state,Instant::now());
         let mut used=std::collections::HashSet::new();let mut mapping=Vec::new();let mut unavailable=0;
         for cwd in session.terminals.directories.iter().take(MAX_TABS){
-            if let Some(i)=self.tabs.iter().enumerate().find_map(|(i,t)|(!used.contains(&i)&&t.cwd().as_ref()==Some(cwd)).then_some(i)){used.insert(i);mapping.push(i);continue;}
-            if self.tabs.len()>=MAX_TABS || !cwd.is_dir(){unavailable+=1;mapping.push(self.active);continue;}
-            match TermTab::spawn_managed(&self.shell,cwd,self.ctx.clone(),self.config.scrollback,self.config.keep_terminal_sessions && self.live_terminal_lease.is_some(),term::SessionRole::Tab){Ok(tab)=>{let i=self.tabs.len();self.tabs.push(tab);used.insert(i);mapping.push(i);},Err(_)=>{unavailable+=1;mapping.push(self.active);}}
+            if let Some(i)=self.terminal.tabs.iter().enumerate().find_map(|(i,t)|(!used.contains(&i)&&t.cwd().as_ref()==Some(cwd)).then_some(i)){used.insert(i);mapping.push(i);continue;}
+            if self.terminal.tabs.len()>=MAX_TABS || !cwd.is_dir(){unavailable+=1;mapping.push(self.terminal.active);continue;}
+            match TermTab::spawn_managed(&self.shell,cwd,self.ctx.clone(),self.config.scrollback,self.config.keep_terminal_sessions && self.live_terminal_lease.is_some(),term::SessionRole::Tab){Ok(tab)=>{let i=self.terminal.tabs.len();self.terminal.tabs.push(tab);used.insert(i);mapping.push(i);},Err(_)=>{unavailable+=1;mapping.push(self.terminal.active);}}
         }
-        if let Some(&i)=mapping.get(session.terminals.active){self.active=i;}
-        self.side=session.terminals.side.and_then(|i|mapping.get(i).copied()).filter(|i|*i!=self.active);
-        self.stacked=session.terminals.stacked;self.side_focused=false;
+        if let Some(&i)=mapping.get(session.terminals.active){self.terminal.active=i;}
+        self.terminal.side=session.terminals.side.and_then(|i|mapping.get(i).copied()).filter(|i|*i!=self.terminal.active);
+        self.terminal.stacked=session.terminals.stacked;self.terminal.side_focused=false;
         // Layouts first, so that the placements land in the slots they had.
         for layout in session.layout_commands(){
             if let Some(desktop)=self.desktop.as_mut(){let _=desktop.send(Command::LayoutAt(layout));}

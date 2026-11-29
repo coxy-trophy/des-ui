@@ -21,6 +21,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition { id: "desktop.cycle", label: "Next application", group: "Windows", scope: Scope::Desktop, default: "Super+Tab" },
     Definition { id: "desktop.close", label: "Close application", group: "Windows", scope: Scope::Desktop, default: "Super+Q" },
     Definition { id: "desktop.move_display", label: "Move to next display", group: "Windows", scope: Scope::Desktop, default: "Super+O" },
+    Definition { id: "desktop.terminal", label: "Show terminal on this display", group: "Desktop", scope: Scope::Desktop, default: "Super+T" },
     Definition { id: "desktop.launcher", label: "Open launcher", group: "Desktop", scope: Scope::Desktop, default: "Super+Space" },
     Definition { id: "desktop.dock", label: "Focus Apps panel", group: "Desktop", scope: Scope::Desktop, default: "Super+D" },
     Definition { id: "desktop.settings", label: "Open settings", group: "Desktop", scope: Scope::Desktop, default: "Super+Comma" },
@@ -142,7 +143,7 @@ impl Bindings {
             result.overrides.remove("desktop.pin");
         }
         // A shortcut saved before these defaults existed still owns its chord.
-        for id in ["desktop.displays", "desktop.pin"] {
+        for id in ["desktop.displays", "desktop.pin", "desktop.terminal"] {
             if result.overrides.contains_key(id) {
                 continue;
             }
@@ -201,6 +202,12 @@ mod tests {
         assert_eq!(b.binding("desktop.companion"), "Super+J");
         assert_eq!(b.binding("shell.companion"), "Ctrl+Shift+J");
         assert!(Bindings::default().set("desktop.help", "Super+J").is_err());
+    }
+    #[test]
+    fn existing_super_t_remap_survives_the_new_terminal_default() {
+        let bindings = Bindings::parse("v1;desktop.help:Ctrl+Alt+T").unwrap();
+        assert_eq!(bindings.binding("desktop.help"), "Ctrl+Alt+T");
+        assert_eq!(bindings.binding("desktop.terminal"), "");
     }
     #[test] fn remap_and_disable_survive_roundtrip() {
         let mut b=Bindings::default();b.set("desktop.help","Super+K").unwrap();

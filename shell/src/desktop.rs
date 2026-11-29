@@ -33,6 +33,7 @@ pub struct Desktop {
     pub state: DesktopState,
     /// Set when the compositor's launcher shortcut was pressed; cleared by the reader.
     pub launcher_requested: bool,
+    pub primary_terminal_requested: bool,
     pub dock_requested: bool,
     pub dock_screen_requested: Option<usize>,
     pub dock_dismissed: Vec<usize>,
@@ -106,6 +107,7 @@ impl Desktop {
             rx,
             state: DesktopState::default(),
             launcher_requested: false,
+            primary_terminal_requested: false,
             dock_requested: false,
             dock_screen_requested: None,
             dock_dismissed: Vec::new(),
@@ -168,6 +170,7 @@ impl Desktop {
                     self.state = state;
                 }
                 Event::Launcher => self.launcher_requested = true,
+                Event::PrimaryTerminal => self.primary_terminal_requested = true,
                 Event::Dock => self.dock_requested = true,
                 Event::DockOn(screen) => self.dock_screen_requested = Some(screen),
                 Event::DockDismissed(screen) => self.dock_dismissed.push(screen),

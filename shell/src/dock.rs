@@ -427,7 +427,10 @@ impl Dock {
             if next.clicked(){requested_page=Some(self.page+1);}
         });
         ui.horizontal(|ui| {
-            if ui::button(ui,theme,"Terminal",None,false).clicked(){output.action=Some(Action::Command(Command::Terminal));}
+            if ui::button(ui, theme, "Terminal", None, false).clicked() {
+                let command = if display == 0 { Command::Terminal } else { Command::TerminalOn(display) };
+                output.action = Some(Action::Command(command));
+            }
             if ui::button(ui,theme,"Overview",None,false).on_hover_text("Show all windows").clicked(){output.action=Some(Action::Command(Command::Overview));}
         });
         if let Some(page)=requested_page {
