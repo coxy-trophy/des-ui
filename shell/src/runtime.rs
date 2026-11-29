@@ -1244,7 +1244,7 @@ impl App {
             stale: island::stale(now.playing, now.age()),
         });
         let selected = self.island.selected_notice();
-        let arriving = self.notices.island(ctx, island::ARRIVING_FOR, selected);
+        let arriving = self.notices.island(ctx, selected);
         let selected_notice = selected.and_then(|key| self.notices.island_notice(key));
         let level = self.osd.visible(std::time::Instant::now(), animate).map(|(kind, level, _)| (kind, level));
         let quiet = self.notices.quiet_now();

@@ -13,6 +13,7 @@ use eframe::egui::{
     UiBuilder, pos2, vec2,
 };
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +24,8 @@ const PATH: &str = "/org/freedesktop/Notifications";
 
 /// How long a toast stays when its sender does not say.
 const STAY: Duration = Duration::from_secs(6);
+/// The Island only previews notifications close to when they arrive.
+const ISLAND_STAY: Duration = Duration::from_secs(4);
 /// How many toasts are on screen at once; the rest wait their turn.
 const AT_ONCE: usize = 3;
 /// How many notifications are remembered.
@@ -197,6 +200,11 @@ fn play(path: &Path) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NoticeKey(u32, u64);
 
+fn island_window(stay: Option<Duration>) -> Range<Instant> {
+    let received = Instant::now();
+    received..received + stay.unwrap_or(ISLAND_STAY).min(ISLAND_STAY)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notice {
     pub id: u32,
@@ -214,6 +222,8 @@ pub struct Notice {
     pub clock: String,
     /// How long its toast stays; `None` until dismissed.
     stay: Option<Duration>,
+    /// The automatic Island appearance, timed from the original delivery.
+    island_window: Range<Instant>,
     /// When its toast went up, while it is up.
     shown: Option<Instant>,
     /// Still waiting for, or showing, its toast.
@@ -231,17 +241,16 @@ impl Notice {
         self.fresh
     }
 
-    pub fn shown_for(&self) -> Option<Duration> {
-        self.shown.map(|shown| shown.elapsed())
+    pub fn island_age(&self) -> Duration {
+        self.island_window.start.elapsed()
     }
 
     /// Strength of the brief outline pulse for a fresh, non-urgent notice.
-    /// The island starts `shown` when it first considers the notice for display;
-    /// quiet-hour notices are not fresh and therefore never pulse.
+    /// Quiet-hour notices are not fresh and therefore never pulse.
     pub fn pulse_strength(&self) -> Option<f32> {
         const PULSE_FOR: Duration = Duration::from_secs(1);
         if self.urgent || !self.fresh { return None; }
-        let elapsed = self.shown?.elapsed();
+        let elapsed = self.island_age();
         if elapsed >= PULSE_FOR { return None; }
         Some((std::f32::consts::PI * elapsed.as_secs_f32() / PULSE_FOR.as_secs_f32()).sin().max(0.0))
     }
@@ -250,7 +259,7 @@ impl Notice {
     #[cfg(test)]
     pub fn sample(app: &str, title: &str, body: &str) -> Notice {
         Notice { id: 1, revision: 0, app: app.into(), title: title.into(), body: body.into(), actions: Vec::new(), urgent: false, icon: None,
-            sound: None, clock: "12:00".into(), stay: Some(STAY), shown: None, fresh: true, foreign: false }
+            sound: None, clock: "12:00".into(), stay: Some(STAY), island_window: island_window(Some(STAY)), shown: None, fresh: true, foreign: false }
     }
 
     /// What clicking the notification itself does, if its sender offered that.
@@ -350,6 +359,11 @@ impl Service {
             inbox.last_id = inbox.last_id.wrapping_add(1).max(1);
             inbox.last_id
         };
+        let requested_stay = (expire_timeout > 0).then(|| {
+            Duration::from_millis(expire_timeout as u64).clamp(Duration::from_secs(2), Duration::from_secs(30))
+        });
+        // Urgent corner toasts stay until seen to.
+        let stay = (!urgent).then(|| requested_stay.unwrap_or(STAY));
         let notice = Notice {
             id,
             revision: 0,
@@ -361,12 +375,8 @@ impl Service {
             icon: icon.map(Arc::new),
             sound,
             clock: clock_now(),
-            stay: match expire_timeout {
-                // Urgent ones stay until seen to.
-                _ if urgent => None,
-                millis if millis > 0 => Some(Duration::from_millis(millis as u64).clamp(Duration::from_secs(2), Duration::from_secs(30))),
-                _ => Some(STAY),
-            },
+            stay,
+            island_window: island_window(requested_stay),
             shown: None,
             fresh: true,
             foreign: true,
@@ -528,6 +538,7 @@ impl Center {
     /// A notice from the desktop itself.
     pub fn post(&mut self, title: &str, body: &str, urgent: bool) {
         self.own_id = self.own_id.wrapping_add(1).max(u32::MAX / 2);
+        let stay = (!urgent).then_some(STAY);
         self.add(
             Notice {
                 id: self.own_id,
@@ -540,7 +551,8 @@ impl Center {
                 icon: None,
                 sound: None,
                 clock: clock_now(),
-                stay: if urgent { None } else { Some(STAY) },
+                stay,
+                island_window: island_window(stay),
                 shown: None,
                 fresh: true,
                 foreign: false,
@@ -556,8 +568,13 @@ impl Center {
         notice.fresh = !self.quiet_now() || notice.urgent;
         let sound = self.sound_for(&notice);
         match self.notices.iter_mut().find(|old| replaces != 0 && old.id == replaces) {
-            // The same thing said again, such as progress, is no new interruption.
-            Some(old) => *old = notice,
+            Some(old) => {
+                // An update can shorten the original Island deadline.
+                let duration = notice.island_window.end - notice.island_window.start;
+                let received = old.island_window.start;
+                notice.island_window = received..old.island_window.end.min(received + duration);
+                *old = notice;
+            }
             None => {
                 if !notice.fresh { self.quietly += 1; }
                 self.notices.push(notice);
@@ -644,31 +661,22 @@ impl Center {
 
     /// One temporary Island notice at a time, apart from the one already open.
     /// Expiring an appearance leaves the notification in the center.
-    pub fn island(&mut self, ctx: &egui::Context, arriving_for: Duration, selected: Option<NoticeKey>) -> Option<(Notice, f32)> {
+    pub fn island(&mut self, ctx: &egui::Context, selected: Option<NoticeKey>) -> Option<(Notice, f32)> {
         let now = Instant::now();
-        let stay = |notice: &Notice| notice.stay.unwrap_or(arriving_for).min(arriving_for);
-        for notice in &mut self.notices {
-            if let Some(shown) = notice.shown {
-                let duration = stay(notice);
-                let elapsed = now.saturating_duration_since(shown);
-                if elapsed >= duration {
-                    notice.fresh = false;
-                    notice.shown = None;
-                } else {
-                    ctx.request_repaint_after(duration - elapsed);
-                }
+        for notice in self.notices.iter_mut().filter(|notice| notice.fresh) {
+            if now >= notice.island_window.end {
+                notice.fresh = false;
+                notice.shown = None;
+            } else {
+                ctx.request_repaint_after(notice.island_window.end - now);
             }
         }
-        let index = waiting_order(&self.notices).into_iter().find(|&index| {
-            Some(self.notices[index].key()) != selected
-        })?;
-        let notice = &mut self.notices[index];
-        let duration = stay(notice);
-        let shown = *notice.shown.get_or_insert_with(|| {
-            ctx.request_repaint_after(duration);
-            now
-        });
-        let through = now.saturating_duration_since(shown).as_secs_f32() / duration.as_secs_f32().max(0.001);
+        let notice = self.notices.iter()
+            .filter(|notice| notice.fresh && Some(notice.key()) != selected)
+            .min_by_key(|notice| !notice.urgent)?;
+        let duration = notice.island_window.end - notice.island_window.start;
+        let age = now.saturating_duration_since(notice.island_window.start);
+        let through = age.as_secs_f32() / duration.as_secs_f32().max(0.001);
         Some((notice.clone(), through))
     }
 
@@ -681,6 +689,7 @@ impl Center {
         if let Some(notice) = self.notices.iter_mut().find(|n| n.id == id) {
             notice.fresh = false;
             notice.shown = None;
+            notice.island_window.end = notice.island_window.end.min(Instant::now());
         }
     }
 
@@ -1348,12 +1357,12 @@ mod tests {
     #[test]
     fn nonurgent_pulse_is_brief_and_fresh_only() {
         let mut notice = Notice::sample("Mail", "New message", "");
-        notice.shown = Some(Instant::now() - Duration::from_millis(500));
+        notice.island_window.start = Instant::now() - Duration::from_millis(500);
         let strength = notice.pulse_strength().expect("fresh notice pulses");
         assert!(strength > 0.9 && strength <= 1.0, "pulse strength: {strength}");
-        notice.shown = Some(Instant::now() - Duration::from_secs(2));
+        notice.island_window.start = Instant::now() - Duration::from_secs(2);
         assert_eq!(notice.pulse_strength(), None, "pulse ends after one second");
-        notice.shown = Some(Instant::now());
+        notice.island_window.start = Instant::now();
         notice.fresh = false;
         assert_eq!(notice.pulse_strength(), None, "quiet notices do not pulse");
         notice.fresh = true;
@@ -1472,10 +1481,8 @@ mod tests {
     fn a_replacement_takes_the_place_of_what_it_replaces() {
         let mut center = center();
         let notice = |id, title: &str| Notice {
-            id, revision: 0, app: "Brave".into(), title: title.into(), body: String::new(), actions: Vec::new(), urgent: false,
-            icon: None,
-            sound: None,
-            clock: "12:00".into(), stay: Some(STAY), shown: None, fresh: true, foreign: false,
+            title: title.into(),
+            ..from(id, "Brave", &[])
         };
         center.add(notice(7, "1 new message"), 0);
         let previous = center.notices[0].key();
@@ -1493,6 +1500,7 @@ mod tests {
             id, revision: 0, app: app.into(), title: format!("n{id}"), body: String::new(),
             actions: actions.iter().map(|(k, l)| (k.to_string(), l.to_string())).collect(),
             urgent: false, icon: None, sound: None, clock: "12:00".into(), stay: Some(STAY),
+            island_window: island_window(Some(STAY)),
             shown: None, fresh: true, foreign: true,
         }
     }
@@ -1558,20 +1566,78 @@ mod tests {
     #[test]
     fn island_appearances_expire_and_notifications_stay_in_the_center() {
         let ctx = egui::Context::default();
-        let max = Duration::from_secs(4);
-        for (stay, duration) in [(None, max), (Some(STAY), max), (Some(Duration::from_secs(2)), Duration::from_secs(2))] {
+        let short = Duration::from_secs(2);
+        for (stay, duration) in [(None, ISLAND_STAY), (Some(STAY), ISLAND_STAY), (Some(short), short)] {
             let mut center = center();
             let mut notice = from(10, "Mail", &[]);
             notice.urgent = stay.is_none();
             notice.stay = stay;
+            notice.island_window = island_window(stay);
             center.add(notice, 0);
-            let (shown, progress) = center.island(&ctx, max, None).unwrap();
-            assert_eq!(progress, 0.0);
-            center.notices[0].shown = Some(Instant::now() - duration);
-            assert!(center.island(&ctx, max, None).is_none());
+            let (shown, _) = center.island(&ctx, None).unwrap();
+            assert_eq!(shown.island_window.end - shown.island_window.start, duration);
+            let now = Instant::now();
+            center.notices[0].island_window = now - duration..now;
+            assert!(center.island(&ctx, None).is_none());
             assert_eq!(center.count(), 1);
             assert!(!center.island_notice(shown.key()).unwrap().is_fresh());
         }
+    }
+
+    #[test]
+    fn notification_updates_keep_the_original_island_deadline() {
+        let ctx = egui::Context::default();
+        let mut center = center();
+        let now = Instant::now();
+        let initial = now - Duration::from_secs(1)..now + Duration::from_secs(3);
+        let mut notice = from(7, "Browser", &[]);
+        notice.island_window = initial.clone();
+        center.add(notice, 0);
+        center.add(from(7, "Browser", &[]), 7);
+        let (updated, _) = center.island(&ctx, None).unwrap();
+        assert_eq!(updated.island_window, initial);
+
+        let mut shorter = from(7, "Browser", &[]);
+        shorter.island_window = island_window(Some(Duration::from_secs(2)));
+        center.add(shorter, 7);
+        let shortened = &center.notices[0].island_window;
+        assert_eq!(shortened.start, initial.start);
+        assert_eq!(shortened.end, initial.start + Duration::from_secs(2));
+
+        center.notices[0].island_window.end = now;
+        center.add(from(7, "Browser", &[]), 7);
+        assert!(center.island(&ctx, None).is_none());
+        assert_eq!(center.count(), 1);
+    }
+
+    #[test]
+    fn a_burst_expires_while_waiting_instead_of_playing_old_notices_later() {
+        let ctx = egui::Context::default();
+        let mut center = center();
+        for id in 1..=3 {
+            let mut notice = from(id, "Browser", &[]);
+            notice.urgent = id != 1;
+            center.add(notice, 0);
+        }
+        assert_eq!(center.island(&ctx, None).unwrap().0.id, 2);
+        let now = Instant::now();
+        for notice in &mut center.notices {
+            notice.island_window = now - ISLAND_STAY..now;
+        }
+        assert!(center.island(&ctx, None).is_none());
+        assert_eq!(center.count(), 3);
+    }
+
+    #[test]
+    fn a_short_urgent_timeout_applies_to_the_island_and_preserves_corner_toast_policy() {
+        let service = Service { inbox: Arc::default(), ctx: egui::Context::default() };
+        let hints = HashMap::from([("urgency".to_string(), OwnedValue::from(2_u8))]);
+        service.notify("Mail".into(), 0, String::new(), "Urgent".into(), String::new(), Vec::new(), hints, 2000);
+        let inbox = service.inbox.lock().unwrap();
+        let notice = &inbox.arrived[0].0;
+        assert!(notice.urgent);
+        assert_eq!(notice.stay, None);
+        assert_eq!(notice.island_window.end - notice.island_window.start, Duration::from_secs(2));
     }
 
     #[test]

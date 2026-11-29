@@ -20,8 +20,6 @@ use std::time::{Duration, Instant};
 
 /// Height of the island in the strip, as the other islands.
 pub const REST_HEIGHT: f32 = crate::panels::ISLAND_HEIGHT;
-/// The maximum time a notification gets for an automatic appearance.
-pub const ARRIVING_FOR: Duration = Duration::from_secs(4);
 const CARD_WIDTH: f32 = 400.0;
 const MUSIC_CARD: Vec2 = vec2(CARD_WIDTH, 156.0 + REST_HEIGHT);
 const NOTE_CARD: Vec2 = vec2(CARD_WIDTH, 164.0 + REST_HEIGHT);
@@ -310,7 +308,7 @@ impl Feed {
 
     fn interruption(&self, open_note: Option<notify::NoticeKey>, ctx: &egui::Context) -> Option<(&'static str, bool)> {
         if let Some((notice, _)) = &self.arriving {
-            let age = notice.shown_for().unwrap_or_default();
+            let age = notice.island_age();
             if notice.urgent && Some(notice.key()) != open_note && age < ALERT_HINT_FOR {
                 ctx.request_repaint_after(ALERT_HINT_FOR - age);
                 return Some(("Urgent notification", true));
@@ -1407,11 +1405,11 @@ mod tests {
         ui::install_fonts(&ctx, None, None);
         let mut center = notify::Center::new(ctx.clone(), false, false);
         center.post("First notice", "Contents", false);
-        let (first, _) = center.island(&ctx, ARRIVING_FOR, None).unwrap();
+        let (first, _) = center.island(&ctx, None).unwrap();
         let mut island = Island { open: Some(Card::Notice(first.key())), ..Default::default() };
         center.post("Urgent notice", "Urgent details", true);
         let mut feed = example_feed();
-        feed.arriving = center.island(&ctx, ARRIVING_FOR, island.selected_notice());
+        feed.arriving = center.island(&ctx, island.selected_notice());
         feed.waiting = center.count();
         feed.selected_notice = center.island_notice(first.key());
         frame(&mut island, &ctx, &feed, 600.0, vec![]);
@@ -1426,7 +1424,7 @@ mod tests {
             center.island_mark_read(id);
         }
         assert!(center.island_notice(first.key()).is_none());
-        assert_eq!(center.island(&ctx, ARRIVING_FOR, None).unwrap().0.title, "Urgent notice");
+        assert_eq!(center.island(&ctx, None).unwrap().0.title, "Urgent notice");
     }
 
     #[test]
@@ -1435,7 +1433,7 @@ mod tests {
         ui::install_fonts(&ctx, None, None);
         let mut center = notify::Center::new(ctx.clone(), false, false);
         center.post("Urgent notice", "Contents", true);
-        let (notice, _) = center.island(&ctx, ARRIVING_FOR, None).unwrap();
+        let (notice, _) = center.island(&ctx, None).unwrap();
         let mut feed = example_feed();
         feed.waiting = center.count();
         feed.selected_notice = Some(notice.clone());
@@ -1445,7 +1443,7 @@ mod tests {
         let (rect, _, _) = frame(&mut preview, &ctx, &feed, 600.0, vec![]);
 
         // End the automatic appearance while the preview is selected.
-        assert!(center.island(&ctx, Duration::ZERO, Some(notice.key())).is_none());
+        center.island_read(notice.id);
         feed.selected_notice = center.island_notice(notice.key());
         frame(&mut preview, &ctx, &feed, 600.0, vec![egui::Event::PointerMoved(rect.center())]);
         assert!(preview.open.is_none());
