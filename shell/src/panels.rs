@@ -12,7 +12,7 @@ use des_common::{
     ipc::{DesktopState, Place},
 };
 use eframe::egui::{
-    Align, Align2, Layout, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align, Align2, Layout, PointerButton, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -872,7 +872,9 @@ pub fn status(
         }
         if pieces.is_empty() { pieces.push(Piece::Icon(Icon::Quick, ui::TEXT)); }
         let label = crate::shortcuts::hint(ui.ctx(), &format!("Quick settings{}{}", if said.is_empty() { "" } else { ": " }, said.join(", ")), "desktop.quick");
-        clicks.quick = readings(ui, theme, &pieces, quick_open, &label).clicked();
+        let quick_button = readings(ui, theme, &pieces, quick_open, &label);
+        clicks.quick = quick_button.clicked();
+        clicks.quick_pointer = quick_button.clicked_by(PointerButton::Primary);
         separator(ui);
         // The panels' switches, together.
         ui.scope(|ui| {
@@ -1075,6 +1077,7 @@ pub struct StatusClicks {
     pub hands: bool,
     pub keyboard: bool,
     pub quick: bool,
+    pub quick_pointer: bool,
     /// Left, centre and right.
     pub islands: [Rect; 3],
     /// Between the left and right islands, for the status island to fill.
@@ -1083,7 +1086,7 @@ pub struct StatusClicks {
 
 impl Default for StatusClicks {
     fn default() -> Self {
-        Self { toggled: None, settings: false, music: false, notices: false, power: false, stop: false, hands: false, keyboard: false, quick: false, islands: [Rect::NOTHING; 3], centre_room: Rect::NOTHING }
+        Self { toggled: None, settings: false, music: false, notices: false, power: false, stop: false, hands: false, keyboard: false, quick: false, quick_pointer: false, islands: [Rect::NOTHING; 3], centre_room: Rect::NOTHING }
     }
 }
 

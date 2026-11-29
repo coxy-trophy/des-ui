@@ -76,6 +76,7 @@ impl eframe::App for App {
         if let Some(desktop) = &mut self.desktop {
             if std::mem::take(&mut desktop.companion_blur_requested) {self.companion.blur_text();}
             if std::mem::take(&mut desktop.island_away) {self.island.close(); ctx.request_repaint();}
+            if std::mem::take(&mut desktop.overlay_away) { self.quick.open = false; }
             for screen in std::mem::take(&mut desktop.dock_dismissed) {
                 if screen==0 {self.dock.dismiss_keyboard(ctx);}
             }
@@ -436,7 +437,19 @@ impl eframe::App for App {
 
         // The compositor places native windows in this same inset workspace.
         let osk_height = self.osk.height_for(screen.height()).round();
-        let frame_layout = des_common::frame::Layout::with_keyboard(screen.width(), screen.height(), open, self.config.side_panel_behavior, osk_height);
+        let behavior = self.config.side_panel_behavior;
+        let now_ms = des_common::frame::monotonic_ms();
+        let side_slide = self.desktop.as_ref().and_then(|desktop| desktop.panel_slide).filter(|slide| {
+            animate && !self.capture.marking() && !self.lock.preparing()
+                && slide.to.left == open.left && slide.to.right == open.right && slide.live_at(now_ms)
+        });
+        if side_slide.is_some() {
+            ctx.request_repaint();
+        }
+        let sides = side_slide.map_or(open.into(), |slide| slide.at(now_ms));
+        let frame_layout = des_common::frame::Layout::with_sides(screen.width(), screen.height(), open, behavior, osk_height, sides);
+        let full_panels = Panels { left: true, right: true, ..open };
+        let full_frame = des_common::frame::Layout::with_keyboard(screen.width(), screen.height(), full_panels, behavior, osk_height);
         let on_screen = |rect: des_common::Rect| Rect::from_min_size(screen.min+vec2(rect.x,rect.y),vec2(rect.width,rect.height));
         let workspace = on_screen(frame_layout.workspace);
         let center = on_screen(frame_layout.center);
@@ -476,7 +489,7 @@ impl eframe::App for App {
                     self.toggle_osk();
                 }
                 if clicks.quick {
-                    self.quick.toggle();
+                    self.quick.toggle_from_strip(animate && clicks.quick_pointer);
                 }
                 if stop_clicked {
                     self.toggle_recording();
@@ -504,16 +517,16 @@ impl eframe::App for App {
                 }
 
                 let column = vec2(24.0, 24.0);
-                if open.left {
+                if let Some(visible) = frame_layout.left.filter(|_| sides.left > 0.0) {
                     let next_event = self.agenda.next_today();
-                    let rect = on_screen(frame_layout.left.expect("open left panel"));
-                    frame_region(ui, rect, column, Layout::top_down(Align::Min), |ui| {
+                    let rect = on_screen(full_frame.left.expect("left panel"));
+                    side_region(ui, rect, on_screen(visible), column, sides.left, open.left, |ui| {
                         panels::left(ui, &theme, &self.mon, &mut self.pet, &self.widgets, next_event.as_ref(), self.desos.integrity_line().as_ref())
                     });
                 }
-                if open.right {
-                    let rect = on_screen(frame_layout.right.expect("open right panel"));
-                    frame_region(ui, rect, column, Layout::top_down(Align::Min), |ui| {
+                if let Some(visible) = frame_layout.right.filter(|_| sides.right > 0.0) {
+                    let rect = on_screen(full_frame.right.expect("right panel"));
+                    side_region(ui, rect, on_screen(visible), column, sides.right, open.right, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             match panels::tabs(ui, &theme, &["SYSTEM", "CONNECT"], usize::from(self.right_connect)) {
                                 Some(0) if self.right_connect => {self.right_connect=false;self.connect.expanded=false;self.connect.suspend_preview();self.dock.dismiss_keyboard(ctx);}
@@ -558,12 +571,12 @@ impl eframe::App for App {
                     })
                     .then(|| self.toggle_music());
                 }
-                if self.config.side_panel_behavior == des_common::PanelBehavior::Collapse {
-                    for (panel, visible, rect) in [
-                        (des_common::Panel::Left, open.left, frame_layout.left.map(on_screen)),
-                        (des_common::Panel::Right, open.right, frame_layout.right.map(on_screen)),
+                if behavior == des_common::PanelBehavior::Collapse {
+                    for (panel, reveal, rect) in [
+                        (des_common::Panel::Left, sides.left, frame_layout.left.map(on_screen)),
+                        (des_common::Panel::Right, sides.right, frame_layout.right.map(on_screen)),
                     ] {
-                        if !visible {
+                        if reveal == 0.0 {
                             if let Some(rect)=rect {
                                 let clicked=if panel==des_common::Panel::Left && !self.capture.marking() {
                                     let vitals=crate::dock::Vitals{cpu:self.mon.cpu_hist.back().copied().unwrap_or(0.0),memory:self.mon.mem_used as f32*100.0/self.mon.mem_total.max(1) as f32,failed:self.mon.failed_units.len()};
@@ -869,7 +882,7 @@ impl eframe::App for App {
             power: self.mon.power,
             battery_health: self.mon.battery_health,
         };
-        for action in self.quick.show(ctx, &theme, screen, keys_top, &readings) {
+        for action in self.quick.show(ctx, &theme, screen, keys_top, &readings, animate && !self.capture.marking() && !self.polkit.active()) {
             self.quick_action(ctx, action);
         }
         let quick_area = self.quick.drawn_area();
@@ -878,8 +891,7 @@ impl eframe::App for App {
         // Subtle rounded outlines belong to the same shared panel rectangles.
         let lines = ctx.layer_painter(frame_lines_layer());
         let line = Stroke::new(1.0_f32, ui::LINE);
-        powerup::frame_lines(&lines, screen, workspace, status_top, osk_height, open,
-            self.config.side_panel_behavior == des_common::PanelBehavior::Collapse, line, &stage);
+        powerup::frame_lines(&lines, screen.min, frame_layout, line, &stage);
 
         if self.capture.marking() { self.dock.reset(); }
         let dock = display_dock_keys.and_then(|keys| {

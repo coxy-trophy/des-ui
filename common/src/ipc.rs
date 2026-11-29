@@ -1006,6 +1006,7 @@ pub enum Event {
     /// The compositor supports live dock previews and drag destinations.
     WindowShelf,
     State(DesktopState),
+    PanelSlide(Option<crate::frame::PanelSlide>),
     /// The dock keyboard shortcut was pressed.
     Dock,
     DockOn(usize),
@@ -1023,6 +1024,8 @@ pub enum Event {
     /// A click or tap landed outside the status island while it reached above the
     /// strip (open, or showing a notification): an open island closes.
     IslandAway,
+    /// A click reached another surface outside the shell's lifted overlay.
+    OverlayAway,
     /// Pointer position relative to the primary shell surface, only during voice UI.
     CompanionPointer { x: i32, y: i32, screen: usize },
     CompanionBrowserResult { ticket: u64, accepted: bool },
@@ -1082,6 +1085,7 @@ impl Event {
     pub const VOICE_COMPANION: &str = "voice-companion\n";
     pub const COMPANION_BLUR: &str = "companion-blur\n";
     pub const ISLAND_AWAY: &str = "island-away\n";
+    pub const OVERLAY_AWAY: &str = "overlay-away\n";
     pub const COMPANION: &str = "companion\n";
     pub const SHORTCUTS: &str = "shortcuts\n";
     pub const MUSIC: &str = "music\n";
@@ -1124,7 +1128,29 @@ impl Event {
         format!("locked {}\n", locked as u8)
     }
 
+    pub fn panel_slide(slide: Option<crate::frame::PanelSlide>) -> String {
+        match slide {
+            Some(slide) => format!("panel-slide {} {} {} {}\n", slide.started_ms, slide.from.left, slide.from.right, slide.to.bits()),
+            None => "panel-slide -\n".into(),
+        }
+    }
+
     pub fn decode(line: &str) -> Option<Event> {
+        if let Some(rest) = line.trim_end().strip_prefix("panel-slide ") {
+            if rest == "-" {
+                return Some(Event::PanelSlide(None));
+            }
+            let mut fields = rest.split_whitespace();
+            let started_ms = fields.next()?.parse().ok()?;
+            let left = fields.next()?.parse::<f32>().ok().filter(|value| (0.0..=1.0).contains(value))?;
+            let right = fields.next()?.parse::<f32>().ok().filter(|value| (0.0..=1.0).contains(value))?;
+            let to = Panels::from_bits(fields.next()?.parse().ok()?)?;
+            if fields.next().is_some() {
+                return None;
+            }
+            let from = crate::frame::SidePanels { left, right };
+            return Some(Event::PanelSlide(Some(crate::frame::PanelSlide { from, to, started_ms })));
+        }
         if let Some(rest) = line.trim_end().strip_prefix("companion-shortcut-result ") {
             let (ticket, accepted) = rest.split_once(' ')?;
             let ticket = ticket.parse::<u64>().ok().filter(|&id| id != 0)?;
@@ -1157,6 +1183,7 @@ impl Event {
             "companion" => return Some(Event::Companion),
             "companion-blur" => return Some(Event::CompanionBlur),
             "island-away" => return Some(Event::IslandAway),
+            "overlay-away" => return Some(Event::OverlayAway),
             "voice-companion" => return Some(Event::VoiceCompanion),
             "companion-keep" => return Some(Event::CompanionControl(CompanionAction::Keep)),
             "companion-mute" => return Some(Event::CompanionControl(CompanionAction::Mute)),
@@ -1901,6 +1928,20 @@ mod tests {
         }
         for line in ["dock-screen 1 0 0 -1 20","dock-screen 1 0 0 20 0","place 0 1 4 1","place 0 1 0 9","dock-screen 33 none"] {assert!(Command::decode(line).is_none(),"{line}");}
         assert_eq!(Event::decode(&Event::dock_on(1)),Some(Event::DockOn(1)));
+    }
+
+    #[test]
+    fn panel_slide_round_trips_partial_reveals_and_rejects_invalid_fractions() {
+        let slide = crate::frame::PanelSlide {
+            from: crate::frame::SidePanels { left: 0.625, right: 0.125 },
+            to: Panels::default(),
+            started_ms: 1337,
+        };
+        for slide in [Some(slide), None] {
+            assert_eq!(Event::decode(&Event::panel_slide(slide)), Some(Event::PanelSlide(slide)));
+        }
+        assert_eq!(Event::decode("panel-slide 1337 NaN 0.125 7"), None);
+        assert_eq!(Event::decode("panel-slide 1337 0.625 1.125 7"), None);
     }
 
     #[test]
