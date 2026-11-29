@@ -20,6 +20,8 @@ use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod plate;
+
 /// A piece of glass.
 #[derive(Clone)]
 pub enum Shape {

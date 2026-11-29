@@ -1221,15 +1221,19 @@ fn region<R>(
     layout: Layout,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    region_surface(ui, rect, margin, layout, 0.0, add)
+    material::paint(ui.ctx(), ui.painter(), rect, 0.0, material::Role::Panel);
+    region_content(ui, rect, margin, layout, add)
 }
 
 fn frame_region<R>(ui: &mut Ui, rect: Rect, margin: egui::Vec2, layout: Layout, add: impl FnOnce(&mut Ui) -> R) -> R {
-    region_surface(ui, rect, margin, layout, des_common::frame::RADIUS, add)
+    let painter = ui.painter();
+    painter.add(egui::Shape::Vec(material::chrome(
+        painter, rect, des_common::frame::RADIUS, crate::glass::plate::Finish::Panel, None,
+    )));
+    region_content(ui, rect, margin, layout, add)
 }
 
-fn region_surface<R>(ui: &mut Ui, rect: Rect, margin: egui::Vec2, layout: Layout, radius: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    material::paint(ui.ctx(), ui.painter(), rect, radius, material::Role::Panel);
+fn region_content<R>(ui: &mut Ui, rect: Rect, margin: egui::Vec2, layout: Layout, add: impl FnOnce(&mut Ui) -> R) -> R {
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(margin)).layout(layout));
     child.set_clip_rect(rect);
     add(&mut child)
