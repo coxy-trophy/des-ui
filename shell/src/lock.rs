@@ -303,7 +303,7 @@ impl Lock {
             // Glass is worked out whenever it can be drawn; until the first is
             // ready, the plain version shows.
             let glassy = backdrop.is_some() && self.glass.available();
-            let liquid = glassy && self.glass.ready();
+            let liquid = glassy && self.glass.rendered();
             let mut panes = Vec::new();
             let soft = match backdrop {
                 Some((sharp, soft, dest, uv)) => {
@@ -344,7 +344,7 @@ impl Lock {
             let mut y = screen.top() + if short { 24.0 } else { (screen.height() * 0.065).max(40.0) };
             y += bird(&painter, &mut panes, glassy, liquid, cx, y, short);
             let date = ui::galley(ui, &now.format("%A %-d %B").to_string(), ui::display_bold(if short { 15.0 } else { 21.0 }), GLASS_TEXT, 1.5);
-            painter.galley(pos2(cx - date.size().x / 2.0, y), date.clone(), GLASS_TEXT);
+            caption(&painter, pos2(cx - date.size().x / 2.0, y), date.clone());
             y += date.size().y - 4.0;
             let size = if short { 84.0 } else { (screen.height() * 0.2).clamp(96.0, 240.0) };
             let time = ui::galley(ui, &crate::region::hours_minutes(&now), ui::display_bold(size), CLOCK, 2.0);
@@ -374,7 +374,7 @@ impl Lock {
             let field = Rect::from_center_size(pos2(cx, bottom - field_height / 2.0), vec2(268.0_f32.min(screen.width() - 48.0), field_height));
             let name = ui::galley(ui, &self.user, ui::display_bold(17.0), GLASS_TEXT, 0.5);
             let name_top = field.top() - 14.0 - name.size().y;
-            painter.galley(pos2(cx - name.size().x / 2.0, name_top), name, GLASS_TEXT);
+            caption(&painter, pos2(cx - name.size().x / 2.0, name_top), name);
             let face = Rect::from_center_size(pos2(cx, name_top - 10.0 - side / 2.0), vec2(side, side));
             self.paint_face(ui, &painter, theme, face, if denied { ui::CAUTION } else { Color32::from_white_alpha(90) }, busy);
 
@@ -400,7 +400,7 @@ impl Lock {
                 painter.galley(pos2(x, field.center().y - galley.size().y / 2.0), galley.clone(), GLASS_TEXT);
                 x += galley.size().x + 2.0;
             } else if self.password.is_empty() {
-                painter.text(pos2(x, field.center().y), Align2::LEFT_CENTER, "Enter password", ui::display(13.5), Color32::from_white_alpha(150));
+                painter.text(pos2(x, field.center().y), Align2::LEFT_CENTER, "Enter password", ui::display(13.5), Color32::from_gray(220));
             } else {
                 let fit = ((room.width() - 8.0) / 14.0).max(1.0) as usize;
                 for _ in 0..self.password.chars().count().min(fit) {
@@ -499,6 +499,15 @@ pub(crate) fn paint_face(ui: &Ui, painter: &egui::Painter, theme: &Theme, face: 
     }
 }
 
+/// Keep the label legible when it crosses a bright patch of wallpaper.
+pub(crate) fn caption(painter: &egui::Painter, at: egui::Pos2, text: std::sync::Arc<egui::Galley>) {
+    let shadow = Color32::from_black_alpha(175);
+    for offset in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)] {
+        painter.galley_with_override_text_color(at + offset, text.clone(), shadow);
+    }
+    painter.galley(at, text, GLASS_TEXT);
+}
+
 /// Light text over a picture.
 pub(crate) const GLASS_TEXT: Color32 = Color32::from_rgba_premultiplied(236, 242, 246, 235);
 /// The clock: glass, see-through so the picture shows in the numerals.
@@ -538,8 +547,9 @@ pub(crate) fn glass(painter: &egui::Painter, rect: Rect, soft: Option<&(egui::Te
             let local_min = (rect.min - dest.min) / dest.size();
             let local_max = (rect.max - dest.min) / dest.size();
             let sample = Rect::from_min_max(uv.min + local_min * uv.size(), uv.min + local_max * uv.size());
-            painter.add(egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(*texture, sample));
-            painter.rect_filled(rect, radius, Color32::from_white_alpha(18));
+            painter.rect_filled(rect, radius, ui::PANEL);
+            painter.with_clip_rect(*dest).add(egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(*texture, sample));
+            painter.rect_filled(rect, radius, Color32::from_black_alpha(185));
         }
         _ => { painter.rect_filled(rect, radius, Color32::from_rgba_unmultiplied(20, 24, 30, 150)); }
     }
@@ -645,8 +655,11 @@ mod tests {
         lock.engage();
         lock.user = "preview".into();
         lock.picture = Some(None);
-        lock.password = "correct horse".into();
-        lock.revealed = std::env::var("DESUI_LOCK_PREVIEW_MODE").as_deref() != Ok("hidden");
+        let mode = std::env::var("DESUI_LOCK_PREVIEW_MODE");
+        if mode.as_deref() != Ok("empty") {
+            lock.password = "correct horse".into();
+        }
+        lock.revealed = !matches!(mode.as_deref(), Ok("hidden" | "empty"));
         let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]), event_loop_builder: Some(Box::new(|builder| { builder.with_x11().with_any_thread(true); })), ..Default::default() };
         eframe::run_native("lock preview", options, Box::new(move |cc| {
             ui::install_fonts(&cc.egui_ctx, None, None);
