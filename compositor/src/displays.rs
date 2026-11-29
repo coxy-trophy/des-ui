@@ -1,9 +1,8 @@
 //! Display settings: reports the monitors to the shell and carries out the layouts
 //! chosen there.
 //!
-//! A new layout is tried first and saved only once the user confirms it. Without that
-//! confirmation it is undone, because a mode the monitor cannot show leaves nothing on
-//! screen to click.
+//! Settings mode changes keep their visual confirmation. The projection shortcut
+//! saves automatically after all requested displays start presenting frames.
 
 use std::time::{Duration, Instant};
 
@@ -11,10 +10,108 @@ use crate::{
     DesComp,
     monitors::{self, Saved},
 };
-use des_common::ipc::{DisplayChoice, DisplayInfo, Displays, Mode, Setup, Usage};
+use des_common::ipc::{DisplayChoice, DisplayInfo, DisplayProfile, DisplaySwitchResult, Displays, Event, Mode, Setup, Usage};
 
 /// How long a new layout waits to be confirmed.
 pub const CONFIRM_WITHIN: Duration = Duration::from_secs(15);
+
+/// Allow time for connectors to train and the compositor to present the new layout.
+const PRESENT_WITHIN: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Applying,
+    Restoring,
+    Defaults,
+}
+
+pub struct DisplaySwitch {
+    ticket: u64,
+    stage: Stage,
+    pub(crate) started: Instant,
+    previous: Vec<Saved>,
+    configured: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SwitchStep {
+    Wait,
+    Save,
+    Restore,
+    UseDefaults,
+    Finish(DisplaySwitchResult),
+}
+
+fn switch_step(stage: Stage, matches: bool, same_connectors: bool, any_frame: bool, all_frames: bool, expired: bool) -> SwitchStep {
+    use DisplaySwitchResult::{Failed, Recovered, Restored};
+    use SwitchStep::{Finish, Restore, Save, UseDefaults, Wait};
+    match stage {
+        Stage::Applying if !matches || expired => Restore,
+        Stage::Applying if all_frames => Save,
+        Stage::Restoring if matches && all_frames => Finish(Restored),
+        Stage::Restoring if !same_connectors && any_frame => Finish(Recovered),
+        Stage::Restoring if expired => UseDefaults,
+        Stage::Defaults if any_frame => Finish(Recovered),
+        Stage::Defaults if expired => Finish(Failed),
+        _ => Wait,
+    }
+}
+
+fn snapshot(connected: &[DisplayInfo]) -> Vec<Saved> {
+    connected.iter().map(|monitor| Saved {
+        connector: monitors::gnome_name(&monitor.name),
+        width: monitor.current.width as i32,
+        height: monitor.current.height as i32,
+        rate: f64::from(monitor.current.refresh) / 1000.0,
+        x: monitor.x,
+        y: monitor.y,
+        scale: f64::from(monitor.setup.scale) / 100.0,
+        primary: monitor.main,
+        turn: monitor.setup.turn,
+        usage: monitor.setup.usage,
+        own: true,
+    }).collect()
+}
+
+fn same_connectors(layout: &[Saved], connected: &[DisplayInfo]) -> bool {
+    layout.len() == connected.len() && connected.iter().all(|monitor| {
+        let name = monitors::gnome_name(&monitor.name);
+        layout.iter().any(|saved| saved.connector == name)
+    })
+}
+
+fn layout_matches(layout: &[Saved], connected: &[DisplayInfo]) -> bool {
+    same_connectors(layout, connected) && layout.iter().all(|saved| {
+        connected.iter().any(|monitor| {
+            saved.connector == monitors::gnome_name(&monitor.name)
+                && saved.usage == monitor.setup.usage
+                && (saved.usage == Usage::Off
+                    || (saved.primary == monitor.main
+                        && (saved.x, saved.y) == (monitor.x, monitor.y)
+                        && saved.width == monitor.current.width as i32
+                        && saved.height == monitor.current.height as i32
+                        && (saved.rate * 1000.0 - f64::from(monitor.current.refresh)).abs() <= 1.0
+                        && (saved.scale * 100.0).round() as u32 == monitor.setup.scale
+                        && saved.turn == monitor.setup.turn))
+        })
+    })
+}
+
+fn projection_layout(profile: DisplayProfile, connected: &[DisplayInfo]) -> Option<Vec<Saved>> {
+    let main = connected.iter().filter(|m| profile.usage(&m.name, true) == Usage::Own)
+        .min_by_key(|m| !m.main)?;
+    let choices: Vec<_> = connected.iter().map(|monitor| {
+        let main = main.name == monitor.name;
+        let usage = profile.usage(&monitor.name, main);
+        DisplayChoice {
+            name: monitor.name.clone(),
+            mode: monitor.current,
+            main,
+            setup: Setup { usage, ..monitor.setup },
+        }
+    }).collect();
+    layout_for(&choices, connected)
+}
 
 /// Turns the user's choices into a layout: the monitors that are displays of their own
 /// side by side in the order given, tops aligned, and those that mirror the main
@@ -98,8 +195,104 @@ impl DesComp {
         Displays { pending, monitors }
     }
 
+    /// Switches topology on behalf of the shortcut. Detailed mode changes in
+    /// Settings use the separate, explicitly confirmed path below.
+    pub fn switch_displays(&mut self, ticket: u64, profile: DisplayProfile, connectors: Vec<String>) {
+        let result = if self.display_switch.is_some() || self.display_pending.is_some() {
+            DisplaySwitchResult::Busy
+        } else if let Some(connected) = self.hardware_displays().filter(|connected| {
+            self.display_switch_available() && profile.available(connected)
+                && connectors.len() == connected.len()
+                && connected.iter().all(|monitor| connectors.contains(&monitor.name))
+        }) {
+            if DisplayProfile::current(&connected) == Some(profile) {
+                DisplaySwitchResult::Applied
+            } else if let Some(candidate) = projection_layout(profile, &connected) {
+                self.display_override = Some(candidate);
+                let configured = self.reapply_displays();
+                self.display_switch = Some(DisplaySwitch {
+                    ticket,
+                    stage: Stage::Applying,
+                    started: Instant::now(),
+                    previous: snapshot(&connected),
+                    configured,
+                });
+                self.request_display_frames();
+                return;
+            } else {
+                DisplaySwitchResult::Unavailable
+            }
+        } else {
+            DisplaySwitchResult::Unavailable
+        };
+        self.tell(Event::display_switched(ticket, result));
+    }
+
+    pub fn cancel_display_switch(&mut self, ticket: u64) {
+        if self.display_switch.as_ref().is_some_and(|switch| switch.ticket == ticket && switch.stage == Stage::Applying) {
+            self.restore_display_switch();
+        }
+    }
+
+    fn restore_display_switch(&mut self) {
+        let Some(mut switch) = self.display_switch.take() else { return };
+        tracing::warn!(ticket = switch.ticket, "restoring the previous display layout");
+        self.display_override = Some(switch.previous.clone());
+        switch.stage = Stage::Restoring;
+        switch.configured = self.reapply_displays();
+        switch.started = Instant::now();
+        self.display_switch = Some(switch);
+        self.request_display_frames();
+    }
+
+    pub fn tick_display_switch(&mut self) {
+        let Some(switch) = self.display_switch.as_ref() else { return };
+        if !self.display_switch_available() {
+            return;
+        }
+        let Some(connected) = self.hardware_displays() else { return };
+        let (any_frame, all_frames) = self.display_frames_since(switch.started);
+        let matches = switch.configured && self.display_override.as_ref()
+            .is_some_and(|layout| layout_matches(layout, &connected));
+        let step = switch_step(switch.stage, matches, same_connectors(&switch.previous, &connected),
+            any_frame, all_frames, switch.started.elapsed() >= PRESENT_WITHIN);
+        let ticket = switch.ticket;
+        let result = match step {
+            SwitchStep::Wait => return,
+            SwitchStep::Restore => {
+                self.restore_display_switch();
+                return;
+            }
+            SwitchStep::UseDefaults => {
+                self.display_override = None;
+                self.recover_display_defaults();
+                let switch = self.display_switch.as_mut().unwrap();
+                switch.stage = Stage::Defaults;
+                switch.started = Instant::now();
+                self.request_display_frames();
+                return;
+            }
+            SwitchStep::Save => {
+                let candidate = self.display_override.as_ref().unwrap();
+                match monitors::save_own(candidate) {
+                    Ok(()) => DisplaySwitchResult::Applied,
+                    Err(error) => {
+                        tracing::error!(%error, "cannot save the switched display layout");
+                        DisplaySwitchResult::SaveFailed
+                    }
+                }
+            }
+            SwitchStep::Finish(result) => result,
+        };
+        self.display_switch = None;
+        self.tell(Event::display_switched(ticket, result));
+    }
+
     /// Tries a layout chosen in the settings. It stays only if confirmed in time.
     pub fn apply_displays(&mut self, choices: Vec<DisplayChoice>) {
+        if self.display_switch.is_some() {
+            return;
+        }
         let Some(connected) = self.hardware_displays() else {
             tracing::info!("display settings are ignored when running in a window");
             return;
@@ -192,6 +385,39 @@ mod tests {
 
     fn set(name: &str, mode: Mode, main: bool, scale: u32, turn: u16, usage: Usage) -> DisplayChoice {
         DisplayChoice { name: name.into(), mode, main, setup: Setup { scale, turn, usage } }
+    }
+
+    #[test]
+    fn projection_requires_the_full_topology_and_fresh_frames_to_save() {
+        use Stage::*;
+        use SwitchStep::*;
+        assert_eq!(switch_step(Applying, true, true, true, false, false), Wait);
+        assert_eq!(switch_step(Applying, true, true, true, true, false), Save);
+        assert_eq!(switch_step(Applying, false, true, true, true, false), Restore);
+        assert_eq!(switch_step(Applying, true, true, true, false, true), Restore);
+        assert_eq!(switch_step(Applying, false, false, true, false, false), Restore);
+        assert_eq!(switch_step(Restoring, true, true, true, true, false), Finish(DisplaySwitchResult::Restored));
+        assert_eq!(switch_step(Restoring, false, false, true, false, false), Finish(DisplaySwitchResult::Recovered));
+        assert_eq!(switch_step(Restoring, false, true, false, false, true), UseDefaults);
+        assert_eq!(switch_step(Defaults, false, false, true, false, false), Finish(DisplaySwitchResult::Recovered));
+        assert_eq!(switch_step(Defaults, false, false, false, false, true), Finish(DisplaySwitchResult::Failed));
+    }
+
+    #[test]
+    fn partial_modeset_cannot_pass_as_a_working_projection() {
+        let connected = connected();
+        let desired = projection_layout(DisplayProfile::Extend, &connected).unwrap();
+        let actual = connected.clone();
+        assert!(layout_matches(&desired, &actual));
+
+        let mut unavailable = actual.clone();
+        unavailable[1].setup.usage = Usage::Off;
+        assert!(!layout_matches(&desired, &unavailable));
+        assert!(!layout_matches(&desired, &actual[..1]));
+
+        let mut wrong_mode = actual;
+        wrong_mode[1].current.refresh = 30000;
+        assert!(!layout_matches(&desired, &wrong_mode));
     }
 
     #[test]

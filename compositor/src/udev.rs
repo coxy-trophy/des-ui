@@ -62,7 +62,10 @@ use des_common::ipc::{DisplayInfo, Mode as DisplayMode, Setup, Usage};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What travels with each frame to its page flip: whom to tell it was shown.
-type Feedback = Option<smithay::desktop::utils::OutputPresentationFeedback>;
+struct Feedback {
+    queued_at: Instant,
+    presentation: Option<smithay::desktop::utils::OutputPresentationFeedback>,
+}
 type Manager =
     DrmOutputManager<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, Feedback, DrmDeviceFd>;
 type Surface = DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, Feedback, DrmDeviceFd>;
@@ -172,6 +175,7 @@ struct Monitor {
     pending_since: Option<Instant>,
     /// Whether a frame has reached this monitor yet.
     lit: bool,
+    presented_at: Option<Instant>,
     /// Not to be drawn before this: just after a refresh, the next frame waits until
     /// shortly before the one after, so that what it shows is fresh and frames come
     /// evenly spaced however this monitor's rate and the others' line up.
@@ -198,7 +202,7 @@ pub struct UdevData {
     pub renderer: GlesRenderer,
     /// Connected monitors, the main display first.
     monitors: Vec<Monitor>,
-    /// Connected monitors that are turned off in the settings.
+    /// Connected monitors without active scanout.
     dark: Vec<DisplayInfo>,
     manager: Manager,
     /// False while another virtual terminal owns the displays.
@@ -344,10 +348,16 @@ pub fn init_udev(
                 };
                 if let Some(monitor) = udev.monitors.iter_mut().find(|monitor| monitor.crtc == crtc) {
                     match monitor.surface.frame_submitted() {
-                        Ok(Some(Some(mut feedback))) => {
-                            crate::handlers::presentation::presented(&mut feedback, metadata.as_ref(), monitor.refresh)
+                        Ok(Some(frame)) => {
+                            monitor.presented_at = Some(frame.queued_at);
+                            if let Some(mut feedback) = frame.presentation {
+                                crate::handlers::presentation::presented(&mut feedback, metadata.as_ref(), monitor.refresh);
+                            }
+                            if !std::mem::replace(&mut monitor.lit, true) {
+                                tracing::info!(output = %monitor.output.name(), "first frame on screen");
+                            }
                         }
-                        Ok(_) => {}
+                        Ok(None) => {}
                         Err(e) => tracing::warn!("page flip bookkeeping failed: {e}"),
                     }
                     monitor.pending_since = None;
@@ -364,9 +374,6 @@ pub fn init_udev(
                             "frames"
                         );
                         (monitor.shown, monitor.worst, monitor.counting_since) = (0, Duration::ZERO, Instant::now());
-                    }
-                    if !std::mem::replace(&mut monitor.lit, true) {
-                        tracing::info!(output = %monitor.output.name(), "first frame on screen");
                     }
                     udev.flips += 1;
                 }
@@ -649,9 +656,13 @@ fn connector_name(info: &connector::Info) -> String {
 
 impl DesComp {
     /// Brings the set of monitors in line with what is plugged in, then lays them out.
-    fn rescan_monitors(&mut self) {
+    fn rescan_monitors(&mut self) -> bool {
+        self.rescan_displays(false)
+    }
+
+    fn rescan_displays(&mut self, use_defaults: bool) -> bool {
         let Some(udev) = self.udev.as_mut() else {
-            return;
+            return false;
         };
         let (resources, connected) = {
             let drm = udev.manager.device();
@@ -659,7 +670,7 @@ impl DesComp {
                 Ok(resources) => resources,
                 Err(e) => {
                     tracing::warn!("cannot list display connectors: {e}");
-                    return;
+                    return false;
                 }
             };
             let connected: Vec<connector::Info> = resources
@@ -677,6 +688,7 @@ impl DesComp {
             .collect();
         // A layout just chosen in the settings comes before the saved ones.
         let saved = match &self.display_override {
+            _ if use_defaults => monitors::Layout::default(),
             Some(layout) if layout.len() == names.len() && names.iter().all(|name| layout.iter().any(|saved| &saved.connector == name)) => {
                 monitors::Layout {
                     monitors: layout.clone(),
@@ -691,6 +703,7 @@ impl DesComp {
         let any_on = connected.iter().any(|info| !off(&connector_name(info)));
         let off = |name: &str| any_on && off(name);
         udev.dark.clear();
+        let mut cleared = true;
 
         let mut index = 0;
         while index < udev.monitors.len() {
@@ -721,6 +734,7 @@ impl DesComp {
             // Dropping the surface is not enough to stop the monitor showing its last picture.
             if let Err(e) = gone.surface.with_compositor(|compositor| compositor.clear()) {
                 tracing::warn!("cannot turn the screen off: {e}");
+                cleared = false;
             }
             self.space.unmap_output(&gone.output);
             self.display_handle.remove_global::<DesComp>(gone.global.clone());
@@ -732,28 +746,6 @@ impl DesComp {
             }
             let name = connector_name(info);
             if off(&name) {
-                let modes = offered_modes(info, None);
-                let wanted = saved.get(&monitors::gnome_name(&name));
-                let current = wanted
-                    .and_then(|saved| {
-                        modes
-                            .iter()
-                            .filter(|mode| (mode.width as i32, mode.height as i32) == (saved.width, saved.height))
-                            .min_by_key(|mode| (mode.refresh as f64 - saved.rate * 1000.0).abs() as u64)
-                    })
-                    .or(modes.first())
-                    .copied();
-                if let Some(current) = current {
-                    udev.dark.push(DisplayInfo {
-                        name,
-                        main: false,
-                        x: i32::MAX,
-                        y: 0,
-                        current,
-                        modes,
-                        setup: wanted.map_or(Setup::default(), setup_of),
-                    });
-                }
                 continue;
             }
             // Each monitor needs a CRTC of its own, out of those its connector can use.
@@ -853,12 +845,43 @@ impl DesComp {
                 setup: Setup::default(),
                 pending_since: None,
                 lit: false,
+                presented_at: None,
                 draw_after: None,
                 draw_cost: Duration::from_millis(4),
                 shown: 0,
                 worst: Duration::ZERO,
                 counting_since: Instant::now(),
             });
+        }
+
+        // Keep all connected outputs in the inventory, including connectors
+        // which could not be lit. A switch can then distinguish an unavailable
+        // target from one the user has simply turned off.
+        for info in &connected {
+            if udev.monitors.iter().any(|monitor| monitor.connector == info.handle()) {
+                continue;
+            }
+            let name = connector_name(info);
+            let modes = offered_modes(info, None);
+            let wanted = saved.get(&monitors::gnome_name(&name));
+            let current = wanted.and_then(|saved| {
+                modes.iter()
+                    .filter(|mode| (mode.width as i32, mode.height as i32) == (saved.width, saved.height))
+                    .min_by_key(|mode| (mode.refresh as f64 - saved.rate * 1000.0).abs() as u64)
+            }).or(modes.first()).copied();
+            if let Some(current) = current {
+                let mut setup = wanted.map_or(Setup::default(), setup_of);
+                setup.usage = Usage::Off;
+                udev.dark.push(DisplayInfo {
+                    name,
+                    main: false,
+                    x: i32::MAX,
+                    y: 0,
+                    current,
+                    modes,
+                    setup,
+                });
+            }
         }
 
         // Arrange the monitors as saved, if what is saved describes exactly this set.
@@ -936,6 +959,7 @@ impl DesComp {
             }
         }
         self.set_screens(screens);
+        cleared
     }
 
     /// Applies the input settings in force to every device present.
@@ -993,9 +1017,9 @@ impl DesComp {
 
     /// Makes the monitors follow the layout now in force. A monitor whose mode has to
     /// change is set up afresh, the way a newly plugged one is.
-    pub fn reapply_displays(&mut self) {
+    pub fn reapply_displays(&mut self) -> bool {
         let Some(udev) = self.udev.as_mut() else {
-            return;
+            return false;
         };
         let wanted = self.display_override.clone().unwrap_or_default();
         let mut index = 0;
@@ -1017,7 +1041,32 @@ impl DesComp {
                 index += 1;
             }
         }
-        self.rescan_monitors();
+        self.rescan_monitors()
+    }
+
+    pub(crate) fn recover_display_defaults(&mut self) {
+        self.rescan_displays(true);
+    }
+
+    pub(crate) fn display_switch_available(&self) -> bool {
+        !self.screens_off && self.udev.as_ref().is_some_and(|udev| udev.active)
+    }
+
+    /// Demand a scanout after the reconfiguration, even when the contents of an
+    /// unchanged screen have no damage. Outstanding flips retain their old time.
+    pub(crate) fn request_display_frames(&mut self) {
+        if let Some(udev) = &mut self.udev {
+            for monitor in &mut udev.monitors {
+                monitor.surface.reset_buffers();
+                monitor.draw_after = None;
+            }
+        }
+    }
+
+    pub(crate) fn display_frames_since(&self, since: Instant) -> (bool, bool) {
+        let Some(udev) = &self.udev else { return (false, false) };
+        let fresh = |monitor: &Monitor| monitor.presented_at.is_some_and(|at| at >= since);
+        (udev.monitors.iter().any(fresh), !udev.monitors.is_empty() && udev.monitors.iter().all(fresh))
     }
 
     pub(crate) fn displays_available_for_saver(&self) -> bool {
@@ -1058,6 +1107,7 @@ impl DesComp {
         let docks = self.dock_layers();
         let primary = self.screens.first().map(|screen| screen.loc);
         let now = Instant::now();
+        let verify_after = self.display_switch.as_ref().map(|switch| switch.started);
         let beneath: Vec<&smithay::desktop::Window> = self.shell.iter().chain(self.backdrops.iter()).collect();
         let layers = self.beneath();
         self.phosphor.begin_frame();
@@ -1157,7 +1207,8 @@ impl DesComp {
                 .current_mode()
                 .map(|mode| monitor.output.current_transform().transform_size(mode.size))
                 .unwrap_or_default();
-            match self.phosphor.process(renderer, &monitor.output.name(), size, geometry.size, scale, &elements, false) {
+            let checking = verify_after.is_some_and(|since| monitor.presented_at.is_none_or(|at| at < since));
+            match self.phosphor.process(renderer, &monitor.output.name(), size, geometry.size, scale, &elements, checking) {
                 crate::phosphor::Pass::Direct => {}
                 crate::phosphor::Pass::Unchanged => continue,
                 crate::phosphor::Pass::Draw(frame) => elements = vec![OutputElements::Phosphor(frame)],
@@ -1168,7 +1219,10 @@ impl DesComp {
                 .render_frame(renderer, &elements, [0.0, 0.0, 0.0, 1.0], FrameFlags::empty())
                 .map(|result| !result.is_empty);
             match drawn {
-                Ok(true) => match monitor.surface.queue_frame(Some(crate::handlers::presentation::feedback_for(&self.space, &monitor.output))) {
+                Ok(true) => match monitor.surface.queue_frame(Feedback {
+                    queued_at: began,
+                    presentation: Some(crate::handlers::presentation::feedback_for(&self.space, &monitor.output)),
+                }) {
                     Ok(()) => {
                         monitor.pending_since = Some(Instant::now());
                         let cost = began.elapsed();

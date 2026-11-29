@@ -216,6 +216,7 @@ pub struct DesComp {
     /// keyboard is its alone.
     pub locked: bool,
     pub display_override: Option<Vec<crate::monitors::Saved>>,
+    pub display_switch: Option<crate::displays::DisplaySwitch>,
     /// Set while a new layout waits to be confirmed: what to go back to, and since when.
     pub display_pending: Option<(Option<Vec<crate::monitors::Saved>>, Instant)>,
     pub screenshot: Option<PathBuf>,
@@ -405,6 +406,7 @@ impl DesComp {
             keymap_applied: None,
             locked: false,
             display_override: None,
+            display_switch: None,
             display_pending: None,
             screenshot: None,
             motions: crate::motion::Motions::new(crate::motion::wanted()),
@@ -558,6 +560,7 @@ impl DesComp {
                 }
             }
         }
+        self.tick_display_switch();
         // A display change nobody confirmed is taken back: the screen may be unreadable.
         if self.display_pending.as_ref().is_some_and(|(_, since)| since.elapsed() > crate::displays::CONFIRM_WITHIN) {
             self.revert_displays();

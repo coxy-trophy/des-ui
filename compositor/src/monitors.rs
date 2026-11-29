@@ -2,7 +2,7 @@
 //! this desktop drives each monitor in a mode already known to work on it, arranged the
 //! way the monitors physically stand.
 
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 
 use des_common::ipc::Usage;
 
@@ -245,10 +245,13 @@ pub fn save_own(layout: &[Saved]) -> std::io::Result<()> {
     let path = own_path().ok_or_else(|| std::io::Error::other("no home directory"))?;
     let mut configurations = std::fs::read_to_string(&path).map(|text| parse_own(&text)).unwrap_or_default();
     replace(&mut configurations, layout);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, format_own(&configurations))
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no display settings directory"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(format_own(&configurations).as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Every saved layout: this desktop's own first, so they win, then GNOME's.

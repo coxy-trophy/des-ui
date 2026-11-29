@@ -55,6 +55,7 @@ pub struct Desktop {
     /// Likewise for the quick settings shortcut.
     pub quick_requested: bool,
     pub display_switch_requested: bool,
+    pub display_switch_result: Option<(u64, des_common::ipc::DisplaySwitchResult)>,
     /// Likewise for the power key.
     pub power_requested: bool,
     /// Screenshots the compositor took, waiting to be taken over.
@@ -122,6 +123,7 @@ impl Desktop {
             notifications_requested: false,
             quick_requested: false,
             display_switch_requested: false,
+            display_switch_result: None,
             power_requested: false,
             shots: Vec::new(),
             shot_failures: Vec::new(),
@@ -189,6 +191,7 @@ impl Desktop {
                 Event::Notifications => self.notifications_requested = true,
                 Event::Quick => self.quick_requested = true,
                 Event::DisplaySwitch => self.display_switch_requested = true,
+                Event::DisplaySwitched { ticket, result } => self.display_switch_result = Some((ticket, result)),
                 Event::Power => self.power_requested = true,
                 Event::Shot { request, mode, width, height, window, path } => self.shots.push(crate::capture::Shot { request, mode, width, height, window, path }),
                 Event::ShotFailed { request, reason } => self.shot_failures.push((request, reason)),

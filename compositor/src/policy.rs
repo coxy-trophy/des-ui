@@ -1936,6 +1936,8 @@ impl DesComp {
                     }
                 }
                 Command::ApplyDisplays(choices) => self.apply_displays(choices),
+                Command::SwitchDisplays { ticket, profile, connectors } => self.switch_displays(ticket, profile, connectors),
+                Command::CancelDisplaySwitch(ticket) => self.cancel_display_switch(ticket),
                 Command::KeepDisplays => self.keep_displays(),
                 Command::RevertDisplays => self.revert_displays(),
                 Command::ReloadInput => self.reload_input(),
