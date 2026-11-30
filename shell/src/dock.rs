@@ -768,7 +768,7 @@ fn vitals_corner(ui:&mut egui::Ui,theme:&Theme,rect:egui::Rect,vitals:&Vitals)->
         painter.rect_filled(egui::Rect::from_min_max(egui::pos2(track.left(),track.bottom()-track.height()*frac),track.max),3.0,ink);
     };
     well(rect.center().x-7.0,vitals.cpu);well(rect.center().x+7.0,vitals.memory);
-    painter.text(egui::pos2(rect.center().x,rect.top()+46.0),Align2::CENTER_CENTER,"CPU MEM",ui::mono(8.5),ui::LABEL);
+    painter.text(egui::pos2(rect.center().x,rect.top()+46.0),Align2::CENTER_CENTER,"CPU MEM",ui::mono(8.5),ui::SECONDARY);
     if vitals.failed>0 {
         let at=egui::pos2(rect.center().x,rect.top()+60.0);
         painter.circle_filled(at-vec2(6.0,0.0),3.0,ui::CAUTION);
