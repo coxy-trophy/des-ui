@@ -1425,7 +1425,7 @@ impl FsView {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 ui::text(ui, &truncate(&name, 40), ui::mono(11.0), theme.main);
                 for words in ["Space preview", "↵ type its path", "arrows move", "Esc back to the terminal"] {
-                    ui::text(ui, words, ui::mono(11.0), ui::LABEL);
+                    ui::text(ui, words, ui::mono(11.0), ui::SECONDARY);
                 }
             });
         }

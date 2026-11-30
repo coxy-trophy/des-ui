@@ -149,8 +149,7 @@ pub(crate) fn shape(
             if plate.liquid {
                 let look = Look::default();
                 gl.uniform_3_f32_slice(location("lens").as_ref(), &plate.finish.lens());
-                gl.uniform_4_f32(location("glass").as_ref(), look.index, look.dispersion, look.absorption, look.depth);
-                gl.uniform_2_f32(location("film").as_ref(), look.film_nm, look.iridescence);
+                gl.uniform_3_f32(location("glass").as_ref(), look.index, look.absorption, look.depth);
             }
             for (name, value) in [
                 ("srgb", if srgb { 1.0 } else { 0.0 }),
@@ -184,9 +183,7 @@ out vec4 color;
 uniform sampler2D sharp, soft;
 uniform vec4 bounds;
 uniform vec2 size, screen_size;
-uniform vec3 optics, lens;
-uniform vec4 glass;
-uniform vec2 film;
+uniform vec3 optics, lens, glass;
 uniform bool liquid;
 uniform float radius, ppp, dim, transmission, opacity;
 
@@ -211,40 +208,42 @@ float bevel_height(float t) {
     return pow(1.0 - x * x * x, 1.0 / 3.0);
 }
 
+// Roll off bright wallpaper gradually so the interior keeps its tonal detail
+// while secondary labels stay legible. Scale in linear light to preserve hue.
+vec3 liquid_tone(vec3 paper, vec3 tint, float amount, float ceiling) {
+    vec3 colour = linear_rgb(mix(tint, paper, amount));
+    return gamma(colour * (ceiling / (0.04 + luminance(colour))));
+}
+
 vec3 liquid_plate(vec2 at, vec2 outward, float distance) {
     vec3 tint = vec3(0.036, 0.055, 0.075);
     float width = min(lens.x, min(size.x, size.y) * 0.5);
-    float amount = clamp(transmission * 1.9, 0.0, 1.0);
-    // Reserve the bright optical detail for the perimeter. The flat body is
-    // kept below the contrast ceiling for the shell's smallest labels.
-    vec3 body = frosted_body(sample_(soft, at) * (1.0 - dim), tint, amount, 0.0095);
+    float blocked = 1.0 - transmission;
+    float amount = 1.0 - blocked * blocked;
+    vec3 body = liquid_tone(sample_(soft, at) * (1.0 - dim), tint, amount, 0.037);
     if (distance >= width || amount <= 0.0) return body;
 
     float slope = width * (bevel_height((distance + 0.5) / width)
                            - bevel_height((distance - 0.5) / width));
-    vec3 n = normalize(vec3(outward * slope * glass.w, 1.0));
+    vec3 n = normalize(vec3(outward * slope * glass.z, 1.0));
     float slab = lens.y * bevel_height(distance / width);
-    vec3 ior = glass_indices(glass.x, glass.y);
-    float tr, tg, tb, pr, pg, pb;
-    vec3 red = trace_glass(n, ior.r, slab, lens.z, glass.z, tr, pr);
-    vec3 green = trace_glass(n, ior.g, slab, lens.z, glass.z, tg, pg);
-    vec3 blue = trace_glass(n, ior.b, slab, lens.z, glass.z, tb, pb);
-    vec3 bent = vec3(sample_(sharp, at + red.xy / screen_size).r * tr,
-                     sample_(sharp, at + green.xy / screen_size).g * tg,
-                     sample_(sharp, at + blue.xy / screen_size).b * tb);
-    vec3 coating = glass_film(n.z, film.x, film.y);
-    vec2 reflected_at = at + reflect(vec3(0.0, 0.0, -1.0), n).xy * lens.z / screen_size;
-    vec3 reflected = sample_(sharp, reflected_at);
-    vec3 reflection = vec3(red.z, green.z, blue.z) + coating * (1.0 - n.z);
-    vec3 seen = bent * (1.0 - 0.6 * coating) + reflected * reflection;
+    // One ray bends all three channels together. Limit extreme grazing shifts
+    // smoothly so high-frequency detail does not bunch up at the silhouette.
+    float through, path;
+    vec2 shift = trace_glass(n, glass.x, slab, lens.z, glass.y, through, path).xy;
+    vec2 relative = shift / (0.75 * lens.z);
+    vec2 refracted_at = at + shift * inversesqrt(1.0 + dot(relative, relative)) / screen_size;
+    vec3 bent = mix(sample_(sharp, refracted_at), sample_(soft, refracted_at), 0.22);
+    vec2 reflected_at = at + reflect(vec3(0.0, 0.0, -1.0), n).xy * (0.25 * lens.z) / screen_size;
+    vec3 reflected = sample_(soft, reflected_at);
+    vec3 seen = mix(reflected, bent, 0.30 + 0.70 * through);
 
-    // A broader bevel gives the wallpaper room to bend. Its brightest part
-    // stays near the silhouette, fading into the tinted body before the text.
+    // Fade the optical highlight into the body before the text.
     float bevel = 1.0 - smoothstep(1.0, width, distance);
     float rim = 1.0 - smoothstep(0.0, 1.7, distance);
     float facing = 0.25 + 0.75 * max(dot(outward, vec2(-0.7071)), 0.0);
-    vec3 clear = frosted_body(seen * (1.0 - dim * 0.42), tint, amount, 0.095);
-    return mix(body, clear, bevel) + rim * facing * vec3(0.19, 0.22, 0.26);
+    vec3 clear = liquid_tone(seen * (1.0 - dim), tint, amount, 0.055);
+    return mix(body, clear, bevel) + vec3(0.105 * rim * facing);
 }
 
 void main() {
