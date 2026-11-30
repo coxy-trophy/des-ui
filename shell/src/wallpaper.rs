@@ -120,12 +120,18 @@ fn prepare(request: &Request) -> Result<Pixels, String> {
     let path = asset.as_ref().map_or(request.path.as_path(), |a| a.path.as_path());
     let image = decode(&read_bounded(path)?)?.thumbnail(1600, 1600).to_rgba8();
     let peak = image.pixels().fold([0; 3], |peak, pixel| [peak[0].max(pixel[0]), peak[1].max(pixel[1]), peak[2].max(pixel[2])]);
-    let small = image::imageops::thumbnail(&image, 640, 640);
-    // Resolution-independent strength; the UI labels this as strength, not pixels.
-    let sigma = request.blur * small.width().max(small.height()) as f32 / 1920.0;
-    let soft = if sigma > 0.0 { image::imageops::blur(&small, sigma) } else { small };
+    let soft = soft_backdrop(&image, request.blur);
     let color = |image: image::RgbaImage| egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw());
     Ok(Pixels { original: color(image), soft: color(soft), peak, asset })
+}
+fn soft_backdrop(image: &image::RgbaImage, blur: f32) -> image::RgbaImage {
+    let longest = image.width().max(image.height());
+    let limit = longest.min(640);
+    let scaled = |side: u32| ((side * limit + longest / 2) / longest).max(1);
+    let small = image::imageops::thumbnail(image, scaled(image.width()), scaled(image.height()));
+    // Resolution-independent strength; the UI labels this as strength, not pixels.
+    let sigma = blur * limit as f32 / 1920.0;
+    if sigma > 0.0 { image::imageops::blur(&small, sigma) } else { small }
 }
 static CLIENT: AtomicU64 = AtomicU64::new(1);
 pub struct Loader {
@@ -279,6 +285,14 @@ mod tests {
         drop(asset);
         assert!(path.exists(), "successfully saved imports must survive editor/loader shutdown");
     }
+    #[test]
+    fn soft_wallpaper_keeps_the_sharp_wallpaper_aspect() {
+        let portrait = image::RgbaImage::from_pixel(400, 800, image::Rgba([10, 20, 30, 255]));
+        let landscape = image::RgbaImage::from_pixel(800, 400, image::Rgba([10, 20, 30, 255]));
+        assert_eq!(soft_backdrop(&portrait, 18.0).dimensions(), (320, 640));
+        assert_eq!(soft_backdrop(&landscape, 0.0).dimensions(), (640, 320));
+    }
+
     #[test]
     fn wallpaper_geometry_preserves_aspect_and_crops_without_stretching() {
         use des_common::appearance::WallpaperFit;

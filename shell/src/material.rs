@@ -2,7 +2,10 @@
 //! of text, layout and input; this module only paints their background.
 use eframe::egui::{self, Color32, Rect, Shape};
 use des_common::appearance::{AppearanceSettings, SurfaceStyle};
-use crate::{ui, wallpaper::{WallpaperView, geometry}};
+use crate::{
+    glass::{Backdrop, plate::{self, Finish, Plate}},
+    ui, wallpaper::{WallpaperView, geometry},
+};
 
 #[derive(Clone)]
 struct State { appearance: AppearanceSettings, wallpaper: Option<WallpaperView> }
@@ -104,7 +107,9 @@ fn shapes_for(screen: Rect, rect: Rect, radius: f32, role: Role, state: &State) 
     if !background && state.appearance.effective_style(false) == SurfaceStyle::Solid { return shapes; }
     let Some(wallpaper) = &state.wallpaper else { return shapes; };
     let texture = wallpaper.texture(state.appearance.blur > 0.0);
-    let (dest, uv) = geometry(screen, texture.size_vec2(), state.appearance.fit);
+    // Always align all samples to the original wallpaper, including when the
+    // smaller blur texture's dimensions round to a slightly different ratio.
+    let (dest, uv) = geometry(screen, wallpaper.texture(false).size_vec2(), state.appearance.fit);
     let visible = rect.intersect(dest);
     if visible.is_positive() {
         let local_min = (visible.min - dest.min) / dest.size();
@@ -123,6 +128,52 @@ pub fn paint(ctx: &egui::Context, painter: &egui::Painter, rect: Rect, radius: f
     painter.add(Shape::Vec(shapes(ctx, rect, radius, role)));
 }
 
+/// Paints the shared desktop glass in the supplied bounds. An opaque theme,
+/// missing wallpaper, or an unavailable renderer uses the original surface.
+pub(crate) fn chrome(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    finish: Finish,
+    solid: Option<Color32>,
+) -> Vec<Shape> {
+    let ctx = painter.ctx();
+    let state = ctx.data(|data| data.get_temp::<State>(key()));
+    chrome_for(painter, ctx.screen_rect(), rect, radius, finish, solid, state.as_ref())
+}
+
+fn chrome_for(
+    painter: &egui::Painter,
+    screen: Rect,
+    rect: Rect,
+    radius: f32,
+    finish: Finish,
+    solid: Option<Color32>,
+    state: Option<&State>,
+) -> Vec<Shape> {
+    let fallback = || Shape::rect_filled(rect, radius, solid.unwrap_or(ui::PANEL));
+    let Some(state) = state else { return vec![fallback()] };
+    let appearance = &state.appearance;
+    if appearance.effective_style(false) == SurfaceStyle::Solid {
+        return vec![fallback()];
+    }
+    let Some(wallpaper) = &state.wallpaper else { return vec![fallback()] };
+    let sharp = wallpaper.texture(false);
+    let soft = wallpaper.texture(appearance.blur > 0.0);
+    let (dest, uv) = geometry(screen, sharp.size_vec2(), appearance.fit);
+    let backdrop = Backdrop { sharp: sharp.id(), soft: soft.id(), dest, uv };
+    let transmission = (1.0 - appearance.opacity / 100.0) * match finish {
+        Finish::Panel => 0.90,
+        Finish::Strip => 1.12,
+        Finish::Card => 0.78,
+    };
+    let mut shapes = shapes_for(screen, rect, radius, Role::Panel, state);
+    shapes.push(plate::shape(painter, screen, backdrop, Plate {
+        rect, radius, finish, dim: appearance.dim / 100.0, transmission,
+    }));
+    shapes
+}
+
 /// Paint a content-sized native frame with the shared backdrop, behind its widgets.
 /// The frame retains native menu/modal geometry and clipping ownership.
 pub fn surface<R>(ui: &mut egui::Ui, frame: egui::Frame, role: Role, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
@@ -136,8 +187,25 @@ pub fn surface<R>(ui: &mut egui::Ui, frame: egui::Frame, role: Role, add: impl F
 /// The editor uses the exact desktop painter with a preview-local screen origin.
 pub fn preview(painter: &egui::Painter, rect: Rect, appearance: &AppearanceSettings, wallpaper: Option<&WallpaperView>) {
     let state = State { appearance: appearance.clone(), wallpaper: wallpaper.cloned() };
+    let content = rect.shrink(12.0_f32.min(rect.width() * 0.1));
+    let strip_height = 26.0;
+    let frame = Rect::from_min_max(content.min, content.right_bottom() - egui::vec2(0.0, strip_height + 8.0));
+    let panel_width = frame.width() * 0.34;
+    let panel = Rect::from_min_size(frame.min, egui::vec2(panel_width, frame.height()));
+    let terminal = Rect::from_min_max(panel.right_top() + egui::vec2(8.0, 0.0), frame.right_bottom());
+    let strip = Rect::from_center_size(
+        content.center_bottom() - egui::vec2(0.0, strip_height / 2.0),
+        egui::vec2(content.width() * 0.44, strip_height),
+    );
     painter.add(Shape::Vec(shapes_for(rect, rect, 0.0, Role::Background, &state)));
-    painter.add(Shape::Vec(shapes_for(rect, rect.shrink(16.0), 0.0, Role::Terminal, &state)));
+    let radius = des_common::frame::RADIUS;
+    painter.add(Shape::Vec(chrome_for(painter, rect, panel, radius, Finish::Panel, None, Some(&state))));
+    painter.add(Shape::Vec(shapes_for(rect, terminal, radius, Role::Terminal, &state)));
+    painter.add(Shape::Vec(chrome_for(painter, rect, strip, strip_height / 2.0, Finish::Strip, None, Some(&state))));
+    for (region, label) in [(panel, "Panel"), (terminal, "Terminal"), (strip, "Status strip")] {
+        let painter = painter.with_clip_rect(region);
+        painter.text(region.center(), egui::Align2::CENTER_CENTER, label, ui::display(12.0), ui::TEXT);
+    }
 }
 
 #[cfg(test)]

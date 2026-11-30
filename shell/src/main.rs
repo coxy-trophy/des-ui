@@ -1191,16 +1191,18 @@ fn region<R>(
     layout: Layout,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    region_surface(ui, rect, margin, layout, 0.0, add)
+    material::paint(ui.ctx(), ui.painter(), rect, 0.0, material::Role::Panel);
+    region_content(ui, rect, margin, layout, add)
 }
 
 fn frame_region<R>(ui: &mut Ui, rect: Rect, margin: egui::Vec2, layout: Layout, add: impl FnOnce(&mut Ui) -> R) -> R {
-    region_surface(ui, rect, margin, layout, des_common::frame::RADIUS, add)
+    paint_frame_surface(ui.painter(), rect);
+    region_content(ui, rect, margin, layout, add)
 }
 
 /// The panel surface follows its reveal. Its controls keep their full-size layout.
 fn side_region<R>(ui: &mut Ui, rect: Rect, visible: Rect, margin: egui::Vec2, reveal: f32, open: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
-    material::paint(ui.ctx(), ui.painter(), visible, des_common::frame::RADIUS, material::Role::Panel);
+    paint_frame_surface(ui.painter(), visible);
     let builder = UiBuilder::new().max_rect(rect.shrink2(margin)).layout(Layout::top_down(Align::Min));
     let opacity = ((reveal - 0.6) / 0.4).clamp(0.0, 1.0);
     let mut child = ui.new_child(if open && opacity > 0.0 { builder } else { builder.disabled() });
@@ -1209,8 +1211,13 @@ fn side_region<R>(ui: &mut Ui, rect: Rect, visible: Rect, margin: egui::Vec2, re
     add(&mut child)
 }
 
-fn region_surface<R>(ui: &mut Ui, rect: Rect, margin: egui::Vec2, layout: Layout, radius: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    material::paint(ui.ctx(), ui.painter(), rect, radius, material::Role::Panel);
+fn paint_frame_surface(painter: &egui::Painter, rect: Rect) {
+    painter.add(egui::Shape::Vec(material::chrome(
+        painter, rect, des_common::frame::RADIUS, crate::glass::plate::Finish::Panel, None,
+    )));
+}
+
+fn region_content<R>(ui: &mut Ui, rect: Rect, margin: egui::Vec2, layout: Layout, add: impl FnOnce(&mut Ui) -> R) -> R {
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(margin)).layout(layout));
     child.set_clip_rect(rect);
     add(&mut child)

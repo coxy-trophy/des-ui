@@ -82,8 +82,6 @@ impl Editor {
         // The settings page already titles this; the preview leads.
         let (preview, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 160.0), egui::Sense::hover());
         crate::material::preview(ui.painter(), preview, &self.draft, self.loader.view.as_ref());
-        let panel = preview.shrink(16.0);
-        ui.painter().text(panel.left_top() + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, "Terminal preview\n$ ready", ui::mono(13.0), ui::TEXT);
         ui.add_space(16.0);
         crate::settings::heading(ui, "WALLPAPER", "Choose a picture and adjust its background.");
         ui.horizontal_wrapped(|ui| {

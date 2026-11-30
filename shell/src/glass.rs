@@ -20,6 +20,8 @@ use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod plate;
+
 /// A piece of glass.
 #[derive(Clone)]
 pub enum Shape {
@@ -137,6 +139,10 @@ impl Glass {
         self.shared.lock().map(|s| s.generation > 0).unwrap_or(false)
     }
 
+    pub fn rendered(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.gpu.uploaded != 0 && !s.gpu.failed)
+    }
+
     /// The glass over all of `screen`, as a shape to paint: the wallpaper, darkened
     /// a little at the top and bottom, with `shapes` as glass of colour `tone` on it.
     /// It covers the whole screen, so what should show on the glass is painted after.
@@ -170,13 +176,16 @@ impl Glass {
         let dest = to_uv(backdrop.dest);
         let uv = [backdrop.uv.min.x, backdrop.uv.min.y, backdrop.uv.width(), backdrop.uv.height()];
         let tone = [tone.r() as f32 / 255.0, tone.g() as f32 / 255.0, tone.b() as f32 / 255.0];
+        let repaint = ctx.clone();
         let callback = egui_glow::CallbackFn::new(move |info, painter| {
             let Ok(mut shared) = shared.lock() else { return };
+            let first = shared.gpu.uploaded == 0;
             let viewport = info.viewport_in_pixels();
             // SAFETY: called by egui_glow on its own GL context during painting; every
             // object used here was made on that context, and egui_glow restores its
             // own state after a callback.
             unsafe { draw(&mut shared, painter, [viewport.left_px, viewport.from_bottom_px, viewport.width_px, viewport.height_px], backdrop, dest, uv, tone, look) };
+            if first && shared.gpu.uploaded != 0 { repaint.request_repaint(); }
         });
         Some(egui::Shape::Callback(egui::PaintCallback { rect: screen, callback: Arc::new(callback) }))
     }
@@ -204,7 +213,10 @@ fn fields(atlas: Option<&egui::epaint::FontImage>, size: [usize; 2], origin: Pos
     let mut regions = Vec::new();
     for shape in shapes {
         let bounds = match shape {
-            Shape::Pill(rect) => { pill(&mut cover, size, origin, ppp, *rect); *rect }
+            Shape::Pill(rect) => {
+                pill(size, origin, ppp, *rect, |i, coverage| cover[i] = cover[i].max(coverage));
+                *rect
+            }
             Shape::Bird(rect) => {
                 let pixels = Rect::from_min_max(((rect.min - origin) * ppp).to_pos2(), ((rect.max - origin) * ppp).to_pos2());
                 crate::bird::cover(&mut cover, size, pixels);
@@ -226,15 +238,25 @@ fn fields(atlas: Option<&egui::epaint::FontImage>, size: [usize; 2], origin: Pos
     for (x0, y0, x1, y1) in regions {
         bevel_region(&cover, &mut surface, size, (x0, y0, x1, y1), bevel.max(1.0), curve);
     }
-    // The coverage in r, its blur (for the shadow) in g.
+    // The coverage in r, its blur in g, and the frosted control coverage in b.
     let blurred = box_blur(&cover, size, blur);
     let mut both = vec![0.0_f32; w * h * 4];
-    for i in 0..w * h { both[i * 4] = cover[i]; both[i * 4 + 1] = blurred[i]; }
+    for (pixel, (coverage, shadow)) in both.chunks_exact_mut(4).zip(cover.into_iter().zip(blurred)) {
+        pixel[0] = coverage;
+        pixel[1] = shadow;
+    }
+    for shape in shapes {
+        if let Shape::Pill(rect) = shape {
+            pill(size, origin, ppp, *rect, |i, coverage| {
+                both[i * 4 + 2] = both[i * 4 + 2].max(coverage);
+            });
+        }
+    }
     Fields { size, surface, cover: both }
 }
 
 /// A fully rounded rectangle, antialiased.
-fn pill(cover: &mut [f32], [w, h]: [usize; 2], origin: Pos2, ppp: f32, rect: Rect) {
+fn pill([w, h]: [usize; 2], origin: Pos2, ppp: f32, rect: Rect, mut write: impl FnMut(usize, f32)) {
     let r = Rect::from_min_max(((rect.min - origin) * ppp).to_pos2(), ((rect.max - origin) * ppp).to_pos2());
     let radius = r.height().min(r.width()) / 2.0;
     let inner = r.shrink(radius);
@@ -246,9 +268,7 @@ fn pill(cover: &mut [f32], [w, h]: [usize; 2], origin: Pos2, ppp: f32, rect: Rec
             let dx = (inner.min.x - p.x).max(p.x - inner.max.x).max(0.0);
             let dy = (inner.min.y - p.y).max(p.y - inner.max.y).max(0.0);
             let d = (dx * dx + dy * dy).sqrt() - radius;
-            let c = (0.5 - d).clamp(0.0, 1.0);
-            let i = y * w + x;
-            cover[i] = cover[i].max(c);
+            write(y * w + x, (0.5 - d).clamp(0.0, 1.0));
         }
     }
 }
@@ -404,19 +424,41 @@ void main() {
 }
 "#;
 
+// Shared by the lock optics and the smaller glass surfaces on the desktop.
+// The shader works in sRGB to match the rest of the egui painter, but limits
+// backgrounds in linear luminance so light labels retain their contrast.
+const MATERIAL_GLSL: &str = r#"
+uniform vec4 dest, area;
+uniform float srgb;
+vec3 gamma(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+vec3 linear_rgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
+}
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+vec3 sample_(sampler2D t, vec2 at) {
+    vec2 p = (at - dest.xy) / dest.zw;
+    if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) {
+        return vec3(6.0, 8.0, 11.0) / 255.0;
+    }
+    vec3 c = texture(t, area.xy + p * area.zw).rgb;
+    return srgb > 0.5 ? gamma(c) : c;
+}
+vec3 frosted_body(vec3 paper, vec3 tint, float transmission, float limit) {
+    vec3 body = linear_rgb(mix(tint, paper, transmission));
+    return gamma(body * min(1.0, limit / max(luminance(body), 0.0001)));
+}
+"#;
+
 const FRAGMENT: &str = r#"
 in vec2 uv;
 out vec4 color;
 uniform sampler2D sharp, soft, surface, cover;
 uniform vec2 res;
-uniform vec4 dest, area;
 uniform vec3 tone;
-uniform float srgb, depth, index, cauchy, thick, gap, absorb, density, coat, film, frost, tint, lift, edge, edgew, mirror, spec, shine, light, shadow, scrim;
-vec3 gamma(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
-vec2 wall(vec2 at) { return area.xy + (at - dest.xy) / dest.zw * area.zw; }
-// Everything is worked in gamma space, as in the lab where the look was tuned; an
-// sRGB texture reads back linear, so it is brought back to gamma.
-vec3 sample_(sampler2D t, vec2 at) { vec3 c = texture(t, wall(at)).rgb; return srgb > 0.5 ? gamma(c) : c; }
+uniform float depth, index, cauchy, thick, gap, absorb, density, coat, film, frost, tint, lift, edge, edgew, mirror, spec, shine, light, shadow, scrim;
 vec3 back(vec2 at, float f) { return mix(sample_(sharp, at), sample_(soft, at), f); }
 float fresnel(float cosI, float n1, float n2) {
     float sinT2 = (n1 / n2) * (n1 / n2) * (1.0 - cosI * cosI);
@@ -445,7 +487,7 @@ void main() {
     // The texture rows run top down; screen uv here runs bottom up.
     vec2 at = vec2(uv.x, 1.0 - uv.y);
     vec3 base = sample_(sharp, at);
-    float top = smoothstep(0.38, 0.0, at.y), bottom = smoothstep(0.55, 1.0, at.y);
+    float top = 1.0 - smoothstep(0.0, 0.38, at.y), bottom = smoothstep(0.55, 1.0, at.y);
     base *= 1.0 - scrim * max(top * 0.75, bottom);
     vec4 c = texture(cover, at);
     float m = c.r;
@@ -486,8 +528,24 @@ void main() {
     vec2 outward = length(f.xy) > 1e-4 ? -normalize(f.xy) : vec2(0.0);
     float facing = dot(outward, toward);
     float band = 1.0 - smoothstep(0.0, edgew, f.w);
-    seen += vec3(highlight);
-    seen += vec3(band * edge * 0.55 * (0.35 + 0.65 * max(facing, 0.0)));
+    // The local wallpaper luminance controls how much smoke is needed. Sample
+    // the soft image here so lines in the wallpaper don't toggle the finish.
+    vec3 local_paper = sample_(soft, at);
+    float smoke = smoothstep(0.15, 0.42, luminance(linear_rgb(local_paper)));
+    float peak = max(seen.r, max(seen.g, seen.b));
+    seen /= 1.0 + 1.8 * max(peak - 0.78, 0.0);
+    vec3 smoked = frosted_body(seen, vec3(0.05, 0.075, 0.105), 0.34, 0.105);
+    seen = mix(seen, smoked, smoke);
+
+    // Keep the lens at the perimeter of a control. Its centre is a denser
+    // frost, even when the selected tint is clear and the wallpaper is white.
+    float control = clamp(c.b / m, 0.0, 1.0);
+    vec3 soft_lens = sample_(soft, at + sg.xy * px * 0.55);
+    vec3 control_tint = vec3(0.055, 0.075, 0.100) + tone * 0.055;
+    vec3 control_body = frosted_body(soft_lens, control_tint, 0.43, 0.074);
+    seen = mix(seen, control_body, control);
+    float rim = band * edge * (0.35 + 0.65 * max(facing, 0.0));
+    seen += vec3(highlight + rim * mix(0.55, 0.25, control)) * mix(1.0, 0.42 + 0.58 * band, control);
     seen *= 1.0 - band * edge * 0.45 * max(-facing, 0.0);
     color = vec4(mix(base, clamp(seen, 0.0, 1.0), m), 1.0);
 }
@@ -507,7 +565,7 @@ unsafe fn draw(shared: &mut Shared, painter: &egui_glow::Painter, viewport: [i32
     unsafe {
         if shared.gpu.program.is_none() {
             shared.gpu.srgb = version == egui_glow::ShaderVersion::Es300 || gl.supported_extensions().iter().any(|e| e.contains("sRGB"));
-            match program(gl, version.version_declaration()) {
+            match program(gl, version.version_declaration(), FRAGMENT) {
                 Ok(p) => shared.gpu.program = Some(p),
                 Err(why) => { eprintln!("des-ui: glass unavailable: {why}"); shared.gpu.failed = true; return; }
             }
@@ -561,14 +619,15 @@ unsafe fn draw(shared: &mut Shared, painter: &egui_glow::Painter, viewport: [i32
 }
 
 /// Compiles and links the glass program for this GL's shading language.
-unsafe fn program(gl: &glow::Context, version: &str) -> Result<glow::Program, String> {
+unsafe fn program(gl: &glow::Context, version: &str, fragment: &str) -> Result<glow::Program, String> {
     unsafe {
         let program = gl.create_program()?;
         let header = format!("{version}precision highp float;\n");
         let mut shaders = Vec::new();
-        for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
+        for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, fragment)] {
             let shader = gl.create_shader(kind)?;
-            gl.shader_source(shader, &format!("{header}{source}"));
+            let common = if kind == glow::FRAGMENT_SHADER { MATERIAL_GLSL } else { "" };
+            gl.shader_source(shader, &format!("{header}{common}{source}"));
             gl.compile_shader(shader);
             if !gl.get_shader_compile_status(shader) { return Err(gl.get_shader_info_log(shader)); }
             gl.attach_shader(program, shader);
@@ -613,17 +672,29 @@ mod tests {
     fn a_pill_covers_its_middle_and_not_its_corners() {
         let size = [40, 20];
         let mut cover = vec![0.0; 800];
-        pill(&mut cover, size, pos2(0.0, 0.0), 1.0, Rect::from_min_max(pos2(4.0, 4.0), pos2(36.0, 16.0)));
+        pill(size, pos2(0.0, 0.0), 1.0, Rect::from_min_max(pos2(4.0, 4.0), pos2(36.0, 16.0)), |i, c| cover[i] = c);
         assert_eq!(cover[10 * 40 + 20], 1.0);
         assert_eq!(cover[4 * 40 + 4], 0.0, "rounded ends leave the corners empty");
         assert_eq!(cover[2 * 40 + 20], 0.0);
     }
 
     #[test]
+    fn control_mask_leaves_the_bird_refractive() {
+        let size = [80, 48];
+        let control = Rect::from_min_max(pos2(6.0, 29.0), pos2(74.0, 43.0));
+        let bird = Rect::from_min_max(pos2(12.0, 1.0), pos2(68.0, 26.0));
+        let fields = fields(None, size, Pos2::ZERO, 1.0, &[Shape::Pill(control), Shape::Bird(bird)], 6.0, 3.0, 4.0);
+        let pixel = |x, y| &fields.cover[(y * size[0] + x) * 4..][..4];
+        assert_eq!(pixel(40, 36)[2], 1.0);
+        assert_eq!(pixel(6, 29)[2], 0.0);
+        assert!(fields.cover.chunks_exact(4).take(26 * size[0]).any(|px| px[0] > 0.0 && px[2] == 0.0));
+    }
+
+    #[test]
     fn the_bevel_is_steep_at_the_rim_and_flat_inside() {
         let size = [60, 30];
         let mut cover = vec![0.0; 1800];
-        pill(&mut cover, size, pos2(0.0, 0.0), 1.0, Rect::from_min_max(pos2(5.0, 5.0), pos2(55.0, 25.0)));
+        pill(size, pos2(0.0, 0.0), 1.0, Rect::from_min_max(pos2(5.0, 5.0), pos2(55.0, 25.0)), |i, c| cover[i] = c);
         let mut surface = vec![0.0; 1800 * 4];
         bevel_region(&cover, &mut surface, size, (0, 0, 60, 30), 6.0, 3.0);
         let height = |x: usize, y: usize| surface[(y * 60 + x) * 4 + 2];

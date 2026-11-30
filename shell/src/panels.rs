@@ -866,7 +866,7 @@ pub fn status(
                 // "1 H 21" with hours; minutes alone keep their unit.
                 let left = crate::power::duration(minutes);
                 let left = if left.contains(" H ") { left.replace(" MIN", "") } else { left };
-                pieces.push(Piece::Text(format!("· {left}"), if ink == ui::CAUTION { ink } else { ui::LABEL }));
+                pieces.push(Piece::Text(format!("· {left}"), if ink == ui::CAUTION { ink } else { ui::SECONDARY }));
             }
             said.push(crate::power::battery_line(battery));
         }
@@ -1005,7 +1005,7 @@ fn island(ui: &mut Ui, area: Rect, layout: Layout, padding: f32, add: impl FnOnc
     };
     let radius = rect.height() / 2.0;
     let mut shapes = vec![eframe::egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: eframe::egui::Color32::from_black_alpha(110) }.as_shape(rect, radius).into()];
-    shapes.extend(crate::material::shapes(ui.ctx(), rect, radius, crate::material::Role::Panel));
+    shapes.extend(crate::material::chrome(ui.painter(), rect, radius, crate::glass::plate::Finish::Strip, None));
     shapes.push(eframe::egui::Shape::rect_stroke(rect, radius, Stroke::new(1.0_f32, ui::LINE), StrokeKind::Inside));
     ui.painter().set(background, eframe::egui::Shape::Vec(shapes));
     rect
@@ -1284,7 +1284,7 @@ impl FsView {
             }
             // A deep path keeps its last folders, after an ellipsis.
             let shown = crumbs.len().min(5);
-            if crumbs.len() > shown { ui::text(ui, "… /", ui::mono(12.0), ui::LABEL); }
+            if crumbs.len() > shown { ui::text(ui, "… /", ui::mono(12.0), ui::SECONDARY); }
             let last = crumbs.len().saturating_sub(1);
             for (index, (name, path)) in crumbs.iter().enumerate().skip(crumbs.len() - shown) {
                 if index > crumbs.len() - shown && !(index == 1 && crumbs[0].0 == "/") { ui::text(ui, "/", ui::mono(12.0), ui::LINE_STRONG); }
@@ -1304,7 +1304,7 @@ impl FsView {
                 }
                 pill(ui, "FOLLOWS THE TERMINAL", theme.main).on_hover_text("This panel shows the folder the terminal is in");
                 let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-                ui::meta(ui, &format!("{} · {}", plural(folders, "folder", "folders"), plural(files, "file", "files")), ui::LABEL);
+                ui::meta(ui, &format!("{} · {}", plural(folders, "folder", "folders"), plural(files, "file", "files")), ui::SECONDARY);
             });
         });
         ui.add_space(6.0);

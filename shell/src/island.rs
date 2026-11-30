@@ -504,7 +504,14 @@ impl Island {
                 };
                 let line = feed.arriving.as_ref().and_then(|(notice, _)| notice.pulse_strength())
                     .map_or(line, |strength| line.lerp_to_gamma(Color32::WHITE, strength * 0.65));
-                ui.painter().rect(rect, radius, Color32::from_rgba_unmultiplied(10, 14, 18, 247), Stroke::new(1.0_f32, line), StrokeKind::Inside);
+                let finish = match mode {
+                    Mode::MusicOpen | Mode::NoteOpen | Mode::RecordingOpen => crate::glass::plate::Finish::Card,
+                    _ => crate::glass::plate::Finish::Strip,
+                };
+                let fallback = Color32::from_rgba_unmultiplied(10, 14, 18, 247);
+                let painter = ui.painter();
+                painter.add(egui::Shape::Vec(crate::material::chrome(painter, rect, radius, finish, Some(fallback))));
+                painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, line), StrokeKind::Inside);
                 let mut inner = ui.new_child(egui::UiBuilder::new().id_salt(identity).max_rect(rect));
                 inner.set_clip_rect(rect);
                 // Music that is not updating shows dimmed.
@@ -674,6 +681,19 @@ impl Island {
     }
 }
 
+fn island_chip_background(ui: &egui::Ui, rect: Rect, fill: Color32, edge: Color32, hovered: bool) {
+    let painter = ui.painter();
+    let radius = REST_HEIGHT / 2.0;
+    if hovered {
+        painter.rect_filled(rect, radius, fill);
+    } else {
+        painter.add(egui::Shape::Vec(crate::material::chrome(
+            painter, rect, radius, crate::glass::plate::Finish::Strip, Some(fill),
+        )));
+    }
+    painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+}
+
 fn draw_hands(ctx: &egui::Context, theme: &Theme, state: des_common::ipc::Hands, rect: Rect) -> bool {
     use des_common::ipc::Hands;
     let (text, label, colour) = match state {
@@ -690,7 +710,7 @@ fn draw_hands(ctx: &egui::Context, theme: &Theme, state: des_common::ipc::Hands,
             let response = ui.allocate_rect(rect, Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
             let fill = if response.hovered() { theme.tint() } else { ui::GROUND };
-            ui.painter().rect(rect, REST_HEIGHT / 2.0, fill, Stroke::new(1.0_f32, colour.gamma_multiply(0.65)), StrokeKind::Inside);
+            island_chip_background(ui, rect, fill, colour.gamma_multiply(0.65), response.hovered());
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, ui::mono(10.0), colour);
             response.on_hover_text(label).clicked()
         }).inner
@@ -775,7 +795,7 @@ fn draw_chip(ctx: &egui::Context, theme: &Theme, activity: Card, rect: Rect, rec
             };
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
             let fill = if response.hovered() { ui::PANEL } else { Color32::from_rgba_unmultiplied(10, 14, 18, 247) };
-            ui.painter().rect(rect, REST_HEIGHT / 2.0, fill, Stroke::new(1.0_f32, colour.gamma_multiply(0.55)), StrokeKind::Inside);
+            island_chip_background(ui, rect, fill, colour.gamma_multiply(0.55), response.hovered());
             if let Card::Recording = activity {
                 let centre = rect.center();
                 if rect.width() >= RECORDING_CHIP_WIDTH && let Some(length) = recording {

@@ -305,7 +305,7 @@ impl Greeter {
         let painter = ui.painter().clone();
         let backdrop = crate::lock::wallpaper(&ctx);
         let glassy = backdrop.is_some() && self.glass.available();
-        let liquid = glassy && self.glass.ready();
+        let liquid = glassy && self.glass.rendered();
         let mut panes = Vec::new();
         painter.rect_filled(screen, 0.0, ui::GROUND);
         let soft = match backdrop {
@@ -340,7 +340,7 @@ impl Greeter {
         let mut y = screen.top() + if short { 24.0 } else { (screen.height() * 0.065).max(40.0) };
         y += crate::lock::bird(&painter, &mut panes, glassy, liquid, cx, y, short);
         let date = ui::galley(ui, &now.format("%A %-d %B").to_string(), ui::display_bold(if short { 15.0 } else { 21.0 }), text, 1.5);
-        painter.galley(pos2(cx - date.size().x / 2.0, y), date.clone(), text);
+        crate::lock::caption(&painter, pos2(cx - date.size().x / 2.0, y), date.clone());
         y += date.size().y - 4.0;
         let size = if short { 84.0 } else { (screen.height() * 0.2).clamp(96.0, 240.0) };
         let time = ui::galley(ui, &crate::region::hours_minutes(&now), ui::display_bold(size), crate::lock::CLOCK, 2.0);
@@ -358,7 +358,7 @@ impl Greeter {
         let field = Rect::from_center_size(pos2(cx, bottom - field_height / 2.0), vec2(268.0_f32.min(screen.width() - 48.0), field_height));
         let name = ui::galley(ui, &user, ui::display_bold(17.0), text, 0.5);
         let name_top = field.top() - 14.0 - name.size().y;
-        painter.galley(pos2(cx - name.size().x / 2.0, name_top), name, text);
+        crate::lock::caption(&painter, pos2(cx - name.size().x / 2.0, name_top), name);
         let face = Rect::from_center_size(pos2(cx, name_top - 10.0 - side / 2.0), vec2(side, side));
         let picture = self.picture.as_ref().and_then(|(_, texture)| texture.as_ref());
         crate::lock::paint_face(ui, &painter, &theme, face, if denied { ui::CAUTION } else { Color32::from_white_alpha(90) }, busy, picture, &user);
@@ -393,7 +393,7 @@ impl Greeter {
             painter.galley(pos2(x, field.center().y - galley.size().y / 2.0), galley.clone(), text);
             x += galley.size().x + 2.0;
         } else if self.password.is_empty() {
-            painter.text(pos2(x, field.center().y), Align2::LEFT_CENTER, "Enter password", ui::display(13.5), Color32::from_white_alpha(150));
+            painter.text(pos2(x, field.center().y), Align2::LEFT_CENTER, "Enter password", ui::display(13.5), Color32::from_gray(220));
         } else {
             let fit = ((room.width() - 8.0) / 14.0).max(1.0) as usize;
             for _ in 0..self.password.chars().count().min(fit) {
