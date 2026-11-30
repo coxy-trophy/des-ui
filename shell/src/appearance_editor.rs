@@ -33,7 +33,7 @@ impl Editor {
     fn finish_import(&mut self, path: PathBuf, rendered_blur: f32) {
         // Choosing a backdrop must make it visible throughout the workspace.
         if self.draft.style == SurfaceStyle::Solid {
-            self.draft.style = SurfaceStyle::Frosted;
+            self.draft.style = SurfaceStyle::Liquid;
             self.draft.opacity = AppearanceSettings::default().opacity;
         }
         self.draft.wallpaper = Some(path.clone());
@@ -116,8 +116,13 @@ impl Editor {
         appearance_slider(ui, theme, "Dim", &mut self.draft.dim, 0.0..=80.0, "%");
         ui.add_space(20.0);
         crate::settings::heading(ui, "SURFACES", "How panels sit over the wallpaper.");
-        choice_row(ui, "Style", |ui| { crate::settings::segmented(ui, theme, &mut self.draft.style, &[(SurfaceStyle::Solid, "Opaque"), (SurfaceStyle::Frosted, "Frosted")]); });
-        if saved.style == SurfaceStyle::Liquid { crate::settings::note(ui, "Using Frosted: live glass is unavailable in this build."); }
+        choice_row(ui, "Style", |ui| {
+            crate::settings::segmented(ui, theme, &mut self.draft.style, &[
+                (SurfaceStyle::Solid, "Opaque"),
+                (SurfaceStyle::Frosted, "Frosted"),
+                (SurfaceStyle::Liquid, "Liquid Glass"),
+            ]);
+        });
         appearance_slider(ui, theme, "Surface opacity", &mut self.draft.opacity, 35.0..=100.0, "%");
         if crate::settings::switch_row(ui, theme, "Reduce transparency", "Solid panels everywhere", self.draft.reduce_transparency) {
             self.draft.reduce_transparency = !self.draft.reduce_transparency;
@@ -272,10 +277,10 @@ mod tests {
         assert_eq!(editor.draft, saved);
     }
     #[test]
-    fn choosing_wallpaper_establishes_visible_frosted_surfaces() {
+    fn choosing_wallpaper_establishes_visible_glass_surfaces() {
         let mut editor = Editor::default();
         editor.finish_import(PathBuf::from("/tmp/wallpaper.png"), 18.0);
-        assert_eq!(editor.draft.style, SurfaceStyle::Frosted);
+        assert_eq!(editor.draft.style, SurfaceStyle::Liquid);
         assert!(editor.draft.opacity <= 65.0);
         assert!(editor.draft.validate().is_ok());
     }
