@@ -568,6 +568,89 @@ pub struct DisplayInfo {
     pub setup: Setup,
 }
 
+/// The standard ways to use the connected physical displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayProfile {
+    BuiltIn,
+    Duplicate,
+    Extend,
+    External,
+}
+
+impl DisplayProfile {
+    pub const ALL: [Self; 4] = [Self::BuiltIn, Self::Duplicate, Self::Extend, Self::External];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "built-in",
+            Self::Duplicate => "duplicate",
+            Self::Extend => "extend",
+            Self::External => "external",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|profile| profile.word() == word)
+    }
+
+    pub fn available(self, monitors: &[DisplayInfo]) -> bool {
+        monitors.len() >= 2 && match self {
+            Self::BuiltIn | Self::External => monitors.iter().any(|m| built_in_display(&m.name))
+                && monitors.iter().any(|m| !built_in_display(&m.name)),
+            Self::Duplicate | Self::Extend => true,
+        }
+    }
+
+    pub fn usage(self, name: &str, main: bool) -> Usage {
+        match self {
+            Self::BuiltIn if !built_in_display(name) => Usage::Off,
+            Self::External if built_in_display(name) => Usage::Off,
+            Self::Duplicate if !main => Usage::Mirror,
+            _ => Usage::Own,
+        }
+    }
+
+    pub fn current(monitors: &[DisplayInfo]) -> Option<Self> {
+        Self::ALL.into_iter().find(|profile| profile.available(monitors)
+            && monitors.iter().all(|m| m.setup.usage == profile.usage(&m.name, m.main)))
+    }
+}
+
+pub fn built_in_display(name: &str) -> bool {
+    ["eDP-", "LVDS-", "DSI-"].iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Terminal outcome of a compositor-managed quick display switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplaySwitchResult {
+    Applied,
+    SaveFailed,
+    Restored,
+    Recovered,
+    Failed,
+    Unavailable,
+    Busy,
+}
+
+impl DisplaySwitchResult {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::SaveFailed => "save-failed",
+            Self::Restored => "restored",
+            Self::Recovered => "recovered",
+            Self::Failed => "failed",
+            Self::Unavailable => "unavailable",
+            Self::Busy => "busy",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Self> {
+        [Self::Applied, Self::SaveFailed, Self::Restored, Self::Recovered, Self::Failed, Self::Unavailable, Self::Busy]
+            .into_iter().find(|result| result.word() == word)
+    }
+}
+
 /// The connected monitors, left to right.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Displays {
@@ -1038,6 +1121,8 @@ pub enum Event {
     /// The quick settings shortcut was pressed.
     Quick,
     DisplaySwitch,
+    DisplayPickerDismissed,
+    DisplaySwitched { ticket: u64, result: DisplaySwitchResult },
     /// The power key or shortcut was pressed.
     Power,
     /// A screenshot was taken: its width and height, and the file of plain pixels
@@ -1094,6 +1179,7 @@ impl Event {
     pub const NOTIFICATIONS: &str = "notifications\n";
     pub const QUICK: &str = "quick\n";
     pub const DISPLAY_SWITCH: &str = "display-switch\n";
+    pub const DISPLAY_PICKER_DISMISSED: &str = "display-picker-dismissed\n";
     pub const POWER: &str = "power\n";
 
     pub fn shot(mode: ShotMode, width: i32, height: i32, window: Option<(i32, i32, i32, i32)>, path: &str) -> String {
@@ -1137,6 +1223,10 @@ impl Event {
         }
     }
 
+    pub fn display_switched(ticket: u64, result: DisplaySwitchResult) -> String {
+        format!("display-switched {ticket} {}\n", result.word())
+    }
+
     pub fn decode(line: &str) -> Option<Event> {
         if let Some(rest) = line.trim_end().strip_prefix("panel-slide ") {
             if rest == "-" {
@@ -1152,6 +1242,11 @@ impl Event {
             }
             let from = crate::frame::SidePanels { left, right };
             return Some(Event::PanelSlide(Some(crate::frame::PanelSlide { from, to, started_ms })));
+        }
+        if let Some(rest) = line.trim_end().strip_prefix("display-switched ") {
+            let (ticket, result) = rest.split_once(' ')?;
+            let ticket = ticket.parse::<u64>().ok().filter(|&ticket| ticket != 0)?;
+            return Some(Event::DisplaySwitched { ticket, result: DisplaySwitchResult::parse(result)? });
         }
         if let Some(rest) = line.trim_end().strip_prefix("companion-shortcut-result ") {
             let (ticket, accepted) = rest.split_once(' ')?;
@@ -1196,6 +1291,7 @@ impl Event {
             "notifications" => return Some(Event::Notifications),
             "quick" => return Some(Event::Quick),
             "display-switch" => return Some(Event::DisplaySwitch),
+            "display-picker-dismissed" => return Some(Event::DisplayPickerDismissed),
             "power" => return Some(Event::Power),
             "recording on" => return Some(Event::Recording(Recording::On)),
             "recording off" => return Some(Event::Recording(Recording::Off)),
@@ -1292,6 +1388,9 @@ pub enum Command {
     /// Drive the monitors this way, listed left to right. The change is undone
     /// unless [`Command::KeepDisplays`] follows in time.
     ApplyDisplays(Vec<DisplayChoice>),
+    SwitchDisplays { ticket: u64, profile: DisplayProfile, connectors: Vec<String> },
+    CancelDisplaySwitch(u64),
+    DisplayPicker(bool),
     KeepDisplays,
     RevertDisplays,
     /// The keyboard, mouse or touchpad settings were changed: read them again.
@@ -1439,6 +1538,10 @@ impl Command {
             Command::Fullscreen => "fullscreen\n".to_string(),
             Command::TogglePanel(panel) => format!("panel {}\n", panel.word()),
             Command::SetPanel(panel, open) => format!("panel {} {}\n", panel.word(), if *open { "open" } else { "collapse" }),
+            Command::SwitchDisplays { ticket, profile, connectors } =>
+                format!("displays-switch {ticket} {} {}\n", profile.word(), connectors.join(" ")),
+            Command::CancelDisplaySwitch(ticket) => format!("displays-cancel {ticket}\n"),
+            Command::DisplayPicker(open) => format!("display-picker {}\n", if *open { "on" } else { "off" }),
             Command::KeepDisplays => "displays-keep\n".to_string(),
             Command::RevertDisplays => "displays-revert\n".to_string(),
             Command::ReloadInput => "reload-input\n".to_string(),
@@ -1711,6 +1814,19 @@ impl Command {
             ("terminal", Some(screen)) => Command::TerminalOn(screen.parse::<usize>().ok().filter(|&screen| screen < 32)?),
             ("split", None) => Command::Split,
             ("fullscreen", None) => Command::Fullscreen,
+            ("displays-switch", Some(ticket)) => {
+                let ticket = ticket.parse::<u64>().ok().filter(|&ticket| ticket != 0)?;
+                let profile = DisplayProfile::parse(words.next()?)?;
+                let connectors: Vec<_> = words.by_ref().map(str::to_owned).collect();
+                if !(2..=32).contains(&connectors.len()) {
+                    return None;
+                }
+                Command::SwitchDisplays { ticket, profile, connectors }
+            }
+            ("displays-cancel", Some(ticket)) =>
+                Command::CancelDisplaySwitch(ticket.parse::<u64>().ok().filter(|&ticket| ticket != 0)?),
+            ("display-picker", Some("on")) => Command::DisplayPicker(true),
+            ("display-picker", Some("off")) => Command::DisplayPicker(false),
             ("displays-keep", None) => Command::KeepDisplays,
             ("displays-revert", None) => Command::RevertDisplays,
             ("reload-input", None) => Command::ReloadInput,
@@ -1728,6 +1844,24 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn projection_requests_and_results_are_correlated() {
+        use super::{Command, DisplayProfile, DisplaySwitchResult, Event};
+        let request = Command::SwitchDisplays {
+            ticket: 12,
+            profile: DisplayProfile::Duplicate,
+            connectors: vec!["eDP-1".into(), "HDMI-A-1".into()],
+        };
+        assert_eq!(Command::decode(&request.encode()), Some(request));
+        let cancel = Command::CancelDisplaySwitch(12);
+        assert_eq!(Command::decode(&cancel.encode()), Some(cancel));
+        let result = DisplaySwitchResult::Restored;
+        assert_eq!(Event::decode(&Event::display_switched(12, result)), Some(Event::DisplaySwitched { ticket: 12, result }));
+        assert_eq!(Command::decode("displays-switch 0 extend eDP-1 HDMI-A-1"), None);
+        assert_eq!(Command::decode("displays-switch 12 extend eDP-1"), None);
+        assert_eq!(Event::decode("display-switched 12 unknown"), None);
+    }
+
     #[test]
     fn companion_shortcuts_have_scoped_ids_and_correlated_acknowledgements() {
         use super::{Command, Event};

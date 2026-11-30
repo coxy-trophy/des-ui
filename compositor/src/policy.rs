@@ -289,11 +289,11 @@ impl DesComp {
         self.screens = screens;
         self.arrange();
 
-        if first {
-            // Start with the pointer in the middle of the main display.
+        let pointer = self.seat.get_pointer().unwrap();
+        if first || !self.screens.iter().any(|screen| screen.to_f64().contains(pointer.current_location())) {
+            // A display can switch off underneath the pointer.
             let main = self.screens[0].to_f64();
             let location = main.loc + Point::from((main.size.w / 2.0, main.size.h / 2.0));
-            let pointer = self.seat.get_pointer().unwrap();
             let under = self.surface_under(location);
             pointer.motion(
                 self,
@@ -961,6 +961,7 @@ impl DesComp {
         if to >= des_common::ipc::WORKSPACES || index >= self.apps.len() || self.apps[index].workspace == to {
             return;
         }
+        self.display_placement.forget(self.apps[index].window_id);
         if self.apps[index].pinned {
             // In view everywhere already; it goes back to this workspace when unpinned.
             self.apps[index].workspace = to;
@@ -1030,6 +1031,7 @@ impl DesComp {
             self.arrange();
             return;
         }
+        self.display_placement.forget(self.apps[index].window_id);
         self.apps[index].pinned = false;
         self.apps[index].screen = screen;
         self.apps[index].place = Place::Hidden;
@@ -1771,6 +1773,7 @@ impl DesComp {
 
     pub fn ask_display_switch(&mut self) {
         if !self.locked && !self.picking {
+            self.close_overview_now();
             self.tell(Event::DISPLAY_SWITCH.into());
         }
     }
@@ -1894,6 +1897,7 @@ impl DesComp {
         }
         if !ipc.has_shell_client() || self.locked || self.picking {
             self.companion_bubble = None;
+            self.display_picker = false;
             self.cursors.set_speaking(false, std::time::Instant::now());
         }
         if self.locked || self.picking || !ipc.has_shell_client()
@@ -1945,6 +1949,7 @@ impl DesComp {
                         if place!=Place::Hidden { for (i,app) in self.apps.iter_mut().enumerate() {
                             if i!=index && app.screen==screen && app.workspace==workspace && occupies_restored_slot(self.workspace,workspace,app.place,app.kept,place) {app.place=Place::Hidden;app.kept=Place::Hidden;}
                         }}
+                        self.display_placement.forget(self.apps[index].window_id);
                         let app=&mut self.apps[index];app.pinned=false;app.screen=screen;app.workspace=workspace;app.kept=place;app.over=None;
                         app.place=if workspace==self.workspace{place}else{Place::Hidden};
                         self.arrange();
@@ -1986,6 +1991,10 @@ impl DesComp {
                 Command::TogglePanel(panel) => self.toggle_panel(panel),
                 Command::SetPanel(panel, open) => self.set_panel(panel, open),
                 Command::ApplyDisplays(choices) => self.apply_displays(choices),
+                Command::SwitchDisplays { ticket, profile, connectors } if !self.picking => self.switch_displays(ticket, profile, connectors),
+                Command::SwitchDisplays { ticket, .. } => self.tell(Event::display_switched(ticket, des_common::ipc::DisplaySwitchResult::Busy)),
+                Command::DisplayPicker(open) => self.display_picker = open && !self.picking,
+                Command::CancelDisplaySwitch(ticket) => self.cancel_display_switch(ticket),
                 Command::KeepDisplays => self.keep_displays(),
                 Command::RevertDisplays => self.revert_displays(),
                 Command::ReloadInput => self.reload_input(),

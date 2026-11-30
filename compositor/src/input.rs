@@ -516,6 +516,10 @@ impl DesComp {
         if button_state == ButtonState::Pressed {
             self.blur_companion_chat_on_press(pointer.is_grabbed(), on_overlay);
             self.dismiss_dock_keyboard_on_press(pointer.is_grabbed(), on_overlay);
+            if self.display_picker && !pointer.is_grabbed() && !on_overlay {
+                self.display_picker = false;
+                self.tell(des_common::ipc::Event::DISPLAY_PICKER_DISMISSED.into());
+            }
             self.report_outside_press(pointer.current_location(), pointer.current_focus().as_ref());
         }
         // The left button on a divider between windows drags it; neither the

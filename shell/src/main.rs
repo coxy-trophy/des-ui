@@ -1073,6 +1073,7 @@ impl App {
 
     fn toggle_shortcut_reference(&mut self) {
         self.companion.blur_text();
+        self.display_switch.close();
         if self.capture.marking() { return; }
         if self.shortcut_reference.open { self.shortcut_reference.close(); }
         else { self.shortcut_reference.open = true; self.quick.open = false; self.dock.reset(); }
@@ -1082,7 +1083,7 @@ impl App {
     fn focus_apps(&mut self, screen: usize) {
         self.shortcut_reference.close();
         self.quick.open = false;
-        self.display_switch.open = false;
+        self.display_switch.close();
         self.scratchpad.close_now();
         self.companion.blur_text();
         self.fs.blur();

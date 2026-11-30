@@ -154,6 +154,7 @@ pub struct DesComp {
     /// as its drop-down terminal; the keyboard is the shell's while it shows.
     pub overlay: Option<Rectangle<i32, Logical>>,
     pub companion_chat: bool,
+    pub display_picker: bool,
     pub overlay_id: smithay::backend::renderer::element::Id,
     /// Whether the pinned application has the keyboard, having been clicked.
     pub pin_focused: bool,
@@ -173,6 +174,7 @@ pub struct DesComp {
     /// The displays, in logical coordinates; the first is the one with the frame.
     pub screens: Vec<Rectangle<i32, Logical>>,
     pub physical_screens: Vec<Rectangle<i32, Logical>>,
+    pub display_placement: crate::displays::DisplayPlacement,
     pub virtual_output: Option<crate::virtual_display::VirtualOutput>,
     pub virtual_server: Option<crate::virtual_display::Server>,
     /// How each display's workspace is being used; parallel to `screens`.
@@ -217,6 +219,7 @@ pub struct DesComp {
     /// keyboard is its alone.
     pub locked: bool,
     pub display_override: Option<Vec<crate::monitors::Saved>>,
+    pub display_switch: Option<crate::displays::DisplaySwitch>,
     /// Set while a new layout waits to be confirmed: what to go back to, and since when.
     pub display_pending: Option<(Option<Vec<crate::monitors::Saved>>, Instant)>,
     pub screenshot: Option<PathBuf>,
@@ -370,6 +373,7 @@ impl DesComp {
             toast_id: smithay::backend::renderer::element::Id::new(),
             overlay: None,
             companion_chat: false,
+            display_picker: false,
             overlay_id: smithay::backend::renderer::element::Id::new(),
             pin_focused: false,
             dialog_focus: None,
@@ -381,6 +385,7 @@ impl DesComp {
             apps: Vec::new(),
             screens: Vec::new(),
             physical_screens: Vec::new(),
+            display_placement: crate::displays::DisplayPlacement::default(),
             virtual_output: None,
             virtual_server: std::env::var_os("DES_VIRTUAL_SOCKET").and_then(|p| match crate::virtual_display::Server::bind(p.into()) {Ok(s)=>Some(s),Err(e)=>{tracing::error!("virtual socket: {e}");None}}),
             modes: Vec::new(),
@@ -407,6 +412,7 @@ impl DesComp {
             keymap_applied: None,
             locked: false,
             display_override: None,
+            display_switch: None,
             display_pending: None,
             screenshot: None,
             motions: crate::motion::Motions::new(crate::motion::wanted()),
@@ -560,6 +566,7 @@ impl DesComp {
                 }
             }
         }
+        self.tick_display_switch();
         // A display change nobody confirmed is taken back: the screen may be unreadable.
         if self.display_pending.as_ref().is_some_and(|(_, since)| since.elapsed() > crate::displays::CONFIRM_WITHIN) {
             self.revert_displays();
@@ -580,6 +587,7 @@ impl DesComp {
         self.docks.clear();
         self.dock_keyboard = false;
         self.overlay = None;
+        self.display_picker = false;
         let Some(spec) = &self.shell_spec else {
             return Err("no shell configured".into());
         };
