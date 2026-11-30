@@ -450,16 +450,6 @@ vec3 frosted_body(vec3 paper, vec3 tint, float transmission, float limit) {
     vec3 body = linear_rgb(mix(tint, paper, transmission));
     return gamma(body * min(1.0, limit / max(luminance(body), 0.0001)));
 }
-"#;
-
-const FRAGMENT: &str = r#"
-in vec2 uv;
-out vec4 color;
-uniform sampler2D sharp, soft, surface, cover;
-uniform vec2 res;
-uniform vec3 tone;
-uniform float depth, index, cauchy, thick, gap, absorb, density, coat, film, frost, tint, lift, edge, edgew, mirror, spec, shine, light, shadow, scrim;
-vec3 back(vec2 at, float f) { return mix(sample_(sharp, at), sample_(soft, at), f); }
 float fresnel(float cosI, float n1, float n2) {
     float sinT2 = (n1 / n2) * (n1 / n2) * (1.0 - cosI * cosI);
     if (sinT2 >= 1.0) return 1.0;
@@ -468,7 +458,7 @@ float fresnel(float cosI, float n1, float n2) {
     float rp = (n2 * cosI - n1 * cosT) / (n2 * cosI + n1 * cosT);
     return 0.5 * (rs * rs + rp * rp);
 }
-vec3 trace(vec3 n, float ior, float slab, out float through, out float path) {
+vec3 trace_glass(vec3 n, float ior, float slab, float gap, float absorb, out float through, out float path) {
     vec3 into = vec3(0.0, 0.0, -1.0);
     float r1 = fresnel(max(n.z, 0.0), 1.0, ior);
     vec3 t1 = refract(into, n, 1.0 / ior);
@@ -482,6 +472,26 @@ vec3 trace(vec3 n, float ior, float slab, out float through, out float path) {
     through = (1.0 - r1) * (1.0 - r2) * exp(-absorb * travel);
     return vec3(shift, r1);
 }
+vec3 glass_indices(float index, float dispersion) {
+    float a = index - dispersion / (0.55 * 0.55);
+    return vec3(a + dispersion / (0.65 * 0.65), index, a + dispersion / (0.45 * 0.45));
+}
+vec3 glass_film(float cosI, float film, float coat) {
+    float filmIndex = 1.38;
+    float cosF = sqrt(max(1.0 - (1.0 - cosI * cosI) / (filmIndex * filmIndex), 0.0));
+    vec3 phase = 4.0 * 3.14159265 * filmIndex * film * cosF / vec3(650.0, 550.0, 450.0);
+    return coat * 0.5 * (1.0 - cos(phase));
+}
+"#;
+
+const FRAGMENT: &str = r#"
+in vec2 uv;
+out vec4 color;
+uniform sampler2D sharp, soft, surface, cover;
+uniform vec2 res;
+uniform vec3 tone;
+uniform float depth, index, cauchy, thick, gap, absorb, density, coat, film, frost, tint, lift, edge, edgew, mirror, spec, shine, light, shadow, scrim;
+vec3 back(vec2 at, float f) { return mix(sample_(sharp, at), sample_(soft, at), f); }
 void main() {
     vec2 px = 1.0 / res;
     // The texture rows run top down; screen uv here runs bottom up.
@@ -498,19 +508,15 @@ void main() {
     // Screen y runs down in the fields; the normal's y follows.
     vec3 n = normalize(vec3(-f.xy * depth, 1.0));
     float slab = thick * f.z;
-    float a = index - cauchy / (0.55 * 0.55);
-    vec3 iors = vec3(a + cauchy / (0.65 * 0.65), index, a + cauchy / (0.45 * 0.45));
+    vec3 iors = glass_indices(index, cauchy);
     float tr, tg, tb, pr, pg, pb;
-    vec3 sr = trace(n, iors.r, slab, tr, pr);
-    vec3 sg = trace(n, iors.g, slab, tg, pg);
-    vec3 sb = trace(n, iors.b, slab, tb, pb);
+    vec3 sr = trace_glass(n, iors.r, slab, gap, absorb, tr, pr);
+    vec3 sg = trace_glass(n, iors.g, slab, gap, absorb, tg, pg);
+    vec3 sb = trace_glass(n, iors.b, slab, gap, absorb, tb, pb);
     vec3 sigma = -log(clamp(tone, 0.02, 1.0)) * density;
     vec3 body = exp(-sigma * vec3(pr, pg, pb));
     float cosI = clamp(n.z, 0.0, 1.0);
-    float filmIndex = 1.38;
-    float cosF = sqrt(max(1.0 - (1.0 - cosI * cosI) / (filmIndex * filmIndex), 0.0));
-    vec3 phase = 4.0 * 3.14159265 * filmIndex * film * cosF / vec3(650.0, 550.0, 450.0);
-    vec3 film_ = coat * 0.5 * (1.0 - cos(phase));
+    vec3 film_ = glass_film(cosI, film, coat);
     vec3 seen = vec3(back(at + sr.xy * px, frost).r * tr, back(at + sg.xy * px, frost).g * tg, back(at + sb.xy * px, frost).b * tb);
     seen *= body * (1.0 - 0.6 * film_);
     vec3 bounce = reflect(vec3(0.0, 0.0, -1.0), n);

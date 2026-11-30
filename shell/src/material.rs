@@ -154,7 +154,8 @@ fn chrome_for(
     let fallback = || Shape::rect_filled(rect, radius, solid.unwrap_or(ui::PANEL));
     let Some(state) = state else { return vec![fallback()] };
     let appearance = &state.appearance;
-    if appearance.effective_style(false) == SurfaceStyle::Solid {
+    let style = appearance.effective_style(true);
+    if style == SurfaceStyle::Solid {
         return vec![fallback()];
     }
     let Some(wallpaper) = &state.wallpaper else { return vec![fallback()] };
@@ -169,7 +170,8 @@ fn chrome_for(
     };
     let mut shapes = shapes_for(screen, rect, radius, Role::Panel, state);
     shapes.push(plate::shape(painter, screen, backdrop, Plate {
-        rect, radius, finish, dim: appearance.dim / 100.0, transmission,
+        rect, radius, finish, liquid: style == SurfaceStyle::Liquid,
+        dim: appearance.dim / 100.0, transmission,
     }));
     shapes
 }
