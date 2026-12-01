@@ -89,6 +89,7 @@ pub struct Companion {
     social_probe_started: bool, social_probe: Option<Receiver<bool>>,
     desktop_text_request: Option<u64>,
     spoken_update_gate: Option<bool>,
+    requested_voice_list: bool,
     desktop_voice_request: Option<u64>,
     desktop_task: Option<Task>,
     terminal_draft: bool,
@@ -190,6 +191,51 @@ impl Companion {
         if chars.next().is_some() { self.input.push_str("\n\n[Output truncated]"); }
         self.open(ctx);
     }
+    fn codex_voice(&self) -> bool {
+        self.snapshot["voice_provider"] == "codex"
+    }
+
+    fn voice_settings(&mut self, ui: &mut egui::Ui) {
+        let codex = self.codex_voice();
+        let mut selected = codex;
+        egui::ComboBox::from_label("Voice provider")
+            .selected_text(if codex { "Codex · ChatGPT sign-in" } else { "OpenAI API · GPT-Live" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, false, "OpenAI API · GPT-Live");
+                ui.selectable_value(&mut selected, true, "Codex · ChatGPT sign-in");
+            });
+        if selected != codex {
+            self.send(json!({"type":"configure","voice_provider":if selected {"codex"} else {"api"}}));
+        }
+        if !codex { return; }
+        ui.label("Talk to Des with your Codex CLI ChatGPT sign-in. Desktop actions and screen sharing are available with API voice.");
+        if !self.requested_voice_list && self.worker_ready {
+            self.requested_voice_list = true;
+            self.send(json!({"type":"list_codex_voices"}));
+        }
+        let saved = self.snapshot["codex_voice"].as_str().unwrap_or("");
+        let names = self.snapshot["codex_voices"].as_array();
+        let listed = names.is_some_and(|names| names.iter().any(|name| name == saved));
+        let mut choice = saved.to_owned();
+        egui::ComboBox::from_label("Speaking voice")
+            .selected_text(if listed { saved } else { "Provider default" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut choice, String::new(), "Provider default");
+                for name in names.into_iter().flatten().filter_map(Value::as_str) {
+                    ui.selectable_value(&mut choice, name.to_owned(), name);
+                }
+            });
+        if choice != saved {
+            self.send(json!({"type":"configure","codex_voice":choice}));
+        }
+        if self.snapshot["voice_list_status"] == "unavailable" {
+            ui.label("Voice list unavailable. Check your Codex CLI installation.");
+            if ui.button("Refresh voices").clicked() {
+                self.send(json!({"type":"list_codex_voices"}));
+            }
+        }
+    }
+
     /// Companion configuration is owned by Settings, never the conversation overlay.
     pub fn settings_ui(&mut self, ui: &mut egui::Ui, _theme: &Theme) {
         if self.bridge.is_none() && self.error.is_empty() { self.connect(ui.ctx()); self.send(json!({"type":"status"})); }
@@ -218,6 +264,7 @@ impl Companion {
                     if !enabled { self.stop_desktop(); }
                     self.send(json!({"type":"configure","enabled":enabled}));
                 }
+                self.voice_settings(ui);
                 let mut desktop_enabled = self.snapshot["desktop_enabled"].as_bool().unwrap_or(false);
                 if ui.checkbox(&mut desktop_enabled, "Allow desktop actions")
                     .on_hover_text("Open apps, control the desktop, and read or edit files when you ask in Chat or voice.").changed()
@@ -380,6 +427,7 @@ impl Companion {
 
     fn reset_connection_state(&mut self) {
         self.spoken_update_gate = None;
+        self.requested_voice_list = false;
         self.memory_edit_saving=None;self.voice_screen_pending=false;self.desktop_text_request=None;
         self.voice=json!({"state":"off","muted":false});
         self.worker_ready=false;self.keep_requested=false;self.voice_requested=false;self.pending_voice=false;self.voice_level = None;
@@ -442,7 +490,7 @@ impl Companion {
     }
 
     fn start_pending_voice(&mut self) {
-        if self.pending_voice && self.worker_ready && self.snapshot.is_object() && self.snapshot["credential_loading"] != true {
+        if self.pending_voice && self.worker_ready && self.snapshot.is_object() && (self.codex_voice() || self.snapshot["credential_loading"] != true) {
             self.pending_voice = false;
             self.send_voice_start(None);
         }
@@ -501,7 +549,7 @@ impl Companion {
             command["wake_id"] = json!(id);
         }
         self.send(command);
-        if self.bridge.is_some() && self.snapshot["desktop_enabled"].as_bool() == Some(true) {
+        if self.bridge.is_some() && !self.codex_voice() && self.snapshot["desktop_enabled"].as_bool() == Some(true) {
             self.desktop_voice_request = Some(self.next_id);
         }
     }
@@ -759,8 +807,8 @@ impl Companion {
             }
         } else if self.wake_allowed && self.snapshot["wake_state"] == "heard" {
             VoiceState::Heard
-        } else if self.worker_ready && self.snapshot["credential_loading"] != true
-            && (self.snapshot["enabled"] != true || self.snapshot["configured"] != true)
+        } else if self.worker_ready && (self.codex_voice() || self.snapshot["credential_loading"] != true)
+            && (self.snapshot["enabled"] != true || (!self.codex_voice() && self.snapshot["configured"] != true))
         {
             VoiceState::Setup
         } else if matches!(self.voice["reason"].as_str(), Some("expired" | "remote_hangup" | "remote_closed" | "content")) {
@@ -878,7 +926,7 @@ impl Companion {
                         ui.vertical(|ui|{
                             ui.spacing_mut().item_spacing.y=3.0;
                             ui.label(RichText::new("Ask about what is on your screen").font(ui::display_bold(14.5)).color(ui::TEXT));
-                            let why=if !enabled{"The companion is off. Turn it on and add a key in its settings."}else{"Add an API key in the companion's settings to start."};
+                            let why=if !enabled{"The companion is off. Turn it on and add a key in its settings."}else{"Add an API key in Companion Settings to send text messages."};
                             ui.label(RichText::new(why).font(ui::mono(11.5)).color(ui::SECONDARY));
                         });
                         let label=if !enabled{"OPEN COMPANION SETTINGS"}else{"ADD A KEY"};
@@ -961,8 +1009,8 @@ impl Companion {
                         ui.spacing_mut().item_spacing.x=8.0;
                         ui.add(egui::Image::new(&attachment.texture).max_size(egui::vec2(36.0,20.0)).corner_radius(3))
                             .on_hover_ui(|ui| { ui.label("Will send to OpenAI with your message"); ui.add(egui::Image::new(&attachment.texture).max_size(egui::vec2(320.0, 180.0))); });
-                        ui.add(egui::Label::new(RichText::new(if active {"Screen attached · Share with voice sends it to OpenAI"} else {"Screen attached · sent to OpenAI with your message"}).font(ui::mono(11.0)).color(ui::SECONDARY)).truncate());
-                        if active {
+                        ui.add(egui::Label::new(RichText::new(if active && !self.codex_voice() {"Screen attached · Share with voice sends it to OpenAI"} else {"Screen attached · sent to OpenAI with your message"}).font(ui::mono(11.0)).color(ui::SECONDARY)).truncate());
+                        if active && !self.codex_voice() {
                             let label=if self.voice_screen_pending {"QUEUING…"} else {"SHARE WITH VOICE"};
                             if ui.add_enabled_ui(!self.voice_screen_pending,|ui|ui::button(ui,theme,label,None,true)).inner.on_hover_text("Send this preview to OpenAI for the current voice conversation").clicked() { share_screen = true; }
                         }
@@ -989,7 +1037,7 @@ impl Companion {
         ui.painter().rect_stroke(field,composer/2.0,egui::Stroke::new(1.0_f32,if focused && ui::keyboard_focus_visible(ui.ctx()){theme.main}else if usable{ui::LINE_STRONG}else{ui::LINE}),egui::StrokeKind::Inside);
         let mut row=ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(egui::vec2(6.0,5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row.spacing_mut().item_spacing.x=6.0;
-        let can_attach=self.attachment.is_none() && self.capture_pending.is_none() && !self.voice_screen_pending;
+        let can_attach=(!active || !self.codex_voice()) && self.attachment.is_none() && self.capture_pending.is_none() && !self.voice_screen_pending;
         let attach_button=row.add_enabled_ui(can_attach,|ui|ui::icon_button(ui,theme,ui::Icon::Display,32.0,false)).inner;
         attach_button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,can_attach,"Attach screen"));
         if attach_button.on_hover_text("Attach the screen to your next message").clicked() { attach = true; }
