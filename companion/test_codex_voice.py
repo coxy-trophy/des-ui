@@ -1,6 +1,8 @@
-import asyncio
+import array
 from contextlib import asynccontextmanager
 import json
+import math
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
@@ -97,13 +99,60 @@ class VoiceSelectionTests(unittest.TestCase):
             self.assertFalse(self.service.store.memories())
 
 
+class MicrophoneTimingTests(unittest.TestCase):
+    def test_quiet_connecting_frames_cannot_delay_the_next_turn(self):
+        provider = codex_voice.CodexVoice(lambda _:None, lambda *_:None)
+        provider.quiet_bytes = 0
+        rate = 24000
+        session = SimpleNamespace(rate=rate, startup_pcm=bytearray())
+        speech = b'\x02\x00' * (rate//50)  # very quiet, nonzero audio
+        silence = bytes(len(speech))
+        provider._buffer_capture(session, speech)
+        for _ in range(600):  # a twelve-second signaling delay
+            provider._buffer_capture(session, silence)
+        provider._buffer_capture(session, speech)
+        self.assertEqual(bytes(session.startup_pcm), speech + silence*20 + speech)
+
+    def test_live_frames_are_unchanged_and_clearing_the_queue_revokes_all_buffered_audio(self):
+        reader = codex_voice.MicrophoneReader(24000)
+        frame = bytes([1,2])*480
+        queued = bytearray(frame*3)
+        self.assertEqual(reader.read(queued), frame)
+        with patch.object(reader, '_faster', return_value=frame*10):
+            queued.extend(frame*50)
+            self.assertEqual(reader.read(queued), frame)
+        queued.clear()  # same operation used by mute and stop
+        self.assertEqual(reader.read(queued), b'')
+        queued.extend(bytes(960))
+        self.assertEqual(reader.read(queued), bytes(960))
+
+    def test_voiced_backlog_catches_up_with_its_original_pitch_at_both_rates(self):
+        try:
+            import av.filter
+        except ImportError:
+            self.skipTest('optional Codex voice media package unavailable')
+        for rate in (16000, 24000):
+            tone = array.array('h', [round(3000 * math.sin(i * math.tau * 440 / rate)) for i in range(rate*2)])
+            pcm = bytearray(tone.tobytes())
+            reader = codex_voice.MicrophoneReader(rate)
+            audio = array.array('h')
+            while pcm:
+                audio.frombytes(reader.read(pcm))
+            self.assertLess(len(audio), len(tone)*.85)
+            self.assertGreater(len(audio), len(tone)*.65)
+            crossings = sum(a <= 0 < b for a,b in zip(audio, audio[1:]))
+            self.assertAlmostEqual(crossings * rate / len(audio), 440, delta=10)
+
+
 class SignalingTests(unittest.IsolatedAsyncioTestCase):
     async def test_sign_in_selection_and_retired_voice(self):
-        for account, choice in [('apiKey','maple'), ('chatgpt','maple'), ('chatgpt','retired'), ('chatgpt','')]:
+        for account, choice in [(None,'maple'), ('apikey','maple'), ('headers','maple'), ('chatgpt','maple'), ('chatgpt','retired'), ('chatgpt','')]:
             sent = []
             async def call(method, params):
                 sent.append((method, params))
-                return {'account/read':{'account':{'type':account}},
+                if method == 'getAuthStatus':
+                    self.assertEqual(params, {'includeToken':False, 'refreshToken':False})
+                return {'getAuthStatus':{'authMethod':account},
                         'thread/start':{'thread':{'id':'private'}},
                         'thread/realtime/listVoices':{'voices':{'v3':['maple']}},
                         'thread/realtime/start':{}}[method]
@@ -114,7 +163,7 @@ class SignalingTests(unittest.IsolatedAsyncioTestCase):
                 if account != 'chatgpt':
                     with self.assertRaises(codex_voice.VoiceError):
                         await codex_voice.negotiate('offer', [], choice)
-                    self.assertEqual([m for m,_ in sent], ['account/read'])
+                    self.assertEqual([m for m,_ in sent], ['getAuthStatus'])
                 else:
                     answer = await codex_voice.negotiate('offer', [], choice)
                     self.assertEqual(answer,'answer')
@@ -128,7 +177,7 @@ class JournalIsolationTests(unittest.TestCase):
         requests = []
         async def call(method, params):
             requests.append((method, params))
-            return {'account/read':{'account':{'type':'chatgpt'}},'thread/start':{'thread':{'id':'thread'}},
+            return {'getAuthStatus':{'authMethod':'chatgpt'},'thread/start':{'thread':{'id':'thread'}},
                     'turn/start':{'turn':{'id':'turn'}},'thread/sample':{'text':None}}[method]
         @asynccontextmanager
         async def signal():
