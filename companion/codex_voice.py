@@ -41,6 +41,10 @@ async def signaling():
         # namespace and its descendants die together, including on worker loss.
         wrapper = [bwrap, '--die-with-parent', '--unshare-pid', '--bind','/','/', '--proc','/proc',
                    '--tmpfs',str(home/'sessions'), '--setenv','CODEX_SQLITE_HOME',cwd]
+        # A fresh Codex database also indexes archived threads on startup.
+        # Neither history tree belongs to this private signaling session.
+        if (home/'archived_sessions').is_dir():
+            wrapper.extend(['--tmpfs', str(home/'archived_sessions')])
         if (home/'config.toml').exists():
             empty = Path(cwd)/'empty.toml'
             empty.touch(mode=0o600)
@@ -118,8 +122,10 @@ def list_voices():
 
 
 async def signed_in_thread(call, cwd, *, ephemeral):
-    account = (await call('account/read', {'refreshToken':False})).get('account')
-    if not account or account.get('type') != 'chatgpt':
+    # Check only the local login method. Fetching the account profile adds a
+    # network round trip before the authenticated realtime handshake.
+    status = await call('getAuthStatus', {'includeToken':False, 'refreshToken':False})
+    if status.get('authMethod') not in ('chatgpt', 'chatgptAuthTokens'):
         raise VoiceError('Sign in with ChatGPT using codex login, then try Talk again.')
     result = await call('thread/start', {
         'ephemeral':ephemeral, 'cwd':cwd, 'sandbox':'read-only', 'approvalPolicy':'never',
@@ -141,6 +147,56 @@ async def negotiate(offer, items, choice):
             'flushTranscriptTailOnSessionEnd':False, 'initialItems':items, **options,
         })
         return await sdp(thread)
+
+
+class MicrophoneReader:
+    """Read 20 ms packets, preserving pitch when catching up with buffered speech."""
+    def __init__(self, rate):
+        self.rate = rate
+        self.packet_bytes = rate // 50 * 2
+        self.processed = 0
+
+    def read(self, pcm):
+        if self.processed == 0 and len(pcm) >= self.rate // 2:
+            # A busy encoder or a noisy microphone can accumulate speech even
+            # without a quiet gap. Catch up in half-second windows. Only touch
+            # raw input once, leaving queues under 250 ms byte-for-byte.
+            block = min(self.rate, len(pcm))  # at most half a second of mono s16
+            try:
+                shortened = self._faster(bytes(pcm[:block]))
+            except (ImportError, ValueError, OSError):
+                # Minimal FFmpeg builds may omit atempo. Keep sending the
+                # original PCM on the same connection.
+                shortened = pcm[:block]
+            pcm[:block] = shortened
+            self.processed = len(shortened)
+        data = bytes(pcm[:self.packet_bytes])
+        del pcm[:len(data)]
+        self.processed = max(0, self.processed - len(data))
+        return data
+
+    def _faster(self, data):
+        from av import AudioFrame
+        from av.filter import Graph
+        frame = AudioFrame(format='s16', layout='mono', samples=len(data)//2)
+        frame.planes[0].update(data)
+        frame.sample_rate, frame.time_base, frame.pts = self.rate, Fraction(1, self.rate), 0
+        graph = Graph()
+        source = graph.add_abuffer(sample_rate=self.rate, format='s16', layout='mono', time_base=frame.time_base)
+        tempo = graph.add('atempo', '1.35')
+        sink = graph.add('abuffersink')
+        source.link_to(tempo)
+        tempo.link_to(sink)
+        graph.configure()
+        source.push(frame)
+        source.push(None)
+        output = bytearray()
+        while True:
+            try:
+                part = sink.pull()
+            except EOFError:
+                return output
+            output.extend(bytes(part.planes[0])[:part.samples*2])
 
 
 class CodexVoice(LiveVoice):
@@ -166,15 +222,22 @@ class CodexVoice(LiveVoice):
             budget -= size
         items.reverse()
         items.append(dict(role='developer', text=guide))
+        self.quiet_bytes = 0
         self._launch(dict(items=items, voice=speaking_voice), None, desktop, tools, wake_audio, rate)
 
     def _buffer_capture(self, session, chunk):
         # Capture and RTP consume the same queue, including speech recorded
         # during setup. PipeWire and the peer have independent audio clocks.
-        if not session.ready and session.speech_at == float('-inf'):
-            # Keep a short pre-roll without making silence during sign-in
-            # a permanent playback delay for an otherwise live conversation.
-            del session.startup_pcm[:max(0, len(session.startup_pcm) - session.rate//2)]
+        # Keep at least 400 ms of each quiet interval as a turn boundary.
+        # When the sender is behind, further digital silence need not sit
+        # behind it. Non-silent audio, including quiet speech, stays queued.
+        if not any(chunk):
+            remaining = max(0, session.rate * 2 * 400 // 1000 - self.quiet_bytes)
+            self.quiet_bytes += len(chunk)
+            if len(session.startup_pcm) >= session.rate // 10:  # 50 ms of mono s16
+                chunk = chunk[:remaining]
+        else:
+            self.quiet_bytes = 0
         if len(session.startup_pcm) + len(chunk) > self.STARTUP_TIMEOUT * session.rate * 2:
             raise ValueError('Microphone buffer full.')
         session.startup_pcm.extend(chunk)
@@ -217,6 +280,7 @@ class CodexVoice(LiveVoice):
         channel = peer.createDataChannel('oai-events')
         rate = session.rate
         size = rate // 50
+        microphone = MicrophoneReader(rate)
         jobs = set()
         self.loop, self.channel = loop, channel
         self.completed_turn = None
@@ -233,18 +297,19 @@ class CodexVoice(LiveVoice):
                 with session.lock:
                     data = b''
                     if session.ready and not (session.closing or session.muted):
+                        if session.wake_audio:
+                            # The local detector already collected the complete
+                            # utterance. Use the same catch-up path as early Talk.
+                            session.startup_pcm.extend(session.wake_audio)
+                            session.wake_audio = b''
+                        data = microphone.read(session.startup_pcm)
                         if session.replaying:
-                            data = session.wake_audio[:size*2]
-                            session.wake_audio = session.wake_audio[len(data):]
                             session.speech_at = self.clock()
-                            if not session.wake_audio:
+                            if not session.startup_pcm:
                                 session.replaying = False
                                 session.last_activity = self.clock()
                                 session.audio.mute(False)
                                 self._event(session)
-                        else:
-                            data = session.startup_pcm[:size*2]
-                            del session.startup_pcm[:len(data)]
                     frame = AudioFrame(format='s16', layout='mono', samples=size)
                     frame.planes[0].update(bytes(data).ljust(size*2, b'\0'))
                 frame.sample_rate, frame.pts, frame.time_base = rate, track.tick, Fraction(1, rate)
