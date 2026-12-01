@@ -633,7 +633,9 @@ mod tests {
                 }
                 // An optional wallpaper, published the way the desktop publishes it.
                 if let Some(path) = &self.wallpaper {
-                    if self.frames == 0 { self.loader.request(ctx, path, 18.0, false); }
+                    // The wallpaper blur setting, which softens what the glass frosts and mirrors.
+                    let blur = std::env::var("DESUI_LOCK_PREVIEW_BLUR").ok().and_then(|blur| blur.parse().ok()).unwrap_or(18.0);
+                    if self.frames == 0 { self.loader.request(ctx, path, blur, false); }
                     self.loader.poll(ctx);
                     if self.loader.loading { self.frames = 1; ctx.request_repaint(); }
                     // The glass is worked out off the UI thread; wait for it.

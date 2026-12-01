@@ -123,7 +123,7 @@ impl Editor {
                 (SurfaceStyle::Liquid, "Liquid Glass"),
             ]);
         });
-        appearance_slider(ui, theme, "Surface opacity", &mut self.draft.opacity, 35.0..=100.0, "%");
+        appearance_slider(ui, theme, "Surface opacity", &mut self.draft.opacity, crate::material::CLEAREST..=100.0, "%");
         if crate::settings::switch_row(ui, theme, "Reduce transparency", "Solid panels everywhere", self.draft.reduce_transparency) {
             self.draft.reduce_transparency = !self.draft.reduce_transparency;
         }

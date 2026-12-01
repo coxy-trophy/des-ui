@@ -18,6 +18,28 @@ pub fn wallpaper(ctx: &egui::Context) -> Option<(WallpaperView, des_common::appe
     let state = ctx.data(|data| data.get_temp::<State>(key()))?;
     Some((state.wallpaper?, state.appearance.fit))
 }
+fn tone_key() -> egui::Id { egui::Id::new("des-ui-glass-tone") }
+/// The colour of the lock screen's glass, which the desktop's Liquid Glass shares.
+pub fn publish_tone(ctx: &egui::Context, tone: Color32) {
+    ctx.data_mut(|data| data.insert_temp(tone_key(), tone));
+}
+fn tone(ctx: &egui::Context) -> Color32 {
+    ctx.data(|data| data.get_temp(tone_key())).unwrap_or(crate::config::LockGlass::CLEAR)
+}
+/// Whether the desktop's frame is drawn as Liquid Glass. Its edges are lit, so a
+/// plain outline is left off them; one that shows a state stays.
+pub(crate) fn lit_edges(ctx: &egui::Context) -> bool {
+    let state = ctx.data(|data| data.get_temp::<State>(key()));
+    state.is_some_and(|state| state.wallpaper.is_some() && state.appearance.effective_style(true) == SurfaceStyle::Liquid)
+        && plate::available(ctx)
+}
+/// The least opacity the appearance settings offer, in percent.
+pub(crate) const CLEAREST: f32 = 35.0;
+/// How much of the lock screen's glass Liquid Glass is at this surface opacity: all
+/// of it at the least the settings offer, none at 100%.
+fn liquid_clarity(opacity: f32) -> f32 {
+    ((100.0 - opacity) / (100.0 - CLEAREST)).clamp(0.0, 1.0)
+}
 #[derive(Clone, Copy)]
 pub enum Role { Background, Panel, Terminal, Floating, Notification }
 pub fn opacity(settings: &AppearanceSettings, role: Role) -> f32 {
@@ -125,7 +147,33 @@ fn shapes_for(screen: Rect, rect: Rect, radius: f32, role: Role, state: &State) 
     shapes
 }
 pub fn paint(ctx: &egui::Context, painter: &egui::Painter, rect: Rect, radius: f32, role: Role) {
+    // A terminal inside the glass workspace frame stands on that glass.
+    if matches!(role, Role::Terminal) && glass_workspace(ctx).is_some_and(|frame| frame.expand(0.5).contains_rect(rect)) {
+        return;
+    }
     painter.add(Shape::Vec(shapes(ctx, rect, radius, role)));
+}
+
+fn workspace_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("glass-workspace", ctx.viewport_id())) }
+/// The workspace frame painted as Liquid Glass in this pass, if it was.
+fn glass_workspace(ctx: &egui::Context) -> Option<Rect> {
+    // The key and the pass are read before the store is: egui's lock is not re-entrant.
+    let (key, now) = (workspace_key(ctx), ctx.cumulative_pass_nr());
+    let (pass, frame) = ctx.data(|data| data.get_temp::<(u64, Rect)>(key))?;
+    (pass == now).then_some(frame)
+}
+
+/// Paints the frame the terminal and its bar are in: Liquid Glass when that is the
+/// style and can be drawn, else the panel surface as before.
+pub(crate) fn workspace(painter: &egui::Painter, rect: Rect, radius: f32) {
+    let ctx = painter.ctx();
+    if lit_edges(ctx) {
+        painter.add(Shape::Vec(chrome(painter, rect, radius, Finish::Workspace, None)));
+        let (key, now) = (workspace_key(ctx), ctx.cumulative_pass_nr());
+        ctx.data_mut(|data| data.insert_temp(key, (now, rect)));
+    } else {
+        paint(ctx, painter, rect, radius, Role::Panel);
+    }
 }
 
 /// Paints the shared desktop glass in the supplied bounds. An opaque theme,
@@ -160,17 +208,27 @@ fn chrome_for(
     }
     let Some(wallpaper) = &state.wallpaper else { return vec![fallback()] };
     let sharp = wallpaper.texture(false);
-    let soft = wallpaper.texture(appearance.blur > 0.0);
+    // Always the soft copy, as on the lock screen: with no blur set it is only small.
+    let soft = wallpaper.texture(true);
     let (dest, uv) = geometry(screen, sharp.size_vec2(), appearance.fit);
     let backdrop = Backdrop { sharp: sharp.id(), soft: soft.id(), dest, uv };
     let transmission = (1.0 - appearance.opacity / 100.0) * match finish {
-        Finish::Panel => 0.90,
+        Finish::Panel | Finish::Workspace => 0.90,
         Finish::Strip => 1.12,
         Finish::Card => 0.78,
     };
-    let mut shapes = shapes_for(screen, rect, radius, Role::Panel, state);
+    let liquid = style == SurfaceStyle::Liquid;
+    // Liquid Glass at the slider's least opacity is as clear as the lock screen's.
+    let transmission = if liquid { liquid_clarity(appearance.opacity) } else { transmission };
+    let mut shapes = Vec::new();
+    // The status groups bring their own shadow.
+    if liquid && matches!(finish, Finish::Panel | Finish::Workspace) && plate::available(painter.ctx()) {
+        let strength = (crate::glass::Look::default().shadow * 255.0).round() as u8;
+        shapes.push(egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(strength) }.as_shape(rect, radius).into());
+    }
+    shapes.extend(shapes_for(screen, rect, radius, Role::Panel, state));
     shapes.push(plate::shape(painter, screen, backdrop, Plate {
-        rect, radius, finish, liquid: style == SurfaceStyle::Liquid,
+        rect, radius, finish, liquid, tone: tone(painter.ctx()), softened: appearance.blur > 0.0,
         dim: appearance.dim / 100.0, transmission,
     }));
     shapes
@@ -243,6 +301,22 @@ mod tests {
         assert_eq!(opacity(&settings, Role::Notification), 0.9);
         settings.reduce_transparency = true;
         assert_eq!(opacity(&settings, Role::Floating), 1.0);
+    }
+    #[test]
+    fn liquid_glass_is_the_lock_screens_at_the_clearest_setting() {
+        assert_eq!(liquid_clarity(CLEAREST), 1.0);
+        assert_eq!(liquid_clarity(100.0), 0.0);
+        assert!((liquid_clarity(67.5) - 0.5).abs() < 1e-6);
+        assert_eq!(liquid_clarity(0.0), 1.0);
+    }
+    #[test]
+    fn glass_edges_are_lit_only_for_liquid_glass_over_a_wallpaper() {
+        let ctx = egui::Context::default();
+        assert!(!lit_edges(&ctx), "nothing published");
+        let liquid = AppearanceSettings { style: SurfaceStyle::Liquid, ..Default::default() };
+        publish(&ctx, liquid, None);
+        assert!(!lit_edges(&ctx), "no wallpaper");
+        assert!(glass_workspace(&ctx).is_none());
     }
     #[test]
     fn material_without_image_stays_opaque_and_does_not_schedule_motion() {

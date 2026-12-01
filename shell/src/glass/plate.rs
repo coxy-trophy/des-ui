@@ -7,31 +7,37 @@ use eframe::{
     glow::{self, HasContext},
 };
 
-use super::{Backdrop, Look, program};
+use super::{Backdrop, Look, program, set_look};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Finish {
     Panel,
     Strip,
     Card,
+    /// The frame around the terminal and its bar.
+    Workspace,
 }
 
 impl Finish {
     /// Edge displacement, sharp wallpaper in the body, and maximum body luminance.
     fn optics(self) -> [f32; 3] {
         match self {
-            Self::Panel => [1.8, 0.06, 0.028],
+            Self::Panel | Self::Workspace => [1.8, 0.06, 0.028],
             Self::Strip => [3.0, 0.33, 0.038],
             Self::Card => [2.2, 0.13, 0.025],
         }
     }
 
-    /// Bevel width, glass thickness and backdrop gap in logical points.
-    fn lens(self) -> [f32; 3] {
+    /// Which of the lock screen's two glasses this is: 0 for the clear glass of its
+    /// clock and bird, or 1 for the smoked glass of its notification tag and
+    /// password field, or a mix of the two. The panels are clear: what they hold
+    /// sits on cards of its own. The terminal and the status groups have their text
+    /// directly on the glass, and an opened card is mostly text.
+    fn control(self) -> f32 {
         match self {
-            Self::Panel => [18.0, 24.0, 32.0],
-            Self::Strip => [13.0, 18.0, 28.0],
-            Self::Card => [16.0, 21.0, 28.0],
+            Self::Panel => 0.0,
+            Self::Workspace | Self::Strip => 0.5,
+            Self::Card => 1.0,
         }
     }
 }
@@ -41,6 +47,11 @@ pub(crate) struct Plate {
     pub radius: f32,
     pub finish: Finish,
     pub liquid: bool,
+    /// The glass's own colour, as on the lock screen.
+    pub tone: egui::Color32,
+    /// Whether frosted glass shows the wallpaper blurred. Liquid Glass does what
+    /// the lock screen does.
+    pub softened: bool,
     pub dim: f32,
     pub transmission: f32,
 }
@@ -57,6 +68,22 @@ enum Gpu {
     Unavailable,
 }
 
+fn gpu(ctx: &egui::Context) -> Arc<Mutex<Gpu>> {
+    let key = egui::Id::new(("wallpaper-glass", ctx.viewport_id()));
+    ctx.data_mut(|data| data.get_temp_mut_or_default::<Arc<Mutex<Gpu>>>(key).clone())
+}
+
+/// Whether glass can be drawn here, as far as is known: true until it has failed.
+pub(crate) fn available(ctx: &egui::Context) -> bool {
+    gpu(ctx).lock().is_ok_and(|gpu| !matches!(*gpu, Gpu::Unavailable))
+}
+
+/// What the lock screen's lengths are multiplied by on a screen this size. They are
+/// for one 900 points tall; a portrait screen goes by its width.
+fn scale(screen: egui::Vec2) -> f32 {
+    screen.min_elem() / 900.0
+}
+
 pub(crate) fn shape(
     painter: &egui::Painter,
     screen: egui::Rect,
@@ -68,8 +95,7 @@ pub(crate) fn shape(
         return egui::Shape::Noop;
     }
     let ctx = painter.ctx();
-    let key = egui::Id::new(("wallpaper-glass", ctx.viewport_id()));
-    let gpu = ctx.data_mut(|data| data.get_temp_mut_or_default::<Arc<Mutex<Gpu>>>(key).clone());
+    let gpu = gpu(ctx);
     let pack = |r: egui::Rect| [r.left(), r.top(), r.width(), r.height()];
     let normalize = |r: egui::Rect| {
         let p = (r.min - screen.min) / screen.size();
@@ -148,8 +174,11 @@ pub(crate) fn shape(
             gl.uniform_3_f32_slice(location("optics").as_ref(), &plate.finish.optics());
             if plate.liquid {
                 let look = Look::default();
-                gl.uniform_3_f32_slice(location("lens").as_ref(), &plate.finish.lens());
-                gl.uniform_3_f32(location("glass").as_ref(), look.index, look.absorption, look.depth);
+                let scale = scale(screen_size);
+                let tone = [plate.tone.r(), plate.tone.g(), plate.tone.b()].map(|channel| channel as f32 / 255.0);
+                set_look(gl, program, tone, look, scale);
+                let bevel = (look.bevel * scale).min(rect_size.min_elem() * 0.5);
+                gl.uniform_2_f32(location("profile").as_ref(), bevel, look.curve);
             }
             for (name, value) in [
                 ("srgb", if srgb { 1.0 } else { 0.0 }),
@@ -158,6 +187,8 @@ pub(crate) fn shape(
                     plate.radius.min(rect.width().min(rect.height()) / 2.0),
                 ),
                 ("ppp", info.pixels_per_point),
+                ("control", plate.finish.control()),
+                ("softened", if plate.softened { 1.0 } else { 0.0 }),
                 ("dim", plate.dim),
                 ("transmission", plate.transmission),
                 ("opacity", layer_opacity),
@@ -180,70 +211,48 @@ pub(crate) fn shape(
 const FRAGMENT: &str = r#"
 in vec2 uv;
 out vec4 color;
-uniform sampler2D sharp, soft;
 uniform vec4 bounds;
 uniform vec2 size, screen_size;
-uniform vec3 optics, lens, glass;
+uniform vec2 profile; // the bevel's width and curve
+uniform vec3 optics;
 uniform bool liquid;
-uniform float radius, ppp, dim, transmission, opacity;
+uniform float radius, ppp, softened, control, dim, transmission, opacity;
 
 vec3 frosted_plate(vec2 at, vec2 normal, float d) {
     float bevel = 1.0 - smoothstep(0.0, optics.x + 1.0, -d);
     vec2 through = at + normal * (optics.x * bevel * bevel) / screen_size;
-    vec3 paper = mix(sample_(soft, through), sample_(sharp, through), optics.y) * (1.0 - dim);
+    vec3 paper = mix(back(through, softened), sample_(sharp, through), optics.y) * (1.0 - dim);
     vec3 body = frosted_body(paper, vec3(0.036, 0.055, 0.075), transmission, optics.z);
 
     if (d > -1.35) {
         float lit = max(dot(normal, vec2(-0.7071)), 0.0);
         float rim = 1.0 - smoothstep(0.0, 1.35, -d);
-        vec3 reflected = sample_(soft, at - normal * 8.0 / screen_size);
+        vec3 reflected = back(at - normal * 8.0 / screen_size, softened);
         body += rim * (0.022 + 0.12 * lit) * (vec3(0.60, 0.73, 0.86) + 0.25 * reflected);
     }
     return body;
 }
 
-// The lock uses the same squircle profile in its CPU distance fields.
-float bevel_height(float t) {
-    float x = 1.0 - clamp(t, 0.0, 1.0);
-    return pow(1.0 - x * x * x, 1.0 / 3.0);
+// The squircle the lock's distance fields are shaped into (`bevel_region`).
+float bevel_height(float distance) {
+    float t = clamp(distance / profile.x, 0.0, 1.0);
+    return pow(1.0 - pow(1.0 - t, profile.y), 1.0 / profile.y);
 }
 
-// Roll off bright wallpaper gradually so the interior keeps its tonal detail
-// while secondary labels stay legible. Scale in linear light to preserve hue.
-vec3 liquid_tone(vec3 paper, vec3 tint, float amount, float ceiling) {
-    vec3 colour = linear_rgb(mix(tint, paper, amount));
-    return gamma(colour * (ceiling / (0.04 + luminance(colour))));
-}
-
+// Only the shape is worked out here; `glass_surface` draws the glass, as it does on
+// the lock screen. The slope is the one the lock's fields hold: across a pixel
+// either side, from the middle of the pixel.
 vec3 liquid_plate(vec2 at, vec2 outward, float distance) {
-    vec3 tint = vec3(0.036, 0.055, 0.075);
-    float width = min(lens.x, min(size.x, size.y) * 0.5);
-    float blocked = 1.0 - transmission;
-    float amount = 1.0 - blocked * blocked;
-    vec3 body = liquid_tone(sample_(soft, at) * (1.0 - dim), tint, amount, 0.037);
-    if (distance >= width || amount <= 0.0) return body;
-
-    float slope = width * (bevel_height((distance + 0.5) / width)
-                           - bevel_height((distance - 0.5) / width));
-    vec3 n = normalize(vec3(outward * slope * glass.z, 1.0));
-    float slab = lens.y * bevel_height(distance / width);
-    // One ray bends all three channels together. Limit extreme grazing shifts
-    // smoothly so high-frequency detail does not bunch up at the silhouette.
-    float through, path;
-    vec2 shift = trace_glass(n, glass.x, slab, lens.z, glass.y, through, path).xy;
-    vec2 relative = shift / (0.75 * lens.z);
-    vec2 refracted_at = at + shift * inversesqrt(1.0 + dot(relative, relative)) / screen_size;
-    vec3 bent = mix(sample_(sharp, refracted_at), sample_(soft, refracted_at), 0.22);
-    vec2 reflected_at = at + reflect(vec3(0.0, 0.0, -1.0), n).xy * (0.25 * lens.z) / screen_size;
-    vec3 reflected = sample_(soft, reflected_at);
-    vec3 seen = mix(reflected, bent, 0.30 + 0.70 * through);
-
-    // Fade the optical highlight into the body before the text.
-    float bevel = 1.0 - smoothstep(1.0, width, distance);
-    float rim = 1.0 - smoothstep(0.0, 1.7, distance);
-    float facing = 0.25 + 0.75 * max(dot(outward, vec2(-0.7071)), 0.0);
-    vec3 clear = liquid_tone(seen * (1.0 - dim), tint, amount, 0.055);
-    return mix(body, clear, bevel) + vec3(0.105 * rim * facing);
+    float pixel = 1.0 / ppp;
+    float inside = distance + 0.5 * pixel;
+    float slope = (bevel_height(inside + pixel) - bevel_height(max(inside - pixel, 0.0))) * 0.5 * profile.x * ppp;
+    vec3 n = normalize(vec3(outward * slope * depth, 1.0));
+    // Over bright wallpaper clear glass turns to the smoked kind, by the measure the
+    // lock screen smokes its clock with, so that what is on it stays readable.
+    float smoked = max(control, smoothstep(0.15, 0.42, luminance(linear_rgb(sample_(soft, at)))));
+    vec3 seen = glass_surface(at, 1.0 / screen_size, n, bevel_height(inside), outward, inside, smoked);
+    // The appearance settings: wallpaper dimming, then the surface's own opacity.
+    return mix(vec3(0.036, 0.055, 0.075), seen * (1.0 - dim), transmission);
 }
 
 void main() {
@@ -264,3 +273,35 @@ void main() {
     color = vec4(body * alpha, alpha);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lengths_follow_the_lock_screens_scale() {
+        assert_eq!(scale(egui::vec2(1600.0, 900.0)), 1.0);
+        assert_eq!(scale(egui::vec2(1920.0, 1080.0)), 1.2);
+        // A portrait display goes by its width, so its panels are not all bevel.
+        assert_eq!(scale(egui::vec2(1080.0, 1920.0)), 1.2);
+    }
+
+    #[test]
+    fn only_surfaces_without_bare_text_are_clear_glass() {
+        assert_eq!(Finish::Panel.control(), 0.0);
+        assert_eq!(Finish::Card.control(), 1.0);
+        for finish in [Finish::Workspace, Finish::Strip] {
+            assert!(finish.control() > 0.0 && finish.control() < 1.0);
+        }
+    }
+
+    #[test]
+    fn the_desktop_draws_glass_with_the_lock_screens_function() {
+        assert!(FRAGMENT.contains("glass_surface("));
+        // Nothing of the look is written again here: no lens, light or tint of its own.
+        for own in ["trace_glass(", "fresnel(", "glass_film(", "lens_light(", "lens_marks("] {
+            assert!(!FRAGMENT.contains(own), "{own}");
+        }
+        assert!(super::super::FRAGMENT.contains("glass_surface("));
+    }
+}
