@@ -403,6 +403,7 @@ impl eframe::App for App {
             self.notices.post("Wallpaper unavailable", &format!("{error}. Choose another image in Settings → Appearance."), false);
         }
         self.wallpaper.publish(ctx, &self.config.appearance);
+        material::publish_tone(ctx, self.config.lock_glass.colour(self.theme.main));
         // The login screen takes the lock screen's colour.
         self.login_share.sync(self.config.appearance.wallpaper.as_deref(), self.config.lock_glass.colour(self.theme.main), self.config.appearance.fit);
         shortcuts::publish(ctx, &self.config.shortcuts);
@@ -485,7 +486,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(ui::GROUND))
             .show(ctx, |ui| {
                 material::paint(ctx, ui.painter(), screen, 0.0, material::Role::Background);
-                material::paint(ctx, ui.painter(), center, des_common::frame::RADIUS, material::Role::Panel);
+                material::workspace(ui.painter(), center, des_common::frame::RADIUS);
                 let status = Rect::from_min_max(pos2(screen.left(), status_top), screen.max);
                 if let Some(rect) = frame_layout.keyboard {
                     self.osk.show(ui, &theme, on_screen(rect));
@@ -826,7 +827,7 @@ impl eframe::App for App {
         // Subtle rounded outlines belong to the same shared panel rectangles.
         let lines = ctx.layer_painter(frame_lines_layer());
         let line = Stroke::new(1.0_f32, ui::LINE);
-        powerup::frame_lines(&lines, screen.min, frame_layout, line, &stage);
+        powerup::frame_lines(&lines, screen.min, frame_layout, line, &stage, material::lit_edges(ctx));
 
         if self.capture.marking() { self.dock.reset(); }
         let dock = display_dock_keys.and_then(|keys| {
@@ -1012,6 +1013,8 @@ impl eframe::App for App {
         }
         // Last, so that it is above everything else.
         self.polkit.show(ctx, &theme, false);
+        // Once everything is painted: what stands on glass is made to read on it.
+        material::lift_inks(ctx);
 
         ctx.request_repaint_after(Duration::from_millis(500));
         self.checkpoint_live_terminals();

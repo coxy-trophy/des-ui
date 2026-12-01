@@ -18,6 +18,131 @@ pub fn wallpaper(ctx: &egui::Context) -> Option<(WallpaperView, des_common::appe
     let state = ctx.data(|data| data.get_temp::<State>(key()))?;
     Some((state.wallpaper?, state.appearance.fit))
 }
+fn tone_key() -> egui::Id { egui::Id::new("des-ui-glass-tone") }
+/// The colour of the lock screen's glass, which the desktop's Liquid Glass shares.
+pub fn publish_tone(ctx: &egui::Context, tone: Color32) {
+    ctx.data_mut(|data| data.insert_temp(tone_key(), tone));
+}
+fn tone(ctx: &egui::Context) -> Color32 {
+    ctx.data(|data| data.get_temp(tone_key())).unwrap_or(crate::config::LockGlass::CLEAR)
+}
+/// Whether the desktop's frame is drawn as Liquid Glass. Its edges are lit, so a
+/// plain outline is left off them; one that shows a state stays.
+pub(crate) fn lit_edges(ctx: &egui::Context) -> bool {
+    let state = ctx.data(|data| data.get_temp::<State>(key()));
+    state.is_some_and(|state| state.wallpaper.is_some() && state.appearance.effective_style(true) == SurfaceStyle::Liquid)
+        && plate::available(ctx)
+}
+/// The least opacity the appearance settings offer, in percent.
+pub(crate) const CLEAREST: f32 = 35.0;
+/// How a card that groups content on a panel is filled and edged. On Liquid Glass it
+/// is a translucent fill the glass shows through, with a light hairline, so that it
+/// reads as part of the glass and not as a dark plate laid on it. It is not glass
+/// itself: glass is not stacked on glass. Elsewhere it is the opaque card.
+pub(crate) fn card(ctx: &egui::Context) -> (Color32, egui::Stroke) {
+    if lit_edges(ctx) {
+        (Color32::from_rgba_unmultiplied(8, 11, 15, CARD_FILL), egui::Stroke::new(1.0_f32, Color32::from_white_alpha(22)))
+    } else {
+        (ui::PANEL, egui::Stroke::new(1.0_f32, ui::LINE))
+    }
+}
+/// Where glass and the cards on it were painted in one pass of one viewport.
+#[derive(Clone, Default)]
+struct OnGlass { pass: u64, plates: Vec<Rect>, cards: Vec<Rect> }
+fn on_glass_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("des-ui-on-glass", ctx.viewport_id())) }
+fn note(ctx: &egui::Context, add: impl FnOnce(&mut OnGlass)) {
+    // The key and the pass are read before the store is: egui's lock is not re-entrant.
+    let (key, now) = (on_glass_key(ctx), ctx.cumulative_pass_nr());
+    ctx.data_mut(|data| {
+        let on_glass = data.get_temp_mut_or_default::<OnGlass>(key);
+        if on_glass.pass != now { *on_glass = OnGlass { pass: now, ..Default::default() }; }
+        add(on_glass);
+    });
+}
+/// Notes a card painted with [`card`]'s fill, for [`lift_inks`].
+pub(crate) fn note_card(ctx: &egui::Context, rect: Rect) {
+    if lit_edges(ctx) { note(ctx, |on_glass| on_glass.cards.push(rect)); }
+}
+
+/// The ink a dim one becomes on glass, where the surface behind is no longer near
+/// black: one step brighter. Other colours are left alone.
+fn lifted(ink: Color32) -> Option<Color32> {
+    if ink == ui::LABEL { Some(ui::SECONDARY) }
+    else if ink == ui::SECONDARY { Some(Color32::from_rgb(0xC2, 0xD0, 0xD8)) }
+    else { None }
+}
+/// The one colour a piece of text is in, if it is in one.
+fn text_ink(text: &egui::epaint::TextShape) -> Option<Color32> {
+    if let Some(ink) = text.override_text_color { return Some(ink); }
+    let mut inks = text.galley.job.sections.iter().map(|section| section.format.color);
+    let first = inks.next()?;
+    let ink = if first == Color32::PLACEHOLDER { text.fallback_color } else { first };
+    inks.all(|other| other == first).then_some(ink)
+}
+/// Makes one painted shape read on glass: dim text and marks a step brighter, and
+/// text on bare glass given the soft dark edge the lock screen gives its date.
+fn lift(shape: &mut Shape, on_glass: &OnGlass) {
+    let on = |rects: &[Rect], at: egui::Pos2| rects.iter().any(|rect| rect.contains(at));
+    let ink = |colour: &mut Color32| if let Some(brighter) = lifted(*colour) { *colour = brighter; };
+    match shape {
+        Shape::Vec(shapes) => shapes.iter_mut().for_each(|shape| lift(shape, on_glass)),
+        Shape::Text(text) => {
+            let at = text.visual_bounding_rect().center();
+            if !on(&on_glass.plates, at) || text.opacity_factor < 1.0 { return; }
+            let Some(now) = text_ink(text) else { return };
+            if let Some(brighter) = lifted(now) { text.override_text_color = Some(brighter); }
+            // Any light ink, the accent included; dark text on a light chip is left.
+            let light = now.a() == 255 && contrast([now.r(), now.g(), now.b()], [0, 0, 0]) >= 4.0;
+            if light && !on(&on_glass.cards, at) {
+                let mut shapes: Vec<Shape> = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].into_iter().map(|(x, y)| {
+                    let mut edge = text.clone();
+                    edge.pos += egui::vec2(x, y);
+                    edge.override_text_color = Some(Color32::from_black_alpha(BARE_TEXT_EDGE));
+                    Shape::Text(edge)
+                }).collect();
+                shapes.push(Shape::Text(text.clone()));
+                *shape = Shape::Vec(shapes);
+            }
+        }
+        Shape::LineSegment { points, stroke } => if on(&on_glass.plates, points[0]) { ink(&mut stroke.color) },
+        Shape::Circle(circle) => if on(&on_glass.plates, circle.center) { ink(&mut circle.fill); ink(&mut circle.stroke.color) },
+        Shape::Rect(rect) => if on(&on_glass.plates, rect.rect.center()) { ink(&mut rect.stroke.color) },
+        Shape::Path(path) => if path.points.first().is_some_and(|at| on(&on_glass.plates, *at)) {
+            ink(&mut path.fill);
+            if let egui::epaint::ColorMode::Solid(colour) = &mut path.stroke.color { ink(colour); }
+        },
+        _ => {}
+    }
+}
+/// How dark the edge under text on bare glass is, of 255. The lock screen's is 175
+/// over an open picture; glass is already calmer than that.
+const BARE_TEXT_EDGE: u8 = 120;
+
+/// Run once everything in the pass is painted. On Liquid Glass, text and marks in
+/// the shell's dim inks would sink into a surface that is no longer near black, so
+/// what stands on glass is made to read there, as system materials do for what is
+/// put on them. Nothing changes where no glass was painted.
+pub(crate) fn lift_inks(ctx: &egui::Context) {
+    let (key, now) = (on_glass_key(ctx), ctx.cumulative_pass_nr());
+    let Some(on_glass) = ctx.data(|data| data.get_temp::<OnGlass>(key)).filter(|on_glass| on_glass.pass == now && !on_glass.plates.is_empty()) else { return };
+    let layers: Vec<egui::LayerId> = ctx.memory(|memory| memory.layer_ids().collect());
+    ctx.graphics_mut(|graphics| {
+        for layer in layers {
+            let Some(list) = graphics.get_mut(layer) else { continue };
+            for index in 0..list.next_idx().0 {
+                list.mutate_shape(egui::layers::ShapeIdx(index), |clipped| lift(&mut clipped.shape, &on_glass));
+            }
+        }
+    });
+}
+
+/// How opaque a card's fill is on Liquid Glass, of 255.
+const CARD_FILL: u8 = 170;
+/// How much of the lock screen's glass Liquid Glass is at this surface opacity: all
+/// of it at the least the settings offer, none at 100%.
+fn liquid_clarity(opacity: f32) -> f32 {
+    ((100.0 - opacity) / (100.0 - CLEAREST)).clamp(0.0, 1.0)
+}
 #[derive(Clone, Copy)]
 pub enum Role { Background, Panel, Terminal, Floating, Notification }
 pub fn opacity(settings: &AppearanceSettings, role: Role) -> f32 {
@@ -125,7 +250,33 @@ fn shapes_for(screen: Rect, rect: Rect, radius: f32, role: Role, state: &State) 
     shapes
 }
 pub fn paint(ctx: &egui::Context, painter: &egui::Painter, rect: Rect, radius: f32, role: Role) {
+    // A terminal inside the glass workspace frame stands on that glass.
+    if matches!(role, Role::Terminal) && glass_workspace(ctx).is_some_and(|frame| frame.expand(0.5).contains_rect(rect)) {
+        return;
+    }
     painter.add(Shape::Vec(shapes(ctx, rect, radius, role)));
+}
+
+fn workspace_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("glass-workspace", ctx.viewport_id())) }
+/// The workspace frame painted as Liquid Glass in this pass, if it was.
+fn glass_workspace(ctx: &egui::Context) -> Option<Rect> {
+    // The key and the pass are read before the store is: egui's lock is not re-entrant.
+    let (key, now) = (workspace_key(ctx), ctx.cumulative_pass_nr());
+    let (pass, frame) = ctx.data(|data| data.get_temp::<(u64, Rect)>(key))?;
+    (pass == now).then_some(frame)
+}
+
+/// Paints the frame the terminal and its bar are in: Liquid Glass when that is the
+/// style and can be drawn, else the panel surface as before.
+pub(crate) fn workspace(painter: &egui::Painter, rect: Rect, radius: f32) {
+    let ctx = painter.ctx();
+    if lit_edges(ctx) {
+        painter.add(Shape::Vec(chrome(painter, rect, radius, Finish::Workspace, None)));
+        let (key, now) = (workspace_key(ctx), ctx.cumulative_pass_nr());
+        ctx.data_mut(|data| data.insert_temp(key, (now, rect)));
+    } else {
+        paint(ctx, painter, rect, radius, Role::Panel);
+    }
 }
 
 /// Paints the shared desktop glass in the supplied bounds. An opaque theme,
@@ -139,6 +290,10 @@ pub(crate) fn chrome(
 ) -> Vec<Shape> {
     let ctx = painter.ctx();
     let state = ctx.data(|data| data.get_temp::<State>(key()));
+    // The terminal's own glass is left out: its text is the terminal's to colour.
+    if !matches!(finish, Finish::Workspace) && lit_edges(ctx) {
+        note(ctx, |on_glass| on_glass.plates.push(rect));
+    }
     chrome_for(painter, ctx.screen_rect(), rect, radius, finish, solid, state.as_ref())
 }
 
@@ -160,17 +315,27 @@ fn chrome_for(
     }
     let Some(wallpaper) = &state.wallpaper else { return vec![fallback()] };
     let sharp = wallpaper.texture(false);
-    let soft = wallpaper.texture(appearance.blur > 0.0);
+    // Always the soft copy, as on the lock screen: with no blur set it is only small.
+    let soft = wallpaper.texture(true);
     let (dest, uv) = geometry(screen, sharp.size_vec2(), appearance.fit);
     let backdrop = Backdrop { sharp: sharp.id(), soft: soft.id(), dest, uv };
     let transmission = (1.0 - appearance.opacity / 100.0) * match finish {
-        Finish::Panel => 0.90,
+        Finish::Panel | Finish::Workspace => 0.90,
         Finish::Strip => 1.12,
         Finish::Card => 0.78,
     };
-    let mut shapes = shapes_for(screen, rect, radius, Role::Panel, state);
+    let liquid = style == SurfaceStyle::Liquid;
+    // Liquid Glass at the slider's least opacity is as clear as the lock screen's.
+    let transmission = if liquid { liquid_clarity(appearance.opacity) } else { transmission };
+    let mut shapes = Vec::new();
+    // The status groups bring their own shadow.
+    if liquid && matches!(finish, Finish::Panel | Finish::Workspace) && plate::available(painter.ctx()) {
+        let strength = (crate::glass::Look::default().shadow * 255.0).round() as u8;
+        shapes.push(egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(strength) }.as_shape(rect, radius).into());
+    }
+    shapes.extend(shapes_for(screen, rect, radius, Role::Panel, state));
     shapes.push(plate::shape(painter, screen, backdrop, Plate {
-        rect, radius, finish, liquid: style == SurfaceStyle::Liquid,
+        rect, radius, finish, liquid, tone: tone(painter.ctx()), softened: appearance.blur > 0.0,
         dim: appearance.dim / 100.0, transmission,
     }));
     shapes
@@ -243,6 +408,55 @@ mod tests {
         assert_eq!(opacity(&settings, Role::Notification), 0.9);
         settings.reduce_transparency = true;
         assert_eq!(opacity(&settings, Role::Floating), 1.0);
+    }
+    #[test]
+    fn dim_inks_on_glass_go_one_step_brighter_and_bare_text_gets_an_edge() {
+        use eframe::egui::{pos2, vec2};
+        let ctx = egui::Context::default();
+        let on_glass = OnGlass { pass: 0, plates: vec![Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0))], cards: vec![Rect::from_min_size(pos2(0.0, 100.0), vec2(200.0, 100.0))] };
+        let mut made = Vec::new();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let text = |at: egui::Pos2, colour: Color32| {
+                let galley = ctx.fonts(|fonts| fonts.layout_no_wrap("reading".into(), egui::FontId::monospace(12.0), colour));
+                Shape::Text(egui::epaint::TextShape::new(at, galley, colour))
+            };
+            made = vec![text(pos2(10.0, 10.0), ui::LABEL), text(pos2(10.0, 150.0), ui::LABEL), text(pos2(10.0, 150.0), Color32::RED), text(pos2(400.0, 10.0), ui::LABEL)];
+        });
+        for shape in &mut made { lift(shape, &on_glass); }
+        // Bare glass: four edges and the text, a step brighter.
+        let Shape::Vec(bare) = &made[0] else { panic!("no edge under text on bare glass") };
+        assert_eq!(bare.len(), 5);
+        let Shape::Text(top) = &bare[4] else { panic!() };
+        assert_eq!(top.override_text_color, Some(ui::SECONDARY));
+        // On a card: brighter, and no edge.
+        let Shape::Text(on_card) = &made[1] else { panic!("text on a card was given an edge") };
+        assert_eq!(on_card.override_text_color, Some(ui::SECONDARY));
+        // A colour that means something, and text off the glass, are left alone.
+        for untouched in [&made[2], &made[3]] {
+            let Shape::Text(text) = untouched else { panic!() };
+            assert_eq!(text.override_text_color, None);
+        }
+        let mut line = Shape::line_segment([pos2(5.0, 5.0), pos2(9.0, 5.0)], egui::Stroke::new(1.0_f32, ui::SECONDARY));
+        lift(&mut line, &on_glass);
+        let Shape::LineSegment { stroke, .. } = line else { panic!() };
+        assert_eq!(stroke.color, lifted(ui::SECONDARY).unwrap());
+        assert_eq!(lifted(ui::TEXT), None);
+    }
+    #[test]
+    fn liquid_glass_is_the_lock_screens_at_the_clearest_setting() {
+        assert_eq!(liquid_clarity(CLEAREST), 1.0);
+        assert_eq!(liquid_clarity(100.0), 0.0);
+        assert!((liquid_clarity(67.5) - 0.5).abs() < 1e-6);
+        assert_eq!(liquid_clarity(0.0), 1.0);
+    }
+    #[test]
+    fn glass_edges_are_lit_only_for_liquid_glass_over_a_wallpaper() {
+        let ctx = egui::Context::default();
+        assert!(!lit_edges(&ctx), "nothing published");
+        let liquid = AppearanceSettings { style: SurfaceStyle::Liquid, ..Default::default() };
+        publish(&ctx, liquid, None);
+        assert!(!lit_edges(&ctx), "no wallpaper");
+        assert!(glass_workspace(&ctx).is_none());
     }
     #[test]
     fn material_without_image_stays_opaque_and_does_not_schedule_motion() {

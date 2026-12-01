@@ -1794,7 +1794,7 @@ impl Settings {
 
         // The lock and login screens' glass: the desktop's accent, its own colour, or clear.
         use crate::config::LockGlass;
-        heading(ui, "LOCK SCREEN GLASS", "The colour of the glass on the lock screen and the login screen.");
+        heading(ui, "LOCK SCREEN GLASS", "The colour of the glass on the lock screen and the login screen, and of the desktop's Liquid Glass.");
         ui.add_space(8.0);
         let accent = [theme.main.r(), theme.main.g(), theme.main.b()];
         let draft = *self.lock_colour_draft.get_or_insert(match config.lock_glass { LockGlass::Custom(c) => c, _ => accent });

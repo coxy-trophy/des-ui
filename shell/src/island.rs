@@ -511,7 +511,10 @@ impl Island {
                 let fallback = Color32::from_rgba_unmultiplied(10, 14, 18, 247);
                 let painter = ui.painter();
                 painter.add(egui::Shape::Vec(crate::material::chrome(painter, rect, radius, finish, Some(fallback))));
-                painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, line), StrokeKind::Inside);
+                // Lit glass is outlined only to show a state, as on the lock screen.
+                if line != ui::LINE || !crate::material::lit_edges(ctx) {
+                    painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, line), StrokeKind::Inside);
+                }
                 let mut inner = ui.new_child(egui::UiBuilder::new().id_salt(identity).max_rect(rect));
                 inner.set_clip_rect(rect);
                 // Music that is not updating shows dimmed.
@@ -691,7 +694,9 @@ fn island_chip_background(ui: &egui::Ui, rect: Rect, fill: Color32, edge: Color3
             painter, rect, radius, crate::glass::plate::Finish::Strip, Some(fill),
         )));
     }
-    painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+    if hovered || edge != ui::LINE || !crate::material::lit_edges(ui.ctx()) {
+        painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+    }
 }
 
 fn draw_hands(ctx: &egui::Context, theme: &Theme, state: des_common::ipc::Hands, rect: Rect) -> bool {

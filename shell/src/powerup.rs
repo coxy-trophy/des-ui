@@ -250,9 +250,17 @@ pub fn swept_span(center: f32, from: f32, to: f32, progress: f32) -> Option<(f32
 }
 
 /// Rounded panel outlines use the existing startup progress without bridging gaps.
-pub fn frame_lines(painter: &Painter, origin: egui::Pos2, layout: des_common::frame::Layout, line: Stroke, stage: &Stage) {
+/// Panels with `lit` glass edges lose theirs as they arrive.
+pub fn frame_lines(painter: &Painter, origin: egui::Pos2, layout: des_common::frame::Layout, line: Stroke, stage: &Stage, lit: bool) {
     let progress=stage.progress(Part::Lines);
-    for rect in [Some(layout.center),layout.left,layout.right,layout.bottom,layout.keyboard].into_iter().flatten() {
+    let left=|part| if lit {1.0-stage.progress(part)} else {1.0};
+    let outlines=[
+        (Some(layout.center),left(Part::Terminal)),(layout.left,left(Part::Left)),(layout.right,left(Part::Right)),
+        (layout.bottom,left(Part::Bottom)),(layout.keyboard,1.0),
+    ];
+    for (rect,strength) in outlines {
+        let Some(rect)=rect.filter(|_| strength>0.0) else {continue};
+        let line=Stroke::new(line.width,line.color.gamma_multiply(strength));
         let rect=Rect::from_min_size(origin+egui::vec2(rect.x,rect.y),egui::vec2(rect.width,rect.height));
         if let Some((from,to))=swept_span(rect.center().x,rect.left(),rect.right(),progress) {
             let clip=Rect::from_min_max(egui::pos2(from,rect.top()),egui::pos2(to,rect.bottom())).intersect(painter.clip_rect());

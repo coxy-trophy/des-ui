@@ -430,6 +430,9 @@ void main() {
 const MATERIAL_GLSL: &str = r#"
 uniform vec4 dest, area;
 uniform float srgb;
+uniform sampler2D sharp, soft;
+uniform vec3 tone;
+uniform float depth, index, cauchy, thick, gap, absorb, density, coat, film, frost, tint, lift, edge, edgew, mirror, spec, shine, light;
 vec3 gamma(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
 }
@@ -482,16 +485,83 @@ vec3 glass_film(float cosI, float film, float coat) {
     vec3 phase = 4.0 * 3.14159265 * filmIndex * film * cosF / vec3(650.0, 550.0, 450.0);
     return coat * 0.5 * (1.0 - cos(phase));
 }
+vec3 back(vec2 at, float f) { return mix(sample_(sharp, at), sample_(soft, at), f); }
+// The light through and off a piece of glass with surface normal `n`, `slab` thick.
+// `px` is one unit of length as a share of the screen; `bend` is how far the green
+// ray is moved.
+vec3 lens_light(vec2 at, vec3 n, float slab, vec2 px, out vec2 bend) {
+    vec3 iors = glass_indices(index, cauchy);
+    float tr, tg, tb, pr, pg, pb;
+    vec3 sr = trace_glass(n, iors.r, slab, gap, absorb, tr, pr);
+    vec3 sg = trace_glass(n, iors.g, slab, gap, absorb, tg, pg);
+    vec3 sb = trace_glass(n, iors.b, slab, gap, absorb, tb, pb);
+    bend = sg.xy * px;
+    vec3 sigma = -log(clamp(tone, 0.02, 1.0)) * density;
+    vec3 body = exp(-sigma * vec3(pr, pg, pb));
+    float cosI = clamp(n.z, 0.0, 1.0);
+    vec3 film_ = glass_film(cosI, film, coat);
+    vec3 seen = vec3(back(at + sr.xy * px, frost).r * tr, back(at + bend, frost).g * tg, back(at + sb.xy * px, frost).b * tb);
+    seen *= body * (1.0 - 0.6 * film_);
+    vec3 bounce = reflect(vec3(0.0, 0.0, -1.0), n);
+    vec2 mirrored = clamp(vec2(at.x, 1.0 - at.y) + bounce.xy * 0.25, 0.0, 1.0);
+    vec3 room = sample_(soft, mirrored) * (1.0 + lift) + 0.08;
+    vec3 shine_ = vec3(sr.z, sg.z, sb.z) + film_ * (0.25 + 0.75 * (1.0 - cosI));
+    seen += room * shine_ * mirror;
+    seen = seen * (1.0 + lift) + lift * 0.04;
+    return mix(seen, vec3(1.0), tint);
+}
+
+// Keeps glass from washing out: smoke over bright wallpaper. It looks at the soft
+// wallpaper, so lines in the sharp one do not toggle the finish.
+vec3 lens_smoke(vec3 seen, vec2 at) {
+    float smoke = smoothstep(0.15, 0.42, luminance(linear_rgb(sample_(soft, at))));
+    float peak = max(seen.r, max(seen.g, seen.b));
+    seen /= 1.0 + 1.8 * max(peak - 0.78, 0.0);
+    return mix(seen, frosted_body(seen, vec3(0.05, 0.075, 0.105), 0.34, 0.105), smoke);
+}
+
+// The light's marks on glass, `distance` in from its edge, which faces `outward`.
+struct Marks { float highlight, band, rim, shade; };
+Marks lens_marks(vec3 n, vec2 outward, float distance) {
+    float ang = radians(light);
+    vec2 toward = vec2(cos(ang), sin(ang));
+    vec3 h = normalize(normalize(vec3(toward, 0.6)) + vec3(0.0, 0.0, 1.0));
+    float facing = dot(outward, toward);
+    Marks marks;
+    marks.highlight = pow(max(dot(n, h), 0.0), shine) * (shine + 2.0) / 6.28 * 0.05 * spec;
+    marks.band = 1.0 - smoothstep(0.0, edgew, distance);
+    marks.rim = marks.band * edge * (0.35 + 0.65 * max(facing, 0.0));
+    marks.shade = 1.0 - marks.band * edge * 0.45 * max(-facing, 0.0);
+    return marks;
+}
+
+// A point on a piece of glass: the whole look, for the lock screen, the login screen
+// and the desktop alike. They differ only in how they find its shape: the surface
+// normal `n`, the `height` of the glass (0 to 1), and the `distance` in from the
+// edge, which faces `outward`. `px` is one unit of length as a share of the screen.
+// `control` is 1 for glass with text on it, and 0 for clear glass.
+vec3 glass_surface(vec2 at, vec2 px, vec3 n, float height, vec2 outward, float distance, float control) {
+    vec2 bend;
+    vec3 seen = lens_smoke(lens_light(at, n, thick * height, px, bend), at);
+    Marks marks = lens_marks(n, outward, distance);
+
+    // Keep the lens at the perimeter of a control. Its centre is a denser
+    // frost, even when the selected tint is clear and the wallpaper is white.
+    vec3 soft_lens = sample_(soft, at + bend * 0.55);
+    vec3 control_tint = vec3(0.055, 0.075, 0.100) + tone * 0.055;
+    vec3 control_body = frosted_body(soft_lens, control_tint, 0.43, 0.074);
+    seen = mix(seen, control_body, control);
+    seen += vec3(marks.highlight + marks.rim * mix(0.55, 0.25, control)) * mix(1.0, 0.42 + 0.58 * marks.band, control);
+    return clamp(seen * marks.shade, 0.0, 1.0);
+}
 "#;
 
 const FRAGMENT: &str = r#"
 in vec2 uv;
 out vec4 color;
-uniform sampler2D sharp, soft, surface, cover;
+uniform sampler2D surface, cover;
 uniform vec2 res;
-uniform vec3 tone;
-uniform float depth, index, cauchy, thick, gap, absorb, density, coat, film, frost, tint, lift, edge, edgew, mirror, spec, shine, light, shadow, scrim;
-vec3 back(vec2 at, float f) { return mix(sample_(sharp, at), sample_(soft, at), f); }
+uniform float shadow, scrim;
 void main() {
     vec2 px = 1.0 / res;
     // The texture rows run top down; screen uv here runs bottom up.
@@ -507,53 +577,9 @@ void main() {
     vec4 f = texture(surface, at);
     // Screen y runs down in the fields; the normal's y follows.
     vec3 n = normalize(vec3(-f.xy * depth, 1.0));
-    float slab = thick * f.z;
-    vec3 iors = glass_indices(index, cauchy);
-    float tr, tg, tb, pr, pg, pb;
-    vec3 sr = trace_glass(n, iors.r, slab, gap, absorb, tr, pr);
-    vec3 sg = trace_glass(n, iors.g, slab, gap, absorb, tg, pg);
-    vec3 sb = trace_glass(n, iors.b, slab, gap, absorb, tb, pb);
-    vec3 sigma = -log(clamp(tone, 0.02, 1.0)) * density;
-    vec3 body = exp(-sigma * vec3(pr, pg, pb));
-    float cosI = clamp(n.z, 0.0, 1.0);
-    vec3 film_ = glass_film(cosI, film, coat);
-    vec3 seen = vec3(back(at + sr.xy * px, frost).r * tr, back(at + sg.xy * px, frost).g * tg, back(at + sb.xy * px, frost).b * tb);
-    seen *= body * (1.0 - 0.6 * film_);
-    vec3 bounce = reflect(vec3(0.0, 0.0, -1.0), n);
-    vec2 mirrored = clamp(vec2(at.x, 1.0 - at.y) + bounce.xy * 0.25, 0.0, 1.0);
-    vec3 room = sample_(soft, mirrored) * (1.0 + lift) + 0.08;
-    vec3 shine_ = vec3(sr.z, sg.z, sb.z) + film_ * (0.25 + 0.75 * (1.0 - cosI));
-    seen += room * shine_ * mirror;
-    seen = seen * (1.0 + lift) + lift * 0.04;
-    seen = mix(seen, vec3(1.0), tint);
-    float ang = radians(light);
-    vec2 toward = vec2(cos(ang), sin(ang));
-    vec3 l = normalize(vec3(toward, 0.6));
-    vec3 h = normalize(l + vec3(0.0, 0.0, 1.0));
-    float highlight = pow(max(dot(n, h), 0.0), shine) * (shine + 2.0) / 6.28 * 0.05 * spec;
     vec2 outward = length(f.xy) > 1e-4 ? -normalize(f.xy) : vec2(0.0);
-    float facing = dot(outward, toward);
-    float band = 1.0 - smoothstep(0.0, edgew, f.w);
-    // The local wallpaper luminance controls how much smoke is needed. Sample
-    // the soft image here so lines in the wallpaper don't toggle the finish.
-    vec3 local_paper = sample_(soft, at);
-    float smoke = smoothstep(0.15, 0.42, luminance(linear_rgb(local_paper)));
-    float peak = max(seen.r, max(seen.g, seen.b));
-    seen /= 1.0 + 1.8 * max(peak - 0.78, 0.0);
-    vec3 smoked = frosted_body(seen, vec3(0.05, 0.075, 0.105), 0.34, 0.105);
-    seen = mix(seen, smoked, smoke);
-
-    // Keep the lens at the perimeter of a control. Its centre is a denser
-    // frost, even when the selected tint is clear and the wallpaper is white.
-    float control = clamp(c.b / m, 0.0, 1.0);
-    vec3 soft_lens = sample_(soft, at + sg.xy * px * 0.55);
-    vec3 control_tint = vec3(0.055, 0.075, 0.100) + tone * 0.055;
-    vec3 control_body = frosted_body(soft_lens, control_tint, 0.43, 0.074);
-    seen = mix(seen, control_body, control);
-    float rim = band * edge * (0.35 + 0.65 * max(facing, 0.0));
-    seen += vec3(highlight + rim * mix(0.55, 0.25, control)) * mix(1.0, 0.42 + 0.58 * band, control);
-    seen *= 1.0 - band * edge * 0.45 * max(-facing, 0.0);
-    color = vec4(mix(base, clamp(seen, 0.0, 1.0), m), 1.0);
+    vec3 seen = glass_surface(at, px, n, f.z, outward, f.w, clamp(c.b / m, 0.0, 1.0));
+    color = vec4(mix(base, seen, m), 1.0);
 }
 "#;
 
@@ -609,18 +635,29 @@ unsafe fn draw(shared: &mut Shared, painter: &egui_glow::Painter, viewport: [i32
         gl.uniform_2_f32(gl.get_uniform_location(program, "res").as_ref(), size[0] as f32, size[1] as f32);
         gl.uniform_4_f32(gl.get_uniform_location(program, "dest").as_ref(), dest[0], dest[1], dest[2], dest[3]);
         gl.uniform_4_f32(gl.get_uniform_location(program, "area").as_ref(), area[0], area[1], area[2], area[3]);
-        gl.uniform_3_f32(gl.get_uniform_location(program, "tone").as_ref(), tone[0], tone[1], tone[2]);
+        set_look(gl, program, tone, look, scale);
         set("srgb", if shared.gpu.srgb { 1.0 } else { 0.0 });
-        set("depth", look.depth); set("index", look.index); set("cauchy", look.dispersion);
-        set("thick", look.thickness * scale); set("gap", look.gap * scale); set("absorb", look.absorption);
-        set("density", look.colour_depth); set("coat", look.iridescence); set("film", look.film_nm);
-        set("frost", look.frost); set("tint", look.tint); set("lift", look.luminosity);
-        set("edge", look.edge); set("edgew", look.edge_width * scale); set("mirror", look.reflection);
-        set("spec", look.highlight); set("shine", look.highlight_size); set("light", look.light_degrees);
         set("shadow", look.shadow); set("scrim", look.scrim);
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         gl.bind_vertex_array(None);
         gl.active_texture(glow::TEXTURE0);
+    }
+}
+
+/// Sets what `MATERIAL_GLSL` lights glass by, with lengths multiplied by `scale`.
+unsafe fn set_look(gl: &glow::Context, program: glow::Program, tone: [f32; 3], look: Look, scale: f32) {
+    unsafe {
+        gl.uniform_3_f32(gl.get_uniform_location(program, "tone").as_ref(), tone[0], tone[1], tone[2]);
+        for (name, value) in [
+            ("depth", look.depth), ("index", look.index), ("cauchy", look.dispersion),
+            ("thick", look.thickness * scale), ("gap", look.gap * scale), ("absorb", look.absorption),
+            ("density", look.colour_depth), ("coat", look.iridescence), ("film", look.film_nm),
+            ("frost", look.frost), ("tint", look.tint), ("lift", look.luminosity),
+            ("edge", look.edge), ("edgew", look.edge_width * scale), ("mirror", look.reflection),
+            ("spec", look.highlight), ("shine", look.highlight_size), ("light", look.light_degrees),
+        ] {
+            gl.uniform_1_f32(gl.get_uniform_location(program, name).as_ref(), value);
+        }
     }
 }
 

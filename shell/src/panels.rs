@@ -63,17 +63,19 @@ pub fn truncate(s: &str, max: usize) -> String {
 /// Lays two equal tiles side by side.
 /// A rounded card around a group of readings, as wide as the column.
 pub(crate) fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let (fill, edge) = crate::material::card(ui.ctx());
     let inner = eframe::egui::Frame::new()
-        .fill(ui::PANEL)
-        .stroke(Stroke::new(1.0_f32, ui::LINE))
+        .fill(fill)
+        .stroke(edge)
         .corner_radius(ui::SURFACE_RADIUS)
         .inner_margin(eframe::egui::Margin::same(CARD_PAD as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 7.0;
             add(ui)
-        })
-        .inner;
+        });
+    crate::material::note_card(ui.ctx(), inner.response.rect);
+    let inner = inner.inner;
     ui.add_space(CARD_GAP);
     inner
 }
@@ -1006,7 +1008,9 @@ fn island(ui: &mut Ui, area: Rect, layout: Layout, padding: f32, add: impl FnOnc
     let radius = rect.height() / 2.0;
     let mut shapes = vec![eframe::egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: eframe::egui::Color32::from_black_alpha(110) }.as_shape(rect, radius).into()];
     shapes.extend(crate::material::chrome(ui.painter(), rect, radius, crate::glass::plate::Finish::Strip, None));
-    shapes.push(eframe::egui::Shape::rect_stroke(rect, radius, Stroke::new(1.0_f32, ui::LINE), StrokeKind::Inside));
+    if !crate::material::lit_edges(ui.ctx()) {
+        shapes.push(eframe::egui::Shape::rect_stroke(rect, radius, Stroke::new(1.0_f32, ui::LINE), StrokeKind::Inside));
+    }
     ui.painter().set(background, eframe::egui::Shape::Vec(shapes));
     rect
 }
