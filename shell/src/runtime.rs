@@ -1013,6 +1013,8 @@ impl eframe::App for App {
         }
         // Last, so that it is above everything else.
         self.polkit.show(ctx, &theme, false);
+        // Once everything is painted: what stands on glass is made to read on it.
+        material::lift_inks(ctx);
 
         ctx.request_repaint_after(Duration::from_millis(500));
         self.checkpoint_live_terminals();

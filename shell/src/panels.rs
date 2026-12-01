@@ -63,17 +63,19 @@ pub fn truncate(s: &str, max: usize) -> String {
 /// Lays two equal tiles side by side.
 /// A rounded card around a group of readings, as wide as the column.
 pub(crate) fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let (fill, edge) = crate::material::card(ui.ctx());
     let inner = eframe::egui::Frame::new()
-        .fill(ui::PANEL)
-        .stroke(Stroke::new(1.0_f32, ui::LINE))
+        .fill(fill)
+        .stroke(edge)
         .corner_radius(ui::SURFACE_RADIUS)
         .inner_margin(eframe::egui::Margin::same(CARD_PAD as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 7.0;
             add(ui)
-        })
-        .inner;
+        });
+    crate::material::note_card(ui.ctx(), inner.response.rect);
+    let inner = inner.inner;
     ui.add_space(CARD_GAP);
     inner
 }
