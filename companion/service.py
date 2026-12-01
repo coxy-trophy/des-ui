@@ -473,7 +473,7 @@ class Service:
         self.clock = clock
         self.environment_key = environment_key if environment_key is not None else os.environ.get('OPENAI_API_KEY','')
         self.key = self.environment_key
-        self.config = {'enabled':False, 'social':False, 'desktop_enabled':False, 'visual_enabled':False, 'wake_enabled':False, 'model':DEFAULT_MODEL,
+        self.config = {'enabled':False, 'social':False, 'desktop_enabled':False, 'visual_enabled':False, 'wake_enabled':False, 'voice_provider':'api', 'codex_voice':'', 'model':DEFAULT_MODEL,
                        'daily_requests':100}
         saved = store.settings()
         if 'auto_memory' not in saved:
@@ -481,6 +481,8 @@ class Service:
             store.save_settings({'auto_memory':saved['auto_memory']})
         self.config['auto_memory'] = saved['auto_memory'] is True
         self.config.update({k:v for k,v in saved.items() if k in self.config and k != 'auto_memory'})
+        self.codex_voices = []
+        self.voice_list_status = 'new'
         self.memory_jobs = deque(maxlen=8)
         self.memory_working = False
         self.memory_status = ''
@@ -539,7 +541,7 @@ class Service:
 
     def snapshot(self):
         self.emit({'type':'state', **self.config, 'configured':bool(self.key), 'busy':self.busy,
-                   'voice_active':self.voice_active,
+                   'voice_active':self.voice_active, 'codex_voices':self.codex_voices, 'voice_list_status':self.voice_list_status,
                    'wake_state':self.wake_state,
                    'credential_status':self.credential_status, 'credential_loading':self.credential_loading,
                    'remember_key':self.remember_key, 'auto_memory_status':self.memory_status,
@@ -597,10 +599,23 @@ class Service:
         guidance.extend(recall.context_lines(sources, 15500 - sum(len(line) + 1 for line in guidance)))
         return '\n'.join(guidance)
 
-    def available(self):
+    def load_voice_names(self):
+        if self.voice_list_status == 'loading':
+            return
+        self.voice_list_status = 'loading'
+        def work():
+            from codex_voice import list_voices
+            try:
+                names = list_voices()
+            except Exception:
+                names = []
+            self.results.put(('codex_voices', names))
+        threading.Thread(target=work, daemon=True, name='des-voice-names').start()
+
+    def available(self, *, codex_voice=False):
         if not self.config['enabled']:
             raise PublicError('Enable the companion before starting a conversation.')
-        if not self.key:
+        if not self.key and not codex_voice:
             raise PublicError('Secure key storage is still loading. Try again shortly.' if self.credential_loading else 'Add an OpenAI API key in companion settings, or set OPENAI_API_KEY before starting the shell.')
         if self.busy or self.worker_running or self.voice_active:
             raise PublicError('Finish or stop the current conversation first.')
@@ -681,11 +696,19 @@ class Service:
                 self.voice.stop('overflow')
 
     def start_voice(self, client_id=None, wake_audio=None):
-        self.available()
+        provider = self.config['voice_provider']
+        if provider not in ('api','codex'):
+            raise PublicError('Choose a supported voice provider in Companion Settings.')
+        codex = provider == 'codex'
+        self.available(codex_voice=codex)
         self.stop_wake()
         if self.voice_factory is None:
             from voice import LiveVoice
-            factory = LiveVoice
+            if codex:
+                from codex_voice import CodexVoice
+                factory = CodexVoice
+            else:
+                factory = LiveVoice
             transport_options = {'transcript_audio':True}
         else:
             factory = self.voice_factory
@@ -696,7 +719,7 @@ class Service:
                              lambda role,text,heard=False:self.enqueue_voice(generation,'transcript',(role,text,heard)),
                              **transport_options)
         self.voice_active = True
-        self.voice_client_id = client_id if self.config['desktop_enabled'] and type(client_id) is int else None
+        self.voice_client_id = client_id if not codex and self.config['desktop_enabled'] and type(client_id) is int else None
         self.voice_transcripts = deque(maxlen=200)
         self.voice_message = None
         self.voice_turn_heard = False
@@ -717,9 +740,14 @@ class Service:
                 instructions += ('\nVoice started because your name was heard. Listen to the full opening request. '
                                  'Treat a passing mention of your name as conversation. '
                                  'Perform actions only when the speaker actually asks you to.')
-            self.voice.start(self.store.context(),instructions,self.key,self.config['model'],**options)
+            if codex:
+                self.voice.start(self.store.context(), instructions, speaking_voice=self.config['codex_voice'], **options)
+            else:
+                self.voice.start(self.store.context(),instructions,self.key,self.config['model'],**options)
         except Exception:
             self.finish_voice()
+            if codex:
+                raise PublicError('Codex voice could not start. Check Companion Settings.') from None
             raise PublicError('Voice could not start. Check PipeWire and python3-websocket installation.') from None
         self.snapshot()
 
@@ -769,7 +797,7 @@ class Service:
 
     def reconcile_wake(self):
         enabled = self.config['enabled'] and self.config['wake_enabled']
-        if not enabled or not self.wake_allowed or not self.key or self.voice_active or self.busy or self.worker_running:
+        if not enabled or not self.wake_allowed or (not self.key and self.config['voice_provider'] != 'codex') or self.voice_active or self.busy or self.worker_running:
             self.stop_wake()
             self.set_wake_state('paused' if enabled else 'off')
             return
@@ -879,6 +907,15 @@ class Service:
                         if not isinstance(command[name],bool):
                             raise PublicError('Expected an on/off setting.')
                         values[name] = command[name]
+                if 'voice_provider' in command:
+                    if command['voice_provider'] not in ('api', 'codex'):
+                        raise PublicError('Choose API or Codex voice.')
+                    values['voice_provider'] = command['voice_provider']
+                if 'codex_voice' in command:
+                    name = command['codex_voice']
+                    if not isinstance(name, str) or (name and name not in self.codex_voices):
+                        raise PublicError('Choose an available Codex speaking voice.')
+                    values['codex_voice'] = name
                 if 'model' in command:
                     model = command['model']
                     if not isinstance(model,str) or not re.fullmatch(r'[a-zA-Z0-9._-]{1,80}',model):
@@ -916,6 +953,8 @@ class Service:
                     self.remember_key = command['persist_key']
                     self.store.save_settings({'remember_key':self.remember_key})
                     self.credentials(('save' if self.key else 'load') if self.remember_key else 'remove', self.key)
+            elif kind == 'list_codex_voices':
+                self.load_voice_names()
             elif kind == 'remove_saved_key':
                 self.store.memory_revision += 1
                 self.memory_jobs.clear()
@@ -973,6 +1012,8 @@ class Service:
                     self.social_pending = True
                 return
             elif kind == 'voice_share_screen':
+                if self.config['voice_provider'] == 'codex':
+                    raise PublicError('Screen sharing is unavailable in Codex voice.')
                 image = validate_image(command.get('image'))
                 if not self.voice_active or self.voice is None:
                     raise PublicError('Start voice before sharing a screen.')
@@ -1315,6 +1356,37 @@ class Service:
             return 'Automatic memory is on.' if enabled else 'Automatic memory is off. Existing notes are still available.'
         return recall.change_note(self.store, request, utterance)
 
+    def start_codex_journal(self, generation, call):
+        if not self.voice_journal_allowed or not self.voice_turn_heard:
+            self.reply_journal('Ask Des again in a fresh voice request.', call['call_id'], None)
+            return
+        words, call_id = call['utterance'], call['call_id']
+        matches = self.store.recall(words)
+        request = self.voice_user_request
+        def work():
+            from codex_journal import journal_action
+            try:
+                result = journal_action(words, matches)
+            except Exception:
+                result = None
+            self.results.put(('codex_journal_result', (generation, request, call_id, words, result)))
+        threading.Thread(target=work, daemon=True, name='des-voice-journal').start()
+
+    def finish_codex_journal(self, generation, request, call_id, words, result):
+        if generation != self.voice_generation or not self.voice_active or not self.voice_journal_allowed:
+            return
+        if (self.voice.journal_current(call_id, words) and request == self.voice_user_request
+                and self.voice_turn_heard and isinstance(result, dict)):
+            name = result.get('name')
+            if name in (recall.TOOL['name'], recall.NOTES['name']):
+                try:
+                    args = TOOL_PARSERS[name]({'arguments':json.dumps(result['arguments'])})
+                    self.answer_journal(name, args, words, call_id)
+                    return
+                except (KeyError, TypeError, ValueError, sqlite3.Error):
+                    pass
+        self.reply_journal('The requested action was unavailable. No journal change was made.', call_id, None)
+
     def answer_journal(self, name, request, utterance, call_id, turn=None):
         mode = name == recall.NOTES['name'] and request['action'] in ('automatic_on','automatic_off')
         if mode and turn is None and not self.voice_turn_heard:
@@ -1335,9 +1407,14 @@ class Service:
             version = self.mode_version
             generation = self.generation if turn else self.voice_generation
             key, model = self.key, self.config['model']
+            codex = turn is None and self.config['voice_provider'] == 'codex'
             def check():
                 try:
-                    choice = self.provider.memory_mode(key, model, utterance)
+                    if codex:
+                        from codex_journal import memory_mode
+                        choice = memory_mode(utterance)
+                    else:
+                        choice = self.provider.memory_mode(key, model, utterance)
                 except Exception:
                     choice = 'unclear'
                 self.results.put(('memory_mode', (generation, version, turn, fresh, name, request, utterance, call_id, choice)))
@@ -1353,7 +1430,9 @@ class Service:
         if turn:
             self.busy = False
         current_words = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None) if not turn else None
-        if self.mode_version != version or (not turn and (self.voice_user_request != fresh
+        stale_codex = (not turn and self.config['voice_provider'] == 'codex'
+                       and not self.voice.journal_current(call_id, utterance))
+        if stale_codex or self.mode_version != version or (not turn and (self.voice_user_request != fresh
                 or not self.voice_turn_heard or current_words != utterance)):
             self.reply_journal('That memory setting request is no longer current.', call_id, turn)
         else:
@@ -1381,19 +1460,20 @@ class Service:
             self.snapshot()
 
     def queue_memory(self, text, origin):
-        if (self.config['enabled'] and self.config['auto_memory'] and self.key
+        codex = origin == 'voice' and self.config['voice_provider'] == 'codex'
+        if (self.config['enabled'] and self.config['auto_memory'] and (codex or self.key)
                 and recall.eligible_turn(text)):
             if len(self.memory_jobs) == self.memory_jobs.maxlen:
                 self.memory_status = 'Automatic memory was busy and skipped a turn.'
                 return
-            self.memory_jobs.append((self.store.memory_revision, origin, text))
+            self.memory_jobs.append((self.store.memory_revision, origin, text, codex))
             self.start_memory_job()
 
     def start_memory_job(self):
         if self.memory_working or self.closed or not self.config['auto_memory']:
             return
         while self.memory_jobs:
-            revision, origin, text = self.memory_jobs.popleft()
+            revision, origin, text, codex = self.memory_jobs.popleft()
             if revision != self.store.memory_revision:
                 continue
             if origin == 'chat' and self.store.request_count() >= self.config['daily_requests']:
@@ -1408,7 +1488,11 @@ class Service:
         key, model = self.key, self.config['model']
         def work():
             try:
-                quotes = self.provider.memory_candidates(key, model, text)
+                if codex:
+                    from codex_journal import memory_candidates
+                    quotes = memory_candidates(text)
+                else:
+                    quotes = self.provider.memory_candidates(key, model, text)
             except Exception:
                 quotes = None
             self.results.put(('automatic_memory', (revision, origin, text, quotes)))
@@ -1504,7 +1588,13 @@ class Service:
                 kind,value = self.results.get_nowait()
             except queue.Empty:
                 break
-            if kind == 'automatic_memory':
+            if kind == 'codex_voices':
+                self.codex_voices = value
+                self.voice_list_status = 'ready' if value else 'unavailable'
+                self.snapshot()
+            elif kind == 'codex_journal_result':
+                self.finish_codex_journal(*value)
+            elif kind == 'automatic_memory':
                 self.finish_memory_job(*value)
             elif kind == 'memory_mode':
                 self.finish_memory_mode(*value)
@@ -1604,6 +1694,9 @@ class Service:
                 if generation != self.voice_generation or not self.voice_active:
                     continue
                 name = call.get('name')
+                if name == 'des_voice_journal' and self.config['voice_provider'] == 'codex':
+                    self.start_codex_journal(generation, call)
+                    continue
                 if name in (recall.TOOL['name'], recall.NOTES['name']) and self.voice_journal_allowed:
                     utterance = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None)
                     try:
@@ -1730,17 +1823,20 @@ def run():
     commands = queue.Queue(maxsize=32)
     def reader():
         try:
-            while True:
-                line = sys.stdin.buffer.readline(MAX_LINE+1)
-                if not line:
-                    break
-                if len(line)>MAX_LINE:
-                    commands.put({'type':'invalid'})
-                    break
-                try:
-                    commands.put(json.loads(line))
-                except (ValueError,UnicodeDecodeError):
-                    commands.put({'type':'invalid'})
+            # A shutdown command may leave the shell's pipe open. Keep the
+            # daemon reader off the interpreter's own buffered stdin at exit.
+            with os.fdopen(os.dup(sys.stdin.fileno()), 'rb') as control:
+                while True:
+                    line = control.readline(MAX_LINE+1)
+                    if not line:
+                        break
+                    if len(line)>MAX_LINE:
+                        commands.put({'type':'invalid'})
+                        break
+                    try:
+                        commands.put(json.loads(line))
+                    except (ValueError,UnicodeDecodeError):
+                        commands.put({'type':'invalid'})
         finally:
             commands.put({'type':'shutdown'})
     threading.Thread(target=reader,daemon=True,name='companion-input').start()

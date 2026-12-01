@@ -327,15 +327,7 @@ class LiveVoice:
                 type='output_text' if role == 'assistant' else 'input_text', text=text)]))
             budget -= len(text)
         instructions = str(instructions)[:16000]
-        rate = 24000
-        if wake_audio is not None:
-            if __package__:
-                from .wake import RATE, MAX_SECONDS
-            else:
-                from wake import RATE, MAX_SECONDS
-            if not isinstance(wake_audio, bytes) or not 0 < len(wake_audio) <= RATE * MAX_SECONDS * 2 or len(wake_audio) % 2:
-                raise ValueError('invalid wake audio')
-            rate = RATE
+        rate = self._rate(wake_audio)
         config = dict(model='gpt-live-1', instructions=instructions, store=False,
                       input=list(reversed(history)),
                       audio=dict(format=dict(type='audio/pcm', rate=rate), output=dict(voice='marin')),
@@ -346,6 +338,22 @@ class LiveVoice:
         if tools:
             config['delegation']['responses'].update(
                 tools=tools, tool_choice='auto', parallel_tool_calls=False)
+        self._launch(config, api_key, desktop, tools, wake_audio, rate)
+
+    @staticmethod
+    def _rate(wake_audio):
+        rate = 24000
+        if wake_audio is not None:
+            if __package__:
+                from .wake import RATE, MAX_SECONDS
+            else:
+                from wake import RATE, MAX_SECONDS
+            if not isinstance(wake_audio, bytes) or not 0 < len(wake_audio) <= RATE * MAX_SECONDS * 2 or len(wake_audio) % 2:
+                raise ValueError('invalid wake audio')
+            rate = RATE
+        return rate
+
+    def _launch(self, config, credential, desktop, tools, wake_audio, rate):
         now = self.clock()
         session = _Session(now, config,
                            last_activity=now, playback_until=now, desktop=desktop,
@@ -360,7 +368,7 @@ class LiveVoice:
         self._event(session)
         # Watchdog starts before connection; independent of stalled recv/send/audio.
         _thread(self._watchdog, session)
-        _thread(self._network, session, api_key)
+        _thread(self._network, session, credential)
         if wake_audio is None:
             _thread(self._start_audio, session)
 
@@ -634,16 +642,19 @@ class LiveVoice:
                 if any(abs(sample) > 600 for sample in samples):
                     session.last_activity = self.clock()
                     session.speech_at = session.last_activity
-                if not session.ready:
-                    # Only explicit Talk can capture here. Keep the opening of the
-                    # request locally until Live accepts the session.
-                    remaining = session.rate * 2 * self.STARTUP_TIMEOUT - len(session.startup_pcm)
-                    session.startup_pcm.extend(chunk[:remaining])
-                    return
-                session.outgoing.put_nowait(self._audio_append(chunk))
+                self._buffer_capture(session, chunk)
         except Exception:
             self._stop(session, 'audio_overflow',
                        'The voice connection could not keep up with your microphone. Try Talk again.')
+
+    def _buffer_capture(self, session, chunk):
+        if not session.ready:
+            # Only explicit Talk can capture here. Keep the opening of the
+            # request locally until Live accepts the session.
+            remaining = session.rate * 2 * self.STARTUP_TIMEOUT - len(session.startup_pcm)
+            session.startup_pcm.extend(chunk[:remaining])
+            return
+        session.outgoing.put_nowait(self._audio_append(chunk))
 
     @staticmethod
     def _audio_append(pcm):
