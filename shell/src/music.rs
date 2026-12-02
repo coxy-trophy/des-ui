@@ -692,8 +692,10 @@ impl PlaylistEditor {
     }
 }
 
+use crate::desktop::WorkspaceDisplay;
+
 pub struct Music {
-    pub open: bool,
+    pub(super) display: Option<WorkspaceDisplay>,
     shared: Arc<Mutex<Shared>>,
     commands: Sender<String>,
     source: Source,
@@ -754,7 +756,7 @@ impl Music {
         let covers = Covers::new(&ctx);
         std::thread::spawn(move || connection(for_thread, receiver, ctx));
         Music {
-            open: false,
+            display: None,
             shared,
             commands,
             source: Source::Home,
@@ -803,8 +805,26 @@ impl Music {
         self.source = Source::Lyrics;
     }
 
+    pub fn on_primary(&self) -> bool {
+        self.display == Some(WorkspaceDisplay::Primary)
+    }
+
+    pub fn dismiss_on(&mut self, display: &WorkspaceDisplay) {
+        if self.display.as_ref() == Some(display) { self.display = None; }
+    }
+
+    pub fn dismiss_primary(&mut self) {
+        self.dismiss_on(&WorkspaceDisplay::Primary);
+    }
+
+    pub fn reconcile_displays(&mut self, connectors: &[String]) {
+        if let Some(WorkspaceDisplay::External(name)) = &self.display {
+            if !connectors.iter().skip(1).any(|connector| connector == name) { self.display = None; }
+        }
+    }
+
     pub fn toggle(&mut self) {
-        self.open = !self.open;
+        self.display = (!self.on_primary()).then_some(WorkspaceDisplay::Primary);
     }
 
     /// Shows another list. Going into something from a list leaves a way back to it.
@@ -886,7 +906,7 @@ impl Music {
             } else if self.source == Source::Lyrics {
                 self.leave_lyrics();
             } else {
-                self.open = false;
+                self.display = None;
                 return;
             }
         }
@@ -901,7 +921,7 @@ impl Music {
                 ui::tracked(ui, "MUSIC", ui::display_bold(22.0), ui::TEXT, 3.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui::button(ui, theme, "DONE", Some("ESC"), false).clicked() {
-                        self.open = false;
+                        self.display = None;
                     }
                 });
             });
@@ -1664,7 +1684,7 @@ mod tests {
         let (wanted, _) = channel();
         let (_, ready) = channel();
         Music {
-            open: true,
+            display: Some(WorkspaceDisplay::Primary),
             shared: Arc::new(Mutex::new(Shared {
                 link: Link::Connected, now, lists: HashMap::from([("playlists:".into(), (Vec::new(), None))]),
                 more: Default::default(), next: HashMap::new(), snapshots: HashMap::new(), edits: HashMap::new(), saved: HashMap::new(), details: HashMap::new(), lyrics: None, problem: None, sign_in: None, refresh: false, cancel: false,
@@ -1677,6 +1697,29 @@ mod tests {
     }
 
     #[test]
+    fn external_music_survives_primary_actions_and_follows_its_connector() {
+        let mut music = fixture(Now::parse(&json!({})));
+        let hdmi = WorkspaceDisplay::External("HDMI-1".into());
+        music.display = Some(hdmi.clone());
+        music.dismiss_primary();
+        music.dismiss_on(&WorkspaceDisplay::External("DP-2".into()));
+        music.reconcile_displays(&["eDP".into(), "DP-2".into(), "HDMI-1".into()]);
+        assert_eq!(music.display.as_ref(), Some(&hdmi));
+        music.dismiss_on(&hdmi);
+        assert!(music.display.is_none());
+
+        music.display = Some(hdmi.clone());
+        music.reconcile_displays(&["eDP".into(), "DP-2".into()]);
+        assert!(music.display.is_none());
+        music.display = Some(hdmi.clone());
+        music.reconcile_displays(&["HDMI-1".into(), "DP-2".into()]);
+        assert!(music.display.is_none());
+        music.display = Some(hdmi);
+        music.toggle();
+        assert!(music.on_primary());
+    }
+
+    #[test]
     fn escape_closes_an_open_popup_before_closing_music() {
         let ctx = egui::Context::default(); ui::install_fonts(&ctx, None, None);
         let theme = Theme::load("signal"); let mut music = fixture(Now::parse(&json!({})));
@@ -1686,11 +1729,11 @@ mod tests {
         let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), events: vec![key()], ..Default::default() }, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| music.show(ui, screen, &theme));
         });
-        assert!(music.open); assert!(!ctx.memory(|memory| memory.any_popup_open()));
+        assert!(music.on_primary()); assert!(!ctx.memory(|memory| memory.any_popup_open()));
         let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), events: vec![key()], ..Default::default() }, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| music.show(ui, screen, &theme));
         });
-        assert!(!music.open);
+        assert!(!music.on_primary());
     }
 
     #[test]

@@ -17,7 +17,8 @@
 //!   `dock-screen <display>` for the one on another display;
 //! - `launcher` when the user asks for the application launcher;
 //! - `settings` when the user asks for the settings;
-//! - `music` when the user asks for the music player;
+//! - `music` or `primary-terminal` to show that workspace page on the primary,
+//!   and `music-screen <display>` or `terminal-screen <display>` for an extended display;
 //! - `notifications` when the user asks for the list of notifications;
 //! - `quick` when the user asks for the quick settings, over whatever is in view;
 //! - `power` when the user asks for the power menu;
@@ -1083,6 +1084,21 @@ impl CompanionAction {
     }
 }
 
+/// A shell workspace page requested on the active display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspacePage { Terminal, Music }
+
+impl WorkspacePage {
+    pub fn event(self, screen: usize) -> String {
+        match (self, screen) {
+            (Self::Terminal, 0) => Event::PRIMARY_TERMINAL.into(),
+            (Self::Music, 0) => Event::MUSIC.into(),
+            (Self::Terminal, _) => format!("terminal-screen {screen}\n"),
+            (Self::Music, _) => format!("music-screen {screen}\n"),
+        }
+    }
+}
+
 /// A message from the compositor to the shell.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -1096,7 +1112,7 @@ pub enum Event {
     DockDismissed(usize),
     /// The launcher shortcut was pressed.
     Launcher,
-    PrimaryTerminal,
+    Workspace(WorkspacePage, usize),
     /// The settings shortcut was pressed.
     Settings,
     /// Open the full keyboard shortcut reference.
@@ -1114,8 +1130,6 @@ pub enum Event {
     CompanionPointer { x: i32, y: i32, screen: usize },
     CompanionBrowserResult { ticket: u64, accepted: bool },
     CompanionShortcutResult { ticket: u64, accepted: bool },
-    /// The music shortcut was pressed.
-    Music,
     /// The notifications shortcut was pressed.
     Notifications,
     /// The quick settings shortcut was pressed.
@@ -1269,13 +1283,18 @@ impl Event {
             return Some(Event::CompanionPointer { x, y, screen });
         }
         if let Some(screen)=line.trim_end().strip_prefix("dock-dismissed ") { return screen.parse::<usize>().ok().filter(|s|*s<32).map(Event::DockDismissed); }
+        for (prefix, page) in [("music-screen ", WorkspacePage::Music), ("terminal-screen ", WorkspacePage::Terminal)] {
+            if let Some(screen) = line.trim_end().strip_prefix(prefix) {
+                return screen.parse::<usize>().ok().filter(|s| (1..32).contains(s)).map(|s| Event::Workspace(page, s));
+            }
+        }
         if let Some(screen)=line.trim_end().strip_prefix("dock-screen ") { return screen.parse::<usize>().ok().filter(|s|*s<32).map(Event::DockOn); }
 
         match line.trim_end_matches('\n') {
             "window-shelf" => return Some(Event::WindowShelf),
             "dock" => return Some(Event::Dock),
             "launcher" => return Some(Event::Launcher),
-            "primary-terminal" => return Some(Event::PrimaryTerminal),
+            "primary-terminal" => return Some(Event::Workspace(WorkspacePage::Terminal, 0)),
             "settings" => return Some(Event::Settings),
             "shortcuts" => return Some(Event::Shortcuts),
             "companion" => return Some(Event::Companion),
@@ -1287,7 +1306,7 @@ impl Event {
             "companion-mute" => return Some(Event::CompanionControl(CompanionAction::Mute)),
             "companion-stop" => return Some(Event::CompanionControl(CompanionAction::Stop)),
             "companion-quiet" => return Some(Event::CompanionControl(CompanionAction::Quiet)),
-            "music" => return Some(Event::Music),
+            "music" => return Some(Event::Workspace(WorkspacePage::Music, 0)),
             "notifications" => return Some(Event::Notifications),
             "quick" => return Some(Event::Quick),
             "display-switch" => return Some(Event::DisplaySwitch),
@@ -2257,12 +2276,25 @@ mod tests {
     }
 
     #[test]
+    fn workspace_pages_keep_legacy_primary_events_and_address_secondary_screens() {
+        assert_eq!(WorkspacePage::Music.event(0), "music\n");
+        assert_eq!(WorkspacePage::Terminal.event(0), "primary-terminal\n");
+        for page in [WorkspacePage::Music, WorkspacePage::Terminal] {
+            for screen in [0, 1, 2, 31] {
+                assert_eq!(Event::decode(&page.event(screen)), Some(Event::Workspace(page, screen)));
+            }
+            assert!(Event::decode(&page.event(32)).is_none());
+        }
+        assert!(Event::decode("music-screen -1").is_none());
+    }
+
+    #[test]
     fn events_and_commands_round_trip() {
         assert_eq!(Event::decode(&Event::dock()), Some(Event::Dock));
-        assert_eq!(Event::decode(Event::PRIMARY_TERMINAL), Some(Event::PrimaryTerminal));
+        assert_eq!(Event::decode(Event::PRIMARY_TERMINAL), Some(Event::Workspace(WorkspacePage::Terminal, 0)));
         assert_eq!(Event::decode(Event::LAUNCHER), Some(Event::Launcher));
         assert_eq!(Event::decode(Event::SETTINGS), Some(Event::Settings));
-        assert_eq!(Event::decode(Event::MUSIC), Some(Event::Music));
+        assert_eq!(Event::decode(Event::MUSIC), Some(Event::Workspace(WorkspacePage::Music, 0)));
         assert_eq!(Event::decode(Event::NOTIFICATIONS), Some(Event::Notifications));
         assert_eq!(Event::decode(Event::QUICK), Some(Event::Quick));
         assert_eq!(Event::decode(Event::POWER), Some(Event::Power));

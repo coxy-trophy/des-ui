@@ -25,6 +25,20 @@ struct Presentation {
     rounded:Option<Vec<(i32,i32,i32,i32,i32)>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceDisplay {
+    Primary,
+    External(String),
+}
+
+/// Match the order of the independent shell viewports, excluding mirrored and disabled outputs.
+pub(super) fn connectors(displays: &Displays) -> Vec<String> {
+    let mut monitors: Vec<_> = displays.monitors.iter()
+        .filter(|monitor| monitor.setup.usage == des_common::ipc::Usage::Own).collect();
+    monitors.sort_by_key(|monitor| (!monitor.main, monitor.x, monitor.y));
+    monitors.into_iter().map(|monitor| monitor.name.clone()).collect()
+}
+
 pub struct Desktop {
     commands: SyncSender<Command>,
     presentation:Arc<Mutex<Presentation>>,
@@ -34,7 +48,7 @@ pub struct Desktop {
     pub panel_slide: Option<des_common::frame::PanelSlide>,
     /// Set when the compositor's launcher shortcut was pressed; cleared by the reader.
     pub launcher_requested: bool,
-    pub primary_terminal_requested: bool,
+    pub workspace_requests: Vec<(des_common::ipc::WorkspacePage, WorkspaceDisplay)>,
     pub dock_requested: bool,
     pub dock_screen_requested: Option<usize>,
     pub dock_dismissed: Vec<usize>,
@@ -51,8 +65,6 @@ pub struct Desktop {
     pub companion_controls: Vec<des_common::ipc::CompanionAction>,
     pub browser_results: Vec<(u64, bool)>,
     pub shortcut_result: Option<(u64, bool)>,
-    /// Likewise for the music shortcut.
-    pub music_requested: bool,
     /// Likewise for the notifications shortcut.
     pub notifications_requested: bool,
     /// Likewise for the quick settings shortcut.
@@ -111,7 +123,7 @@ impl Desktop {
             rx,
             state: DesktopState::default(),
             launcher_requested: false,
-            primary_terminal_requested: false,
+            workspace_requests: Vec::new(),
             dock_requested: false,
             dock_screen_requested: None,
             dock_dismissed: Vec::new(),
@@ -125,7 +137,6 @@ impl Desktop {
             companion_controls: Vec::new(),
             browser_results: Vec::new(),
             shortcut_result: None,
-            music_requested: false,
             notifications_requested: false,
             quick_requested: false,
             display_switch_requested: 0,
@@ -159,6 +170,8 @@ impl Desktop {
                 Message::Ready => { self.heard = true; continue; }
                 Message::Disconnected => {
                     self.heard = false;
+                    self.workspace_requests.clear();
+                    self.displays = Displays::default();
                     self.shortcut_result = None;
                     self.overview = None;
                     self.panel_slide = None;
@@ -181,7 +194,14 @@ impl Desktop {
                 }
                 Event::PanelSlide(slide) => self.panel_slide = slide,
                 Event::Launcher => self.launcher_requested = true,
-                Event::PrimaryTerminal => self.primary_terminal_requested = true,
+                Event::Workspace(page, screen) => {
+                    let target = if screen == 0 {
+                        Some(WorkspaceDisplay::Primary)
+                    } else {
+                        connectors(&self.displays).get(screen).cloned().map(WorkspaceDisplay::External)
+                    };
+                    if let Some(target) = target { self.workspace_requests.push((page, target)); }
+                }
                 Event::Dock => self.dock_requested = true,
                 Event::DockOn(screen) => self.dock_screen_requested = Some(screen),
                 Event::DockDismissed(screen) => self.dock_dismissed.push(screen),
@@ -200,7 +220,6 @@ impl Desktop {
                 Event::CompanionControl(action) => {
                     if self.companion_controls.len() < 16 { self.companion_controls.push(action); }
                 }
-                Event::Music => self.music_requested = true,
                 Event::Notifications => self.notifications_requested = true,
                 Event::Quick => self.quick_requested = true,
                 Event::DisplaySwitch => self.display_switch_requested = (self.display_switch_requested + 1).min(32),

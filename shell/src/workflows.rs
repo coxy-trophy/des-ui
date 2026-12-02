@@ -6,7 +6,7 @@ impl App {
             palette::Action::Launch(entry)=>self.apply_dock_action(dock::Action::Launch(entry)),
             palette::Action::Command(command)=>self.apply_dock_action(dock::Action::Command(command)),
             palette::Action::Settings(section)=>{
-                self.launcher.open=false;self.music.open=false;self.notices.open=false;self.power_menu.open=false;
+                self.launcher.open=false;self.music.dismiss_primary();self.notices.open=false;self.power_menu.open=false;
                 self.settings.open_at(&self.config,section);self.send(Command::Terminal);
             }
             palette::Action::File(path)=>{
@@ -88,7 +88,7 @@ impl App {
         if self.file_job.is_some() && self.files_browser.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
     }
     pub(super) fn open_files(&mut self, path: PathBuf) {
-        self.launcher.open = false; self.settings.open = false; self.files_browser = None; self.music.open = false;
+        self.launcher.open = false; self.settings.open = false; self.files_browser = None; self.music.dismiss_primary();
         self.notices.open = false; self.power_menu.open = false;
         self.scratchpad.close_now(); self.fs.blur(); self.settings.appearance_editor.reset(&self.config.appearance);
         self.files_browser = Some(files::Window::new(path));

@@ -491,7 +491,7 @@ impl App {
             dock::Action::Command(command) => {
                 self.launcher.open=false;
                 self.settings.open=false;self.files_browser=None;
-                self.music.open=false;
+                self.music.dismiss_primary();
                 self.notices.open=false;
                 self.power_menu.open=false;self.calculator.open=false;
                 self.send(command);
@@ -501,14 +501,14 @@ impl App {
             dock::Action::Launch(entry) => {
                 self.launcher.open=false;
                 self.settings.open=false;self.files_browser=None;
-                self.music.open=false;
+                self.music.dismiss_primary();
                 self.notices.open=false;
                 self.power_menu.open=false;self.calculator.open=false;
                 if entry.terminal {
                     self.run_in_terminal(&entry);
                     self.launcher.open=false;
                     self.settings.open=false;self.files_browser=None;
-                    self.music.open=false;
+                    self.music.dismiss_primary();
                     self.notices.open=false;
                     self.power_menu.open=false;self.calculator.open=false;
                     self.send(Command::Terminal);
@@ -583,7 +583,7 @@ impl App {
         self.new_tab_in(folder, true)?;
         self.settings.open = false;
         self.launcher.open = false;
-        self.music.open = false;
+        self.music.dismiss_primary();
         self.scratchpad.close_now();
         self.notices.open = false;
         self.power_menu.open = false;
@@ -623,7 +623,7 @@ impl App {
         self.launcher.open = false;
         self.settings.open = false;
         self.files_browser = None;
-        self.music.open = false;
+        self.music.dismiss_primary();
         self.notices.open = false;
         self.power_menu.open = false;
         self.calculator.open = false;
@@ -637,13 +637,13 @@ impl App {
         if self.settings.open {
             self.settings.appearance_editor.reset(&self.config.appearance);
             self.settings.open = false; self.files_browser = None;
-            self.music.open = false;
+            self.music.dismiss_primary();
             self.notices.open = false;
             self.power_menu.open = false; self.calculator.open = false;
             return;
         }
         self.launcher.open = false;
-        self.music.open = false;
+        self.music.dismiss_primary();
         self.notices.open = false;
         self.power_menu.open = false; self.calculator.open = false;
         self.settings.open(&self.config);
@@ -659,7 +659,7 @@ impl App {
         self.notices.open = false;
         self.power_menu.open = false; self.calculator.open = false;
         self.music.toggle();
-        if self.music.open {
+        if self.music.on_primary() {
             self.send(Command::Terminal);
         }
     }
@@ -670,7 +670,7 @@ impl App {
         self.connect.expanded = false;
         self.launcher.open = false;
         self.settings.open = false; self.files_browser = None;
-        self.music.open = false;
+        self.music.dismiss_primary();
         self.notices.toggle();
         if self.notices.open {
             self.send(Command::Terminal);
@@ -690,7 +690,7 @@ impl App {
         self.connect.expanded = false;
         self.launcher.open = false;
         self.settings.open = false; self.files_browser = None;
-        self.music.open = false;
+        self.music.dismiss_primary();
         self.notices.open = false;
         self.calculator.open = false;
         self.power_menu.toggle();
@@ -705,7 +705,7 @@ impl App {
         self.connect.expanded = false;
         self.launcher.open = false;
         self.settings.open = false; self.files_browser = None;
-        self.music.open = false;
+        self.music.dismiss_primary();
         self.notices.open = false;
         self.power_menu.open = false;
         self.calculator.toggle();
@@ -753,7 +753,7 @@ impl App {
         self.unlock_pending = false;
         self.launcher.open = false;
         self.settings.open = false; self.files_browser = None;
-        self.music.open = false;
+        self.music.display = None;
         self.notices.open = false;
         self.power_menu.open = false; self.calculator.open = false;
         // Nothing is captured over the lock; whoever waited is told so.
@@ -1008,7 +1008,7 @@ impl App {
         self.companion.blur_text();
         self.connect.expanded = false;
         self.settings.open = false; self.files_browser = None;
-        self.music.open = false;
+        self.music.dismiss_primary();
         self.notices.open = false;
         self.power_menu.open = false; self.calculator.open = false;
         self.launcher.toggle();
@@ -1320,7 +1320,7 @@ impl App {
         let layouts = self.desktop.as_ref().map(|desktop| desktop.layouts.as_slice()).unwrap_or(&[]);
         let showing = state.is_none_or(|state| state.terminal_split || state.covering().is_none())
             && !self.launcher.open && !self.settings.open && self.files_browser.is_none()
-            && !self.music.open && !self.notices.open && !self.power_menu.open
+            && !self.music.on_primary() && !self.notices.open && !self.power_menu.open
             && !self.calculator.open && !self.connect.expanded;
         let desktop = terminal_desk::DesktopControls { state, layouts, launcher_open: self.launcher.open };
         let (action, popup) = self.terminal.header(ui, theme, &self.config, showing, Some(desktop));
@@ -1672,7 +1672,7 @@ fn main() -> eframe::Result {
             if launcher {
                 app.launcher.open();
             }
-            app.music.open = music;
+            if music { app.music.display = Some(desktop::WorkspaceDisplay::Primary); }
             if lyrics {
                 app.music.show_lyrics();
             }
