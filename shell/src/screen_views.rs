@@ -45,11 +45,8 @@ impl App {
         );
         let snap = self.desktop.as_ref().and_then(|desktop| desktop.overview.as_ref())
             .filter(|layout| layout.kind == des_common::ipc::OverviewKind::Snap);
-        use des_common::ipc::Usage;
-        let mut monitors: Vec<_> = self.desktop.as_ref().into_iter().flat_map(|desktop| &desktop.displays.monitors)
-            .filter(|monitor| monitor.setup.usage == Usage::Own).collect();
-        monitors.sort_by_key(|monitor| (!monitor.main, monitor.x, monitor.y));
-        let connectors: Vec<_> = monitors.into_iter().map(|monitor| monitor.name.clone()).collect();
+        let connectors = self.desktop.as_ref().map(|desktop| desktop::connectors(&desktop.displays)).unwrap_or_default();
+        self.music.reconcile_displays(&connectors);
         for screen in 1..count {
             if let Some(started) = saver {
                 // This surface has never painted desktop content. The compositor
@@ -103,8 +100,13 @@ impl App {
                             let bounds = ctx.screen_rect();
                             material::paint(ctx, ui.painter(), bounds, 0.0, material::Role::Background);
                             if let Some(connector) = connector.filter(|_| visible) {
-                                let terminal = self.extended_terminals.entry(connector.clone()).or_default();
-                                terminal.show_extended(ui, &self.theme, &self.config, &self.shell, &mut self.notices);
+                                if matches!(&self.music.display, Some(desktop::WorkspaceDisplay::External(name)) if name == connector) {
+                                    self.music.set_lyrics_motion(!reduced);
+                                    self.music.show(ui, bounds, &self.theme);
+                                } else {
+                                    let terminal = self.extended_terminals.entry(connector.clone()).or_default();
+                                    terminal.show_extended(ui, &self.theme, &self.config, &self.shell, &mut self.notices);
+                                }
                             }
                         });
                         if let Some(layout) = snap {

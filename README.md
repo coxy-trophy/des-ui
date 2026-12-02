@@ -556,8 +556,13 @@ unlock the compositor; it accepts desktop commands only from its current shell.
 <details>
 <summary><b>Music</b> — a Spotify player in the workspace</summary>
 
-**Super+M**, or `MUSIC` in the status strip, opens a Spotify player in the
-workspace: search, your playlists, your saved albums and your liked songs, with the
+Click the display you want to use and press **Super+M** to open Music there.
+Press **Super+M** on another display to bring the same player across. Choose
+**Done** or press **Super+T** to return to that display’s terminal while the
+music keeps playing. The **Music** control in the primary status strip opens
+the player on the primary display.
+
+The player shows search, your playlists, your saved albums and your liked songs, with the
 track playing and its controls along the bottom. Long lists load the rest as you
 scroll to their end. A track's artist and album can be clicked to go to them, search
 finds albums and artists too, and `BACK` returns to the list you came from.

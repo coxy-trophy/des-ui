@@ -1347,15 +1347,18 @@ impl DesComp {
     }
 
     pub(crate) fn show_focused_terminal(&mut self) {
-        if self.focus_screen == 0 {
-            self.tell(Event::PRIMARY_TERMINAL.into());
-        }
-        self.show_terminal_on(self.focus_screen);
+        self.show_workspace_page(self.focus_screen, des_common::ipc::WorkspacePage::Terminal);
     }
 
-    fn show_terminal_on(&mut self, screen: usize) {
-        let Some(mode) = self.modes.get_mut(screen) else { return };
-        if self.locked || self.picking { return; }
+    fn show_workspace_page(&mut self, screen: usize, page: des_common::ipc::WorkspacePage) {
+        if self.show_terminal_on(screen) {
+            self.tell(page.event(screen));
+        }
+    }
+
+    fn show_terminal_on(&mut self, screen: usize) -> bool {
+        let Some(mode) = self.modes.get_mut(screen) else { return false };
+        if self.locked || self.picking { return false; }
         self.dock_keyboard = false;
         self.pin_focused = false;
         for app in &mut self.apps {
@@ -1366,6 +1369,7 @@ impl DesComp {
         mode.focus_slot = 0;
         self.focus_screen = screen;
         self.arrange();
+        true
     }
 
     /// Whether the application at `index` takes a slot: not pinned, not a dialog.
@@ -1749,7 +1753,7 @@ impl DesComp {
 
     /// Asks the shell to show the music player.
     pub fn open_music(&mut self) {
-        self.ask_shell(Event::MUSIC);
+        self.show_workspace_page(self.focus_screen, des_common::ipc::WorkspacePage::Music);
     }
 
     /// Asks the shell to show the power menu.
@@ -1985,7 +1989,7 @@ impl DesComp {
                 Command::Workspace(workspace) => self.switch_workspace(workspace),
                 Command::SendTo(index, workspace) => self.send_to_workspace(index, workspace),
                 Command::Terminal => self.show_terminal(),
-                Command::TerminalOn(screen) => self.show_terminal_on(screen),
+                Command::TerminalOn(screen) => self.show_workspace_page(screen, des_common::ipc::WorkspacePage::Terminal),
                 Command::Split => self.toggle_split(),
                 Command::Fullscreen => self.toggle_fullscreen(),
                 Command::TogglePanel(panel) => self.toggle_panel(panel),

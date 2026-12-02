@@ -83,10 +83,13 @@ impl eframe::App for App {
             companion_controls=std::mem::take(&mut desktop.companion_controls);
             companion_voice_requested=std::mem::take(&mut desktop.companion_voice_requested);
             companion_requested = std::mem::take(&mut desktop.companion_requested);
+            let primary_music = desktop.workspace_requests.contains(
+                &(des_common::ipc::WorkspacePage::Music, desktop::WorkspaceDisplay::Primary)
+            );
             if !desktop.connected() || desktop.locked || desktop.lock_requested || desktop.idle_lock_requested || desktop.shots.iter().any(|shot| !companion::Companion::accepts_capture(shot.request)) {self.companion.close();}
-            else if desktop.launcher_requested || desktop.settings_requested || desktop.music_requested || desktop.notifications_requested || desktop.quick_requested || desktop.power_requested {self.companion.blur_text();}
+            else if desktop.launcher_requested || desktop.settings_requested || primary_music || desktop.notifications_requested || desktop.quick_requested || desktop.power_requested {self.companion.blur_text();}
             shortcut_requested = std::mem::take(&mut desktop.shortcuts_requested);
-            if desktop.launcher_requested || desktop.settings_requested || desktop.music_requested || desktop.notifications_requested || desktop.quick_requested || desktop.power_requested {
+            if desktop.launcher_requested || desktop.settings_requested || primary_music || desktop.notifications_requested || desktop.quick_requested || desktop.power_requested {
                 self.shortcut_reference.close();
                 self.display_switch.close();
             }
@@ -115,29 +118,22 @@ impl eframe::App for App {
             if std::mem::take(&mut desktop.launcher_requested) && !self.launcher.open {
                 self.connect.expanded = false;
                 self.settings.open = false; self.files_browser = None;
-                self.music.open = false;
+                self.music.dismiss_primary();
                 self.notices.open = false;
                 self.power_menu.open = false; self.calculator.open = false;
                 self.launcher.open();
             }
             if std::mem::take(&mut desktop.settings_requested) && !self.settings.open {
                 self.launcher.open = false;
-                self.music.open = false;
+                self.music.dismiss_primary();
                 self.notices.open = false;
                 self.power_menu.open = false; self.calculator.open = false;
                 self.settings.open(&self.config);
             }
-            if std::mem::take(&mut desktop.music_requested) && !self.music.open {
-                self.launcher.open = false;
-                self.settings.open = false; self.files_browser = None;
-                self.notices.open = false;
-                self.power_menu.open = false; self.calculator.open = false;
-                self.music.open = true;
-            }
             if std::mem::take(&mut desktop.power_requested) {
                 self.launcher.open = false;
                 self.settings.open = false; self.files_browser = None;
-                self.music.open = false;
+                self.music.dismiss_primary();
                 self.notices.open = false;
                 self.calculator.open = false;
                 self.power_menu.open = true;
@@ -148,7 +144,7 @@ impl eframe::App for App {
             if std::mem::take(&mut desktop.notifications_requested) && !self.notices.open {
                 self.launcher.open = false;
                 self.settings.open = false; self.files_browser = None;
-                self.music.open = false;
+                self.music.dismiss_primary();
                 self.notices.open = true;
             }
             // Bring the frame in line with the saved choice of panels: once at the
@@ -185,9 +181,19 @@ impl eframe::App for App {
         }
         if companion_voice_requested {self.summon_voice(ctx);}
         if companion_requested { self.toggle_companion(ctx); }
-        if self.desktop.as_mut().is_some_and(|desktop| std::mem::take(&mut desktop.primary_terminal_requested))
-            && !self.lock.locked && !self.polkit.active() && !self.capture.marking() {
-            self.dismiss_primary_workspace_panels();
+        if let Some(desktop) = &mut self.desktop {
+            let requests = std::mem::take(&mut desktop.workspace_requests);
+            if desktop.connected() && !desktop.locked && !desktop.lock_requested && !desktop.idle_lock_requested
+                && !self.lock.locked && !self.lock.preparing() && !self.polkit.active() && !self.capture.marking() {
+                for (page, display) in requests {
+                    use des_common::ipc::WorkspacePage;
+                    if display == desktop::WorkspaceDisplay::Primary { self.dismiss_primary_workspace_panels(); }
+                    match page {
+                        WorkspacePage::Music => self.music.display = Some(display),
+                        WorkspacePage::Terminal => self.music.dismiss_on(&display),
+                    }
+                }
+            }
         }
         if let Some(screen)=apps_requested {self.focus_apps(screen);}
         if shortcut_requested && !self.polkit.active() { self.toggle_shortcut_reference(); }
@@ -420,7 +426,7 @@ impl eframe::App for App {
         let display_mode_keys = shortcuts::take_modal_input(ctx, self.display_switch.open);
         let events = self.take_shortcuts(ctx);
         let mut reference_input = shortcuts::take_modal_input(ctx, self.shortcut_reference.open || self.companion.open);
-        if self.launcher.open || self.settings.open || self.music.open || self.notices.open || self.power_menu.open || self.calculator.open {
+        if self.launcher.open || self.settings.open || self.music.on_primary() || self.notices.open || self.power_menu.open || self.calculator.open {
             self.connect.expanded = false;
             self.files_browser = None;
         }
@@ -435,7 +441,7 @@ impl eframe::App for App {
             Some("LAUNCHER")
         } else if self.settings.open {
             Some("SETTINGS")
-        } else if self.music.open {
+        } else if self.music.on_primary() {
             Some("MUSIC")
         } else if self.notices.open {
             Some("NOTIFICATIONS")
@@ -560,7 +566,7 @@ impl eframe::App for App {
                             scratch_keys |= self.connect.has_keyboard();
                             if !expanded && self.connect.expanded {
                                 self.files_browser=None;self.settings.open=false;self.launcher.open=false;
-                                self.music.open=false;self.notices.open=false;self.power_menu.open=false;self.calculator.open=false;
+                                self.music.dismiss_primary();self.notices.open=false;self.power_menu.open=false;self.calculator.open=false;
                                 self.send(Command::Terminal);
                             }
                             return false;
@@ -717,7 +723,7 @@ impl eframe::App for App {
                     }
                     return;
                 }
-                if self.music.open {
+                if self.music.on_primary() {
                     region(ui, mine, vec2(0.0, 0.0), Layout::top_down(Align::Min), |ui| {
                         self.music.set_lyrics_motion(self.config.animate && !self.config.appearance.reduce_motion);
                         self.music.show(ui, mine, &theme)
@@ -787,7 +793,7 @@ impl eframe::App for App {
         // left/right rectangles: doing so would cover native windows between them.
         for action in panel_actions {
             if open_network && action == quick::Action::Settings {
-                self.launcher.open = false; self.music.open = false; self.notices.open = false; self.power_menu.open = false; self.calculator.open = false;
+                self.launcher.open = false; self.music.dismiss_primary(); self.notices.open = false; self.power_menu.open = false; self.calculator.open = false;
                 self.settings.open_at(&self.config, "wifi");
                 self.send(Command::Terminal);
             } else {
@@ -870,7 +876,7 @@ impl eframe::App for App {
         };
         // The integrity line was clicked: its explanation is in Settings.
         if desos::take_details_request(ctx) {
-            self.files_browser = None; self.launcher.open = false; self.music.open = false; self.notices.open = false; self.power_menu.open = false;
+            self.files_browser = None; self.launcher.open = false; self.music.dismiss_primary(); self.notices.open = false; self.power_menu.open = false;
             self.settings.open_at(&self.config, "history");
             self.send(Command::Terminal);
         }
@@ -929,13 +935,13 @@ impl eframe::App for App {
         if self.polkit.active() { self.shortcut_reference.close(); }
         ctx.input_mut(|input| input.events.extend(reference_input));
         if self.shortcut_reference.show(ctx, &theme, &self.config.shortcuts) {
-            self.files_browser = None; self.launcher.open = false; self.music.open = false; self.notices.open = false; self.power_menu.open = false; self.calculator.open = false;
+            self.files_browser = None; self.launcher.open = false; self.music.dismiss_primary(); self.notices.open = false; self.power_menu.open = false; self.calculator.open = false;
             self.settings.open_at(&self.config, "shortcuts");
             self.send(Command::Terminal);
         }
         // A reference modal owns the entire display, including pointer input,
         // while applications beneath it retain their workspace/process state.
-        let companion_suppressed=self.lock.locked || self.polkit.active() || self.capture.marking() || self.capture.recording.is_some() || self.notices.quiet || self.shortcut_reference.open || self.quick.open || self.scratchpad.visible() || self.launcher.open || self.settings.open || self.music.open || self.notices.open || self.power_menu.open || (ctx.dragged_id().is_some() || ctx.input(|i|!i.focused)) || self.desktop.as_ref().is_some_and(|d|!d.connected() || d.state.focus.is_some() || d.state.covering().is_some() || d.overview.is_some());
+        let companion_suppressed=self.lock.locked || self.polkit.active() || self.capture.marking() || self.capture.recording.is_some() || self.notices.quiet || self.shortcut_reference.open || self.quick.open || self.scratchpad.visible() || self.launcher.open || self.settings.open || self.music.on_primary() || self.notices.open || self.power_menu.open || (ctx.dragged_id().is_some() || ctx.input(|i|!i.focused)) || self.desktop.as_ref().is_some_and(|d|!d.connected() || d.state.focus.is_some() || d.state.covering().is_some() || d.overview.is_some());
         self.companion.background_tick(ctx, companion_suppressed);
         let wake_allowed = voice_allowed
             && self.capture.recording.is_none()
@@ -945,7 +951,7 @@ impl eframe::App for App {
         self.companion.sync_wake(wake_allowed);
         self.companion.authorize_project(wake_allowed);
         let terminal_mask = state.as_ref().and_then(|state| {
-            if self.settings.open || self.files_browser.is_some() || self.music.open || self.calculator.open
+            if self.settings.open || self.files_browser.is_some() || self.music.on_primary() || self.calculator.open
                 || self.power_menu.open || self.notices.open || self.launcher.open || self.connect.expanded
                 || (!state.terminal_split && state.covering().is_some()) { return None; }
             let rect = if state.terminal_split { frame_layout.workspace.halves().0 } else { frame_layout.workspace };
@@ -1105,7 +1111,7 @@ impl App {
                 Request::Settings(None) => { if !self.settings.open { self.toggle_settings(); } Answer::Ok }
                 Request::Settings(Some(section)) => {
                     self.launcher.open = false;
-                    self.music.open = false;
+                    self.music.dismiss_primary();
                     self.notices.open = false;
                     self.power_menu.open = false; self.calculator.open = false;
                     self.settings.open_at(&self.config, &section);
@@ -1240,7 +1246,7 @@ impl App {
         match deed {
             island::Deed::Nothing => None,
             island::Deed::Music(word) => { self.music.command(word); None }
-            island::Deed::OpenMusic => { self.island.close(); if !self.music.open { self.toggle_music(); } None }
+            island::Deed::OpenMusic => { self.island.close(); if !self.music.on_primary() { self.toggle_music(); } None }
             island::Deed::StopRecording => { self.toggle_recording(); None }
             island::Deed::ToggleHands => { self.send(Command::ToggleHands); None }
             island::Deed::OpenNotes => { self.island.close(); if !self.notices.open { self.toggle_notices(); } None }
@@ -1295,7 +1301,7 @@ impl App {
             }
             quick::Action::SettingsAt(page) => {
                 self.quick.open = false;
-                self.launcher.open = false; self.music.open = false; self.notices.open = false; self.power_menu.open = false; self.calculator.open = false;
+                self.launcher.open = false; self.music.dismiss_primary(); self.notices.open = false; self.power_menu.open = false; self.calculator.open = false;
                 self.settings.open_at(&self.config, page);
                 self.send(Command::Terminal);
             }
