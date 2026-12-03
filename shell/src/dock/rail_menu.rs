@@ -4,7 +4,7 @@ use super::*;
 use crate::material;
 use egui::{Color32, Frame, Pos2, Response, Stroke, Ui};
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum RailMenu {
     Windows(String),
     Actions(String),
@@ -76,8 +76,9 @@ pub(super) fn hover_label(
                         .color(ui::SECONDARY),
                 );
             });
+            ui.is_visible()
         });
-    Some(label.response.rect)
+    label.inner.then_some(label.response.rect)
 }
 
 // A single hit target includes the complete wrapped title and its location.
@@ -260,7 +261,7 @@ impl Dock {
         let item = position.map(|i| &all[i]);
         let mut next = None;
         let mut close = false;
-        let surface = egui::Area::new(ui.id().with("rail-menu"))
+        let surface = egui::Area::new(ui.id().with(("rail-menu", &menu)))
             .order(egui::Order::Foreground)
             .movable(false)
             .constrain_to(bounds)
@@ -268,7 +269,7 @@ impl Dock {
             .default_width(width + 18.0)
             .fixed_pos(at)
             .show(ctx, |ui| {
-                material::surface(ui, frame(8), material::Role::Floating, |ui| {
+                let painted = material::surface(ui, frame(8), material::Role::Floating, |ui| {
                     // Area remembers its last content size. Give scrolling lists their
                     // screen budget again when switching from a shorter menu.
                     ui.set_width(width);
@@ -332,7 +333,9 @@ impl Dock {
                         });
                 })
                 .response
-                .rect
+                .rect;
+                // The first sizing pass has no pixels to lift above a client.
+                ui.is_visible().then_some(painted.intersect(bounds))
             });
         let outside = surface.response.clicked_elsewhere()
             && !ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| anchor.contains(p)));
@@ -348,7 +351,7 @@ impl Dock {
                 self.rail_menu = Some(next);
                 ctx.request_repaint();
             }
-            output.overlay = Some(surface.inner);
+            output.overlay = surface.inner;
         }
     }
 }
