@@ -604,7 +604,7 @@ impl eframe::App for App {
                             if let Some(rect)=rect {
                                 let clicked=if panel==des_common::Panel::Left && !self.capture.marking() {
                                     let vitals=crate::dock::Vitals{cpu:self.mon.cpu_hist.back().copied().unwrap_or(0.0),memory:self.mon.mem_used as f32*100.0/self.mon.mem_total.max(1) as f32,failed:self.mon.failed_units.len()};
-                                    let rail=frame_region(ui,rect,vec2(0.0,0.0),Layout::top_down(Align::Center),|ui|self.dock.rail_on(ui,state.as_ref(),&theme,Some(&vitals)));
+                                    let rail=frame_region(ui,rect,vec2(0.0,0.0),Layout::top_down(Align::Center),|ui|self.dock.rail_on(ui,state.as_ref(),&self.config.dock_pins,&theme,Some(&vitals)));
                                     left_rail_output=Some(rail.output);rail.expand
                                 } else {frame_region(ui,rect,vec2(0.0,0.0),Layout::top_down(Align::Center),|ui|panels::collapsed_rail(ui,&theme,panel))};
                                 if clicked {match &self.desktop {Some(_)=>command=Some(Command::TogglePanel(panel)),None=>self.local_panels.toggle(panel)}}
@@ -800,6 +800,7 @@ impl eframe::App for App {
                 self.quick_action(ctx, action);
             }
         }
+        if left_rail_output.is_none() { self.dock.clear_rail(); }
         if let Some(rail)=left_rail_output {
             if rail.action.is_some() || rail.overlay.is_some() {apps_output=rail;}
         }

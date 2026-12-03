@@ -235,10 +235,11 @@ mpv            side
 ```
 
 The left monitoring panel defaults to collapsed. Its rail becomes a dock of
-running applications, grouped by app with window counts and an active indicator.
-Click an icon to activate its window; groups open a window chooser. The bottom
-button opens the launcher, and overflow opens a bounded list of further windows.
-The compact vertical clock stays above the apps. Click the clock or top expand
+favorites followed by other running applications, grouped by app. Right-click an
+app to pin or unpin it. Drag a favorite onto another favorite or use Move up and
+Move down. Closing its last window keeps its slot. A click opens a closed
+favorite, focuses a single window, or lists the windows of a group. Overflow
+apps have the same controls under More apps. The compact vertical clock stays above the apps. Click the clock or top expand
 control to open the full system panel. Hover never expands it. Explicit saved
 panel choices are kept.
 
@@ -247,15 +248,10 @@ Minimized side panels**, choose **Collapse** (the default) or **Hide** to reclai
 their entire width. The file browser still hides completely. Action icons show
 their names and shortcuts on hover; status icons keep their readings.
 
-Graphical applications appear in the right panel's **Apps** tab. **System** shows
-the instruments and is selected when you log in. Apps lists running windows and saved pins, grouped across
-workspaces and displays. Click an app to focus it; right-click for window and pin
-actions. The launcher also offers pinning, and pins are saved.
-
-**Super+D** (or **Ctrl+Alt+D**) reveals Apps and opens keyboard navigation: use
-**Up/Down**, **Enter**, and **Escape**. In the terminal, **Ctrl+Shift+D** also opens
-it. Secondary displays use a transient right rail with their own windows and the
-same saved pins. Launcher and Apps use installed icons; missing icons use a
+The launcher also offers app pinning. Its favorites and the dock share saved
+desktop entries. **Super+D** (or **Ctrl+Alt+D**) opens the overview on the primary
+display. On an extended display the shortcut opens its window and favorite
+chooser on the primary shell. Launcher and Apps use installed icons; missing icons use a
 generic app symbol.
 
 ## Quick settings

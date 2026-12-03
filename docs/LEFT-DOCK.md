@@ -1,11 +1,16 @@
 # Collapsed left application dock
 
 New configurations start with the left panel collapsed. Explicit saved panel
-preferences remain unchanged. In Collapse mode the rail shows running apps
-grouped across workspaces/displays, using the existing dock model and icon cache.
-Click a single-window app to activate it, or a group to choose a window.
-Right-click also offers Open new window when an installed app is resolved.
-The launcher stays at the bottom; overflow uses a bounded window chooser.
+preferences remain unchanged. In Collapse mode, saved favorites occupy the first slots in the left rail in
+their saved order. Other running apps follow. Favorites stay in place when the
+last window closes. Click to reopen a favorite, focus a single window, or pick
+from the full window titles of a group. A dot marks a running app.
+
+Right-click an app with an installed launcher and choose **Pin to dock**.
+Right-click a favorite to unpin it or move it up or down. You can also drag a
+favorite onto another visible favorite to move it to that slot. The **More
+apps** menu includes overflow favorites and running apps with the same click
+and right-click behavior. Missing launchers can still be unpinned.
 
 The vertical clock and top expand button open the full system panel on click.
 The existing panel shortcut also remains available. Hover never expands the
@@ -15,7 +20,7 @@ and theme, updates on minute boundaries, and shares the legacy rail painter.
 
 App popups use the existing lifted Dock region. Only one lifted dock surface
 is selected at a time; never union disjoint left/right popup rectangles across
-native windows. Right Apps and Super+D keep their detailed management workflow.
+native windows. Super+D opens the primary overview or the existing secondary-display chooser.
 
 Regression tests cover full expansion through both controls, app click ownership
 and sustained hover over the button, clock, apps and blank space without expansion.
