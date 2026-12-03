@@ -38,7 +38,11 @@ pub fn heading(layout: &OverviewLayout) -> String {
         return "HOLD OVER A WINDOW TO OPEN IT · THEN DROP INSIDE · ESC CANCELS".into();
     }
     if layout.kind==OverviewKind::Windows {
-        return format!("OPEN WINDOWS · {} · PGUP/PGDN · ESC RETURNS TO DOCK",layout.filter);
+        return if layout.filter == "1 / 1" {
+            "Choose a window".into()
+        } else {
+            format!("Choose a window   ·   {}   ·   Scroll for more", layout.filter)
+        };
     }
     if layout.filter.is_empty() {
         "TYPE TO FIND A WINDOW · ENTER OPENS · DRAG TO ANOTHER WORKSPACE · ESC CLOSES".to_string()
@@ -195,7 +199,10 @@ pub fn show_on(ctx:&egui::Context,theme:&Theme,layout:&OverviewLayout,state:Opti
         let width = area.width().max(40.0);
         let title=title_of(thumb.app);
         let title=if layout.kind==OverviewKind::Windows {
-            state.and_then(|s|s.apps.get(thumb.app)).map_or(title.clone(),|app|format!("{} · W{}",title,app.workspace+1))
+            state.and_then(|s|s.apps.get(thumb.app)).map_or(title.clone(),|app| {
+                if app.screen == layout.screen { format!("{} · W{}", title, app.workspace + 1) }
+                else { format!("{} · W{} · D{}", title, app.workspace + 1, app.screen + 1) }
+            })
         }else{title};
         let name = fitted(&painter, &title, &font, width);
         if selected && layout.kind==OverviewKind::Drag {

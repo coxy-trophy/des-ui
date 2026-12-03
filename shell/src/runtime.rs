@@ -482,7 +482,7 @@ impl eframe::App for App {
         // What the right panel's quick settings asked for, done once the frame is drawn.
         let mut panel_actions: Vec<quick::Action> = Vec::new();
         let mut open_network = false;
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new("window-shelf-capable"), self.desktop.as_ref().is_some_and(|d| d.connected() && d.window_shelf)));
+        self.dock.window_shelf = self.desktop.as_ref().filter(|d| d.connected()).and_then(|d| d.window_shelf);
         // While the scratchpad is down it has the keyboard, not the panes.
         let mut scratch_keys = self.companion.open || self.shortcut_reference.open || self.scratchpad.visible() || self.polkit.active() || self.fs.has_keyboard() || self.connect.has_keyboard() || self.quick.open;
         let mut chat_area=None;
@@ -604,7 +604,9 @@ impl eframe::App for App {
                                 let clicked=if panel==des_common::Panel::Left && !self.capture.marking() {
                                     let vitals=crate::dock::Vitals{cpu:self.mon.cpu_hist.back().copied().unwrap_or(0.0),memory:self.mon.mem_used as f32*100.0/self.mon.mem_total.max(1) as f32,failed:self.mon.failed_units.len()};
                                     let rail=frame_region(ui,rect,vec2(0.0,0.0),Layout::top_down(Align::Center),|ui| {
-                                        if self.display_dock.is_some() { self.dock.clear_rail(); ui.disable(); }
+                                        let previews_open = self.desktop.as_ref().and_then(|d| d.overview.as_ref())
+                                            .is_some_and(|layout| layout.kind == des_common::ipc::OverviewKind::Windows);
+                                        if self.display_dock.is_some() || previews_open { self.dock.clear_rail(); ui.disable(); }
                                         self.dock.rail_on(ui,state.as_ref(),&self.config.dock_pins,&theme,Some(&vitals))
                                     });
                                     left_rail_output=Some(rail.output);rail.expand

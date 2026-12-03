@@ -504,7 +504,7 @@ impl DesComp {
         }
         // The overview and the switcher take their own clicks.
         if self.overview_open().is_some() {
-            if self.overview_open() != Some(OverviewKind::Snap) || button == BTN_LEFT {
+            if button == BTN_LEFT || !matches!(self.overview_open(), Some(OverviewKind::Snap | OverviewKind::Windows)) {
                 self.overview_button(pointer.current_location(), button_state == ButtonState::Pressed);
             }
             return;

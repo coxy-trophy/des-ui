@@ -4,7 +4,10 @@ New configurations start with the left panel collapsed. Explicit saved panel
 preferences remain unchanged. In Collapse mode, saved favorites occupy the first slots in the left rail in
 their saved order. Other running apps follow. Favorites stay in place when the
 last window closes. Click to reopen a favorite, focus a single window, or pick
-from the full window titles of a group. A dot marks a running app.
+a live preview from a group. The primary dock includes windows from every
+workspace and display. Click a picture or its title to focus that window.
+Scroll or use Page Up and Page Down for more than nine windows. Escape closes
+the picker. A dot marks a running app.
 
 Right-click an app with an installed launcher and choose **Pin to dock**.
 Right-click a favorite to unpin it or move it up or down. You can also drag a

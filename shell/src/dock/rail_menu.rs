@@ -174,7 +174,8 @@ fn window_rows(ui: &mut Ui, theme: &Theme, state: &DesktopState, item: &Item) ->
 fn app_actions(
     ui: &mut Ui,
     theme: &Theme,
-    entries: &[AppEntry],
+    dock: &Dock,
+    state: &DesktopState,
     pins: &[String],
     item: &Item,
     next: &mut Option<RailMenu>,
@@ -186,10 +187,11 @@ fn app_actions(
             "Open new window"
         };
         if row(ui, theme, label, None).clicked() {
-            return Some(Action::Launch(entries[index].clone()));
+            return Some(Action::Launch(dock.entries[index].clone()));
         }
     }
     if item.windows.len() > 1 && row(ui, theme, "Choose window", None).clicked() {
+        if let Some(action) = dock.activation(0, item, state) { return Some(action); }
         *next = Some(RailMenu::Windows(item_key(item)));
     }
     if let Some(id) = &item.id {
@@ -232,12 +234,11 @@ impl Dock {
     ) {
         self.motion.dismiss();
         self.pending_favorite = None;
-        if item.windows.len() > 1 {
-            *menu = Some(RailMenu::Windows(item_key(item)));
-        } else if item.windows.is_empty() && item.entry.is_none() && self.scanned.is_none() {
+        if item.windows.is_empty() && item.entry.is_none() && self.scanned.is_none() {
             self.pending_favorite = item.id.clone();
         } else {
-            output.action = Some(activation(0, item, &self.entries, state));
+            output.action = self.activation(0, item, state);
+            if output.action.is_none() { *menu = Some(RailMenu::Windows(item_key(item))); }
         }
     }
 
@@ -307,7 +308,7 @@ impl Dock {
                             }
                             (RailMenu::Actions(_), Some(item)) => {
                                 output.action =
-                                    app_actions(ui, theme, &self.entries, pins, item, &mut next);
+                                    app_actions(ui, theme, self, state, pins, item, &mut next);
                             }
                             (RailMenu::Overflow, _) => {
                                 for item in all.iter().skip(capacity) {

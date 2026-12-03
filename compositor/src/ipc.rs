@@ -91,7 +91,7 @@ impl IpcServer {
                     .and_then(|()| outgoing.enqueue(self.last_locked.as_bytes()))
                     .and_then(|()| outgoing.enqueue(self.last_recording.as_bytes()))
                     .and_then(|()| outgoing.enqueue(self.last_hands.as_bytes()))
-                    .and_then(|()| outgoing.enqueue(b"window-shelf\n")).is_err() {
+                    .and_then(|()| outgoing.enqueue(b"window-shelf\nwindow-shelf-global\n")).is_err() {
                     continue;
                 }
                 self.clients.push(Client {
@@ -303,7 +303,7 @@ mod tests {
             if line.starts_with("state ") {
                 break;
             }
-            assert!(line == "locked 0\n" || line == "recording off\n" || line == "hands off\n" || line == "layouts\n" || line == "window-shelf\n", "{line}");
+            assert!(line == "locked 0\n" || line == "recording off\n" || line == "hands off\n" || line == "layouts\n" || line == "window-shelf\n" || line == "window-shelf-global\n", "{line}");
         }
         assert_eq!(DesktopState::decode(&line), Some(state));
 

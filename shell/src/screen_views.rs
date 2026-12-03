@@ -43,8 +43,8 @@ impl App {
             !self.config.animate || self.config.appearance.reduce_motion,
             self.mon.power.is_some_and(|battery| !battery.plugged),
         );
-        let snap = self.desktop.as_ref().and_then(|desktop| desktop.overview.as_ref())
-            .filter(|layout| layout.kind == des_common::ipc::OverviewKind::Snap);
+        let overview = self.desktop.as_ref().and_then(|desktop| desktop.overview.as_ref())
+            .filter(|layout| matches!(layout.kind, des_common::ipc::OverviewKind::Snap | des_common::ipc::OverviewKind::Windows));
         let connectors = self.desktop.as_ref().map(|desktop| desktop::connectors(&desktop.displays)).unwrap_or_default();
         self.music.reconcile_displays(&connectors);
         for screen in 1..count {
@@ -87,7 +87,8 @@ impl App {
             let connector = connectors.get(screen);
             let covered = state.is_some_and(|state| state.apps.iter().any(|app| app.screen == screen
                 && app.workspace == state.workspace && app.place.slot().is_some()));
-            let visible = !covered && snap.is_none();
+            let layout = overview.filter(|layout| layout.screen == screen);
+            let visible = !covered && layout.is_none();
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("des-display", screen + 1)),
                 ViewportBuilder::default()
@@ -109,7 +110,7 @@ impl App {
                                 }
                             }
                         });
-                        if let Some(layout) = snap {
+                        if let Some(layout) = layout {
                             overview::show_on(ctx, &self.theme, layout, state, screen);
                         }
                     }

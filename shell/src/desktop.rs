@@ -94,7 +94,7 @@ pub struct Desktop {
     /// The overview or window switcher the compositor has open, for the shell to
     /// draw the names and the selection around its pictures.
     pub overview: Option<des_common::ipc::OverviewLayout>,
-    pub window_shelf: bool,
+    pub window_shelf: Option<des_common::ipc::ShelfScope>,
     heard: bool,
     /// Confirmation of the most recent security intent, consumed by the UI.
     pub security_confirmed: Option<bool>,
@@ -154,7 +154,7 @@ impl Desktop {
             displays: Displays::default(),
             layouts: Vec::new(),
             overview: None,
-            window_shelf: false,
+            window_shelf: None,
             heard: false,
             security_confirmed: None,
             security_generation: 0,
@@ -176,7 +176,7 @@ impl Desktop {
                     self.overview = None;
                     self.panel_slide = None;
                     self.overlay_away = false;
-                    self.window_shelf = false;
+                    self.window_shelf = None;
                     self.idle_lock_requested = false;
                     self.saver_active = false;
                     continue;
@@ -188,7 +188,7 @@ impl Desktop {
                 Message::Event(event) => event,
             };
             match event {
-                Event::WindowShelf => self.window_shelf = true,
+                Event::WindowShelf(scope) => self.window_shelf = Some(scope),
                 Event::State(state) => {
                     self.state = state;
                 }
