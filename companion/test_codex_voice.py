@@ -1,4 +1,5 @@
 import array
+import asyncio
 from contextlib import asynccontextmanager
 import json
 import math
@@ -6,12 +7,12 @@ from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import codex_journal
 import codex_voice
 from service import Service, Store
-from voice import LiveVoice
+from voice import LiveVoice, _Session
 
 
 class VoiceSelectionTests(unittest.TestCase):
@@ -39,7 +40,7 @@ class VoiceSelectionTests(unittest.TestCase):
         self.assertEqual(self.service.config['voice_provider'], 'api')
         with patch.object(LiveVoice, '_launch') as launch:
             self.cmd('voice_start')
-            config, key, *_ = launch.call_args.args
+            config, key, _, api_tools, *_ = launch.call_args.args
             self.assertEqual((key, config['model']), ('api-test', 'gpt-live-1'))
             self.assertIn('Copper Fox', config['instructions'])
             self.assertIn('silver otter', config['instructions'])
@@ -53,10 +54,10 @@ class VoiceSelectionTests(unittest.TestCase):
             self.assertIsNone(credential)
             self.assertEqual(config['voice'], 'maple')
             self.assertIsNotNone(callback)
-            self.assertEqual({tool['name'] for tool in tools}, {'memory_notes','recall_conversation'})
+            self.assertEqual({tool['name'] for tool in tools}, {tool['name'] for tool in api_tools})
             for text in ('Copper Fox','silver otter','Violet Rail','Automatic memory is off'):
                 self.assertIn(text, json.dumps(config['items']))
-            self.assertIsNone(self.service.voice_client_id)
+            self.assertEqual(self.service.voice_client_id, 4)
             self.service.voice.transcript('assistant', 'Copper Fox, the otter is silver.')
             self.service.pump()
             self.cmd('configure', voice_provider='api', api_key='api-test')
@@ -69,6 +70,37 @@ class VoiceSelectionTests(unittest.TestCase):
         self.assertFalse(self.service.key)
         self.cmd('send', text='Hello')
         self.assertTrue(any('API key' in e.get('message','') for e in self.events))
+
+    def test_codex_dispatch_binds_client_and_rechecks_permissions_and_turn(self):
+        self.cmd('configure', voice_provider='codex', desktop_enabled=True)
+        with patch.object(LiveVoice, '_launch'):
+            self.cmd('voice_start')
+        voice = self.service.voice
+        session = voice.session = _Session(0, {}, ready=True, desktop_allowed=True, desktop_call_id='call')
+        voice.completed_turn = ('turn', 'inspect the desktop', True)
+        voice.action_turn = 'turn'
+        voice.loop = Mock()
+        self.service.voice_user_request = 'request'
+        self.service.voice_turn_heard = True
+        action = {'name':'desktop_actions', 'arguments':{'actions':[{'action':'inspect_desktop','app':None,'value':None}]}}
+        def finish():
+            self.service.finish_codex_action(self.service.voice_generation, 'request', 'call', 'inspect the desktop', action)
+            return [event for event in self.events if event['type'] == 'desktop_request']
+        session.muted = True
+        self.assertFalse(finish())
+        session.desktop_call_id = 'call'
+        session.muted = False
+        voice.completed_turn = ('other', 'inspect the desktop', True)
+        self.assertFalse(finish())
+        session.desktop_call_id = 'call'
+        voice.completed_turn = ('turn', 'inspect the desktop', True)
+        self.assertEqual(finish()[-1]['client_id'], 4)
+        self.cmd('voice_stop')
+        with patch.object(LiveVoice, '_launch'):
+            self.cmd('configure', desktop_enabled=False)
+            self.cmd('voice_start')
+        self.assertIsNone(self.service.voice_client_id)
+        self.assertEqual({tool['name'] for tool,_,_ in self.service.voice_tools}, {'memory_notes','recall_conversation'})
 
     def test_private_or_disabled_automatic_memory_never_reaches_classifier(self):
         self.cmd('configure', voice_provider='codex')
@@ -93,7 +125,7 @@ class VoiceSelectionTests(unittest.TestCase):
             self.assertEqual(launch.call_args.args[-2:], (b'\x01\x02'*1600,16000))
             generation = self.service.voice_generation
             self.cmd('configure', voice_provider='api')
-            self.service.finish_codex_journal(generation,'stale','call','old words',{})
+            self.service.finish_codex_action(generation,'stale','call','old words',{})
             self.assertFalse(self.service.voice_active)
             self.assertFalse(self.service.voice_journal_allowed)
             self.assertFalse(self.service.store.memories())
@@ -170,6 +202,32 @@ class SignalingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(sent[-1][1].get('voice'), 'maple' if choice=='maple' else None)
                     self.assertTrue(sent[-1][1]['clientManagedHandoffs'])
                     self.assertEqual(sent[-1][1]['transport'], {'type':'webrtc','sdp':'offer'})
+
+
+class PictureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_picture_disables_actions_and_reads_only_the_matching_spoken_turn(self):
+        voice = codex_voice.CodexVoice(lambda _:None, lambda *_:None)
+        with patch.object(voice, '_launch'):
+            voice.start([], '')
+        session = voice.session = _Session(0, {}, ready=True, desktop_allowed=True)
+        voice.channel = Mock(readyState='open')
+        voice.loop = asyncio.get_running_loop()
+        voice.share_image('synthetic')
+        self.assertFalse(session.desktop_allowed)
+        self.assertEqual(session.outgoing.get_nowait(), ('picture','synthetic'))
+        session.speech_at = voice.clock()
+        voice.completed_turn = ('turn','What color is it?',True)
+        jobs = set()
+        with patch.object(codex_journal, 'image_sample', new=AsyncMock(return_value='Magenta')) as sample:
+            voice._delegate(session, {'id':'picture-call','user_bidi_turn_id':'turn'},jobs)
+            await asyncio.gather(*jobs)
+            await asyncio.gather(*jobs)
+            await asyncio.sleep(0)
+            sample.assert_awaited_once_with('synthetic', 'What color is it?')
+        self.assertFalse(voice.request_current('picture-call', 'What color is it?'))
+        self.assertIn('Magenta', voice.channel.send.call_args.args[0])
+        voice.stop()
+        self.assertIsNone(voice.shared_image)
 
 
 class JournalIsolationTests(unittest.TestCase):
