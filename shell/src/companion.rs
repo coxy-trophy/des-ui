@@ -208,7 +208,7 @@ impl Companion {
             self.send(json!({"type":"configure","voice_provider":if selected {"codex"} else {"api"}}));
         }
         if !codex { return; }
-        ui.label("Talk to Des with your Codex CLI ChatGPT sign-in. Desktop actions and screen sharing are available with API voice.");
+        ui.label("Talk to Des with your Codex CLI ChatGPT sign-in. Des uses your existing desktop and screen permissions.");
         if !self.requested_voice_list && self.worker_ready {
             self.requested_voice_list = true;
             self.send(json!({"type":"list_codex_voices"}));
@@ -549,7 +549,7 @@ impl Companion {
             command["wake_id"] = json!(id);
         }
         self.send(command);
-        if self.bridge.is_some() && !self.codex_voice() && self.snapshot["desktop_enabled"].as_bool() == Some(true) {
+        if self.bridge.is_some() && self.snapshot["desktop_enabled"].as_bool() == Some(true) {
             self.desktop_voice_request = Some(self.next_id);
         }
     }
@@ -1009,8 +1009,8 @@ impl Companion {
                         ui.spacing_mut().item_spacing.x=8.0;
                         ui.add(egui::Image::new(&attachment.texture).max_size(egui::vec2(36.0,20.0)).corner_radius(3))
                             .on_hover_ui(|ui| { ui.label("Will send to OpenAI with your message"); ui.add(egui::Image::new(&attachment.texture).max_size(egui::vec2(320.0, 180.0))); });
-                        ui.add(egui::Label::new(RichText::new(if active && !self.codex_voice() {"Screen attached · Share with voice sends it to OpenAI"} else {"Screen attached · sent to OpenAI with your message"}).font(ui::mono(11.0)).color(ui::SECONDARY)).truncate());
-                        if active && !self.codex_voice() {
+                        ui.add(egui::Label::new(RichText::new(if active {"Screen attached · Share with voice sends it to OpenAI"} else {"Screen attached · sent to OpenAI with your message"}).font(ui::mono(11.0)).color(ui::SECONDARY)).truncate());
+                        if active {
                             let label=if self.voice_screen_pending {"QUEUING…"} else {"SHARE WITH VOICE"};
                             if ui.add_enabled_ui(!self.voice_screen_pending,|ui|ui::button(ui,theme,label,None,true)).inner.on_hover_text("Send this preview to OpenAI for the current voice conversation").clicked() { share_screen = true; }
                         }
@@ -1037,7 +1037,7 @@ impl Companion {
         ui.painter().rect_stroke(field,composer/2.0,egui::Stroke::new(1.0_f32,if focused && ui::keyboard_focus_visible(ui.ctx()){theme.main}else if usable{ui::LINE_STRONG}else{ui::LINE}),egui::StrokeKind::Inside);
         let mut row=ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(egui::vec2(6.0,5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row.spacing_mut().item_spacing.x=6.0;
-        let can_attach=(!active || !self.codex_voice()) && self.attachment.is_none() && self.capture_pending.is_none() && !self.voice_screen_pending;
+        let can_attach=self.attachment.is_none() && self.capture_pending.is_none() && !self.voice_screen_pending;
         let attach_button=row.add_enabled_ui(can_attach,|ui|ui::icon_button(ui,theme,ui::Icon::Display,32.0,false)).inner;
         attach_button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,can_attach,"Attach screen"));
         if attach_button.on_hover_text("Attach the screen to your next message").clicked() { attach = true; }
@@ -1300,6 +1300,23 @@ mod panel_flow_tests {
         assert!(companion.voice_active());
         assert!(!companion.open);
     }
+    #[test]
+    fn codex_desktop_requests_require_the_current_voice_client_and_setting() {
+        let (bridge, commands, _) = fake_bridge();
+        let mut companion = Companion {
+            bridge: Some(bridge), worker_ready: true,
+            snapshot: json!({"voice_provider":"codex","desktop_enabled":true,"voice_active":true}),
+            ..Default::default()
+        };
+        companion.send_voice_start(None);
+        let id = commands.try_recv().unwrap()["id"].clone();
+        let request = json!({"source":"voice","client_id":id});
+        assert!(companion.desktop_request_eligible(&request));
+        assert!(!companion.desktop_request_eligible(&json!({"source":"voice","client_id":999})));
+        companion.snapshot["desktop_enabled"] = json!(false);
+        assert!(!companion.desktop_request_eligible(&request));
+    }
+
     #[test]
     fn rolling_voice_transcript_keeps_new_speech_after_the_history_fills() {
         let (bridge, _, events) = fake_bridge();

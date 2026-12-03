@@ -719,7 +719,7 @@ class Service:
                              lambda role,text,heard=False:self.enqueue_voice(generation,'transcript',(role,text,heard)),
                              **transport_options)
         self.voice_active = True
-        self.voice_client_id = client_id if not codex and self.config['desktop_enabled'] and type(client_id) is int else None
+        self.voice_client_id = client_id if self.config['desktop_enabled'] and type(client_id) is int else None
         self.voice_transcripts = deque(maxlen=200)
         self.voice_message = None
         self.voice_turn_heard = False
@@ -1012,8 +1012,6 @@ class Service:
                     self.social_pending = True
                 return
             elif kind == 'voice_share_screen':
-                if self.config['voice_provider'] == 'codex':
-                    raise PublicError('Screen sharing is unavailable in Codex voice.')
                 image = validate_image(command.get('image'))
                 if not self.voice_active or self.voice is None:
                     raise PublicError('Start voice before sharing a screen.')
@@ -1356,36 +1354,93 @@ class Service:
             return 'Automatic memory is on.' if enabled else 'Automatic memory is off. Existing notes are still available.'
         return recall.change_note(self.store, request, utterance)
 
-    def start_codex_journal(self, generation, call):
+    def dispatch_voice_call(self, call, utterance):
+        name = call.get('name')
+        if name in (recall.TOOL['name'], recall.NOTES['name']) and self.voice_journal_allowed:
+            try:
+                args = TOOL_PARSERS[name](call)
+                if not utterance and name == recall.NOTES['name']:
+                    raise recall.NoteError('Ask Des directly before changing memory.')
+                self.answer_journal(name, args, utterance, call['call_id'])
+                return
+            except (PublicError, recall.NoteError) as error:
+                summary = str(error)
+            except (ValueError, sqlite3.Error):
+                summary = 'The journal lookup was unavailable.'
+            try:
+                self.voice.desktop_result(call['call_id'], summary, followup=True)
+            except (ValueError, queue.Full):
+                pass
+            self.snapshot()
+            return
+        if self.voice_client_id is None:
+            return
+        if name in LOCAL_TOOL_LABELS and name != DESKTOP_TOOL['name']:
+            kind = LOCAL_TOOL_LABELS[name]
+            try:
+                parse = TOOL_PARSERS[name]
+                if utterance and self.begin_local(parse(call), utterance, self.voice_client_id,
+                                                  'voice', call['call_id'], tool=name):
+                    return
+                message = f'{kind} access is unavailable for this request.'
+            except ValueError:
+                message = f'The {kind.lower()} request was invalid.'
+            try:
+                self.voice.desktop_result(call['call_id'], message)
+            except (ValueError, queue.Full):
+                pass
+            return
+        try:
+            actions = actions_from(call)
+            if self.desktop_task is not None or self.local_pending is not None:
+                raise ValueError('desktop task active')
+            self.begin_desktop(actions, self.voice_client_id, 'voice', call['call_id'])
+        except ValueError:
+            try:
+                self.voice.desktop_result(call['call_id'], 'This desktop request could not be started.')
+            except (ValueError, queue.Full):
+                pass
+
+    def start_codex_action(self, generation, call):
         if not self.voice_journal_allowed or not self.voice_turn_heard:
             self.reply_journal('Ask Des again in a fresh voice request.', call['call_id'], None)
             return
         words, call_id = call['utterance'], call['call_id']
-        matches = self.store.recall(words)
+        if not self.voice.request_current(call_id, words):
+            self.reply_journal('Ask Des again in a fresh voice request.', call_id, None)
+            return
         request = self.voice_user_request
+        tools = [tool for tool, _, _ in self.voice_tools]
+        desktop = self.voice_client_id is not None and self.config['desktop_enabled']
+        context = {'conversation':list(self.voice_transcripts)[-8:],
+                   'workspace':self.instructions(desktop=True, projects=bool(self.projects.list_projects()), journal=True)} if desktop else {}
+        matches = self.store.recall(words) if not desktop else []
         def work():
-            from codex_journal import journal_action
+            from codex_journal import desktop_action, journal_action
             try:
-                result = journal_action(words, matches)
+                if desktop:
+                    result = desktop_action(words, tools, context, call['observations'], call.get('image'))
+                else:
+                    result = journal_action(words, matches)
             except Exception:
                 result = None
-            self.results.put(('codex_journal_result', (generation, request, call_id, words, result)))
-        threading.Thread(target=work, daemon=True, name='des-voice-journal').start()
+            self.results.put(('codex_action_result', (generation, request, call_id, words, result)))
+        threading.Thread(target=work, daemon=True, name='des-voice-request').start()
 
-    def finish_codex_journal(self, generation, request, call_id, words, result):
+    def finish_codex_action(self, generation, request, call_id, words, result):
         if generation != self.voice_generation or not self.voice_active or not self.voice_journal_allowed:
             return
-        if (self.voice.journal_current(call_id, words) and request == self.voice_user_request
+        if (self.voice.request_current(call_id, words) and request == self.voice_user_request
                 and self.voice_turn_heard and isinstance(result, dict)):
             name = result.get('name')
-            if name in (recall.TOOL['name'], recall.NOTES['name']):
+            if isinstance(name, str) and any(tool['name'] == name for tool, _, _ in self.voice_tools):
                 try:
-                    args = TOOL_PARSERS[name]({'arguments':json.dumps(result['arguments'])})
-                    self.answer_journal(name, args, words, call_id)
+                    call = {'name':name, 'arguments':json.dumps(result['arguments']), 'call_id':call_id}
+                    self.dispatch_voice_call(call, words)
                     return
                 except (KeyError, TypeError, ValueError, sqlite3.Error):
                     pass
-        self.reply_journal('The requested action was unavailable. No journal change was made.', call_id, None)
+        self.reply_journal('The requested action was unavailable.', call_id, None)
 
     def answer_journal(self, name, request, utterance, call_id, turn=None):
         mode = name == recall.NOTES['name'] and request['action'] in ('automatic_on','automatic_off')
@@ -1431,7 +1486,7 @@ class Service:
             self.busy = False
         current_words = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None) if not turn else None
         stale_codex = (not turn and self.config['voice_provider'] == 'codex'
-                       and not self.voice.journal_current(call_id, utterance))
+                       and not self.voice.request_current(call_id, utterance))
         if stale_codex or self.mode_version != version or (not turn and (self.voice_user_request != fresh
                 or not self.voice_turn_heard or current_words != utterance)):
             self.reply_journal('That memory setting request is no longer current.', call_id, turn)
@@ -1592,8 +1647,8 @@ class Service:
                 self.codex_voices = value
                 self.voice_list_status = 'ready' if value else 'unavailable'
                 self.snapshot()
-            elif kind == 'codex_journal_result':
-                self.finish_codex_journal(*value)
+            elif kind == 'codex_action_result':
+                self.finish_codex_action(*value)
             elif kind == 'automatic_memory':
                 self.finish_memory_job(*value)
             elif kind == 'memory_mode':
@@ -1694,55 +1749,11 @@ class Service:
                 if generation != self.voice_generation or not self.voice_active:
                     continue
                 name = call.get('name')
-                if name == 'des_voice_journal' and self.config['voice_provider'] == 'codex':
-                    self.start_codex_journal(generation, call)
+                if name == 'des_voice_request' and self.config['voice_provider'] == 'codex':
+                    self.start_codex_action(generation, call)
                     continue
-                if name in (recall.TOOL['name'], recall.NOTES['name']) and self.voice_journal_allowed:
-                    utterance = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None)
-                    try:
-                        args = TOOL_PARSERS[name](call)
-                        if not utterance and name == recall.NOTES['name']:
-                            raise recall.NoteError('Ask Des directly before changing memory.')
-                        self.answer_journal(name, args, utterance, call['call_id'])
-                        continue
-                    except (PublicError, recall.NoteError) as error:
-                        summary = str(error)
-                    except (ValueError, sqlite3.Error):
-                        summary = 'The journal lookup was unavailable.'
-                    try:
-                        self.voice.desktop_result(call['call_id'], summary, followup=True)
-                    except (ValueError, queue.Full):
-                        pass
-                    self.snapshot()
-                    continue
-                if self.voice_client_id is None:
-                    continue
-                if name in LOCAL_TOOL_LABELS and name != DESKTOP_TOOL['name']:
-                    kind = LOCAL_TOOL_LABELS[name]
-                    try:
-                        user_text = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None)
-                        parse = TOOL_PARSERS[name]
-                        if user_text and self.begin_local(parse(call), user_text, self.voice_client_id,
-                                                          'voice', call['call_id'], tool=name):
-                            continue
-                        message = f'{kind} access is unavailable for this request.'
-                    except ValueError:
-                        message = f'The {kind.lower()} request was invalid.'
-                    try:
-                        self.voice.desktop_result(call['call_id'], message)
-                    except (ValueError, queue.Full):
-                        pass
-                    continue
-                try:
-                    actions = actions_from(call)
-                    if self.desktop_task is not None or self.local_pending is not None:
-                        raise ValueError('desktop task active')
-                    self.begin_desktop(actions, self.voice_client_id, 'voice', call['call_id'])
-                except ValueError:
-                    try:
-                        self.voice.desktop_result(call['call_id'], 'This desktop request could not be started.')
-                    except (ValueError, queue.Full):
-                        pass
+                words = next((text for role,text in reversed(self.voice_transcripts) if role == 'user'), None)
+                self.dispatch_voice_call(call, words)
             elif kind == 'voice':
                 generation,event = value
                 if generation != self.voice_generation or self.closed:
