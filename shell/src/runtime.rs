@@ -478,7 +478,6 @@ impl eframe::App for App {
         let center = on_screen(frame_layout.center);
         let status_top = screen.bottom() - des_common::STATUS_HEIGHT;
         let keys_top = frame_layout.keyboard.map(|rect| on_screen(rect).top()).unwrap_or(status_top);
-        let mut apps_output = dock::Output::default();
         let mut left_rail_output=None;
         // What the right panel's quick settings asked for, done once the frame is drawn.
         let mut panel_actions: Vec<quick::Action> = Vec::new();
@@ -504,7 +503,7 @@ impl eframe::App for App {
                 let clicks = {
                     let mut band = ui.new_child(egui::UiBuilder::new().max_rect(status).layout(Layout::left_to_right(Align::Center)));
                     band.set_clip_rect(status);
-                    panels::status(&mut band, &theme, &self.mon, state.as_ref(), open, if self.dock.captures_keyboard() { Some("APPS") } else { overlay }, self.notices.count(), self.capture.recording.map(|since| since.elapsed()), self.desktop.as_ref().map_or(des_common::ipc::Hands::Off, |desktop| desktop.hands), Some(&self.tray), self.osk.open, self.quick.open, playing.as_ref().map(|(track, artists)| (track.as_str(), artists.as_str())), clock, self.config.status_island)
+                    panels::status(&mut band, &theme, &self.mon, state.as_ref(), open, if self.dock.chooser_has_keyboard() { Some("APPS") } else { overlay }, self.notices.count(), self.capture.recording.map(|since| since.elapsed()), self.desktop.as_ref().map_or(des_common::ipc::Hands::Off, |desktop| desktop.hands), Some(&self.tray), self.osk.open, self.quick.open, playing.as_ref().map(|(track, artists)| (track.as_str(), artists.as_str())), clock, self.config.status_island)
                 };
                 self.island_room = clicks.centre_room;
                 let (toggled, settings_clicked, music_clicked, notices_clicked, power_clicked, stop_clicked) =
@@ -604,7 +603,10 @@ impl eframe::App for App {
                             if let Some(rect)=rect {
                                 let clicked=if panel==des_common::Panel::Left && !self.capture.marking() {
                                     let vitals=crate::dock::Vitals{cpu:self.mon.cpu_hist.back().copied().unwrap_or(0.0),memory:self.mon.mem_used as f32*100.0/self.mon.mem_total.max(1) as f32,failed:self.mon.failed_units.len()};
-                                    let rail=frame_region(ui,rect,vec2(0.0,0.0),Layout::top_down(Align::Center),|ui|self.dock.rail_on(ui,state.as_ref(),&theme,Some(&vitals)));
+                                    let rail=frame_region(ui,rect,vec2(0.0,0.0),Layout::top_down(Align::Center),|ui| {
+                                        if self.display_dock.is_some() { self.dock.clear_rail(); ui.disable(); }
+                                        self.dock.rail_on(ui,state.as_ref(),&self.config.dock_pins,&theme,Some(&vitals))
+                                    });
                                     left_rail_output=Some(rail.output);rail.expand
                                 } else {frame_region(ui,rect,vec2(0.0,0.0),Layout::top_down(Align::Center),|ui|panels::collapsed_rail(ui,&theme,panel))};
                                 if clicked {match &self.desktop {Some(_)=>command=Some(Command::TogglePanel(panel)),None=>self.local_panels.toggle(panel)}}
@@ -800,9 +802,7 @@ impl eframe::App for App {
                 self.quick_action(ctx, action);
             }
         }
-        if let Some(rail)=left_rail_output {
-            if rail.action.is_some() || rail.overlay.is_some() {apps_output=rail;}
-        }
+        if left_rail_output.is_none() { self.dock.clear_rail(); }
         if let Some(command) = command { self.send(command); }
         let explanation = self.terminal_tabs_mut().find_map(TermTab::take_explain_output);
         if let Some(output) = explanation {
@@ -838,7 +838,7 @@ impl eframe::App for App {
         if self.capture.marking() { self.dock.reset(); }
         let dock = display_dock_keys.and_then(|keys| {
             self.show_display_dock(ctx, &theme, state.as_ref(), keys)
-        }).unwrap_or(apps_output);
+        }).or(left_rail_output).unwrap_or_default();
         let dock_area = dock.overlay.map(|rect| (
             rect.left().floor() as i32, rect.top().floor() as i32,
             rect.width().ceil() as i32 + 1, rect.height().ceil() as i32 + 1,
@@ -1217,7 +1217,7 @@ impl App {
         happenings.tick(self.mon.power, quiet);
         let blip = happenings.blip().map(|(blip, left)| { ctx.request_repaint_after(left); blip });
         let (task, watching) = (happenings.task(), happenings.watching());
-        let holder = panels::holder(if self.dock.captures_keyboard() { Some("APPS") } else { overlay }, state);
+        let holder = panels::holder(if self.dock.chooser_has_keyboard() { Some("APPS") } else { overlay }, state);
         let feed = island::Feed {
             holder,
             apps: state.map(|state| state.app_count()),

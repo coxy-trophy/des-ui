@@ -497,7 +497,7 @@ impl App {
                 self.send(command);
             }
             dock::Action::Launcher => self.toggle_launcher(),
-            dock::Action::Unavailable(name) => self.notices.post("Application unavailable", &format!("{name} is no longer installed. Right-click it in Apps to unpin it."),false),
+            dock::Action::Unavailable(name) => self.notices.post("Application unavailable", &format!("{name} is no longer installed. Right-click its dock icon to unpin it."),false),
             dock::Action::Launch(entry) => {
                 self.launcher.open=false;
                 self.settings.open=false;self.files_browser=None;
@@ -516,7 +516,7 @@ impl App {
                     self.notices.post("Could not open application", &format!("{}: {error}",entry.name),true);
                 }
             }
-            action @ (dock::Action::Pin(_,_) | dock::Action::MovePin(_,_)) => {
+            action @ (dock::Action::Pin(_,_) | dock::Action::MovePin(_,_) | dock::Action::DropPin { .. }) => {
                 let mut pins=self.config.dock_pins.clone();
                 match action {
                     dock::Action::Pin(id,true) if !id.is_empty() && !pins.contains(&id) && pins.len()<128 => pins.push(id),
@@ -525,6 +525,12 @@ impl App {
                         if let Some(index)=pins.iter().position(|pin| pin==&id) {
                             let next=if left { index.saturating_sub(1) } else { (index+1).min(pins.len()-1) };
                             pins.swap(index,next);
+                        }
+                    }
+                    dock::Action::DropPin { source, target } => {
+                        if let (Some(from), Some(to)) = (pins.iter().position(|id| *id == source), pins.iter().position(|id| *id == target)) {
+                            let moved = pins.remove(from);
+                            pins.insert(to, moved);
                         }
                     }
                     _ => {}

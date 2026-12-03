@@ -1241,7 +1241,7 @@ impl Settings {
         });
         ui.add_space(26.0);
 
-        heading(ui, "APPLICATIONS", "Running and pinned apps live in the right panel’s Apps tab. Configure application switching in Keyboard shortcuts.");
+        heading(ui, "APPLICATIONS", "Right-click an app in the left dock to pin or unpin it. Drag favorites to change their order.");
         if switch_row(ui,theme,"Show windows while dragging","Hold over a window to open it, then drop inside. Applies to desktop data drags.",config.drag_overview) {
             changes.push(Change::Set("drag_overview",Some(if config.drag_overview {"off"}else{"on"}.into())));
         }

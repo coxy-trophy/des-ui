@@ -1,4 +1,6 @@
 //! Native left-dock application controls and secondary-display app chooser.
+mod rail_menu;
+use rail_menu::{RailMenu, FavoriteDrag};
 use crate::{app_icons::IconCache, apps::{self, AppEntry}, theme::Theme, ui::{self}};
 use des_common::ipc::{Command, DesktopState};
 use eframe::egui::{self, Align2, Key, Modifiers, Rect, Sense, vec2};
@@ -74,6 +76,7 @@ pub enum Action {
     Unavailable(String),
     Pin(String, bool),
     MovePin(String, bool),
+    DropPin { source: String, target: String },
 }
 #[derive(Default)]
 pub struct Output {pub action:Option<Action>,pub overlay:Option<Rect>,pub keyboard:bool}
@@ -101,20 +104,22 @@ pub struct Dock {
     display: usize,
     page: usize,
     composing: bool,
-    rail_popup: Option<egui::Id>,
+    rail_menu: Option<RailMenu>,
+    pending_favorite: Option<String>,
 }
 impl Default for Dock {
     fn default() -> Self {
-        Self { entries:Vec::new(), scan:None, scanned:None, icons:IconCache::new(), motion:Motion::default(), menu_open:false, selection:0, selection_key:None, revealed_selection:None, coverage:None, search:String::new(), expanded:HashSet::new(), selected_window:None, display:0, page:0, composing:false, rail_popup:None }
+        Self { entries:Vec::new(), scan:None, scanned:None, icons:IconCache::new(), motion:Motion::default(), menu_open:false, selection:0, selection_key:None, revealed_selection:None, coverage:None, search:String::new(), expanded:HashSet::new(), selected_window:None, display:0, page:0, composing:false, rail_menu:None, pending_favorite:None }
     }
 }
 impl Dock {
     pub fn reveal_keyboard(&mut self) { self.revealed_selection=None;self.selected_window=None; self.motion.keyboard=true; self.motion.closing_keyboard=false; }
     pub fn dismiss_keyboard(&mut self,ctx:&egui::Context) {
-        self.motion.dismiss();self.menu_open=false;
+        self.motion.dismiss();self.menu_open=false;self.clear_rail();
         ctx.memory_mut(|m|{m.close_popup();m.surrender_focus(egui::Id::new(("app-panel",self.display)).with("search"));});
     }
-    pub fn captures_keyboard(&self) -> bool { self.motion.keyboard || self.motion.closing_keyboard || self.menu_open }
+    pub fn chooser_has_keyboard(&self) -> bool { self.motion.keyboard || self.motion.closing_keyboard || self.menu_open }
+    pub fn captures_keyboard(&self) -> bool { self.chooser_has_keyboard() || self.rail_menu.is_some() }
     /// Underlying shell screens render first, but must not consume dock/menu keys.
     pub fn reserve_keyboard(&self, ctx:&egui::Context) -> Vec<egui::Event> {
         if !self.captures_keyboard() { return Vec::new(); }
@@ -128,7 +133,7 @@ impl Dock {
             keys
         })
     }
-    pub fn reset(&mut self) { self.motion=Motion::default(); self.menu_open=false; self.coverage=None; }
+    pub fn reset(&mut self) { self.motion=Motion::default(); self.menu_open=false; self.coverage=None; self.clear_rail(); }
     fn refresh(&mut self, ctx:&egui::Context) {
         if let Some(scan) = &self.scan {
             match scan.try_recv() {
@@ -144,19 +149,28 @@ impl Dock {
             self.scan=Some(rx);
         }
     }
-    /// Compact running-app dock in the collapsed left column. Blank space is
+    /// Favorite and running-app dock in the collapsed left column. Blank space is
     /// deliberately left without an interaction target; expansion is click-only.
-    pub fn rail_on(&mut self,ui:&mut egui::Ui,state:Option<&DesktopState>,theme:&Theme,vitals:Option<&Vitals>)->RailOutput {
+    pub fn rail_on(&mut self,ui:&mut egui::Ui,state:Option<&DesktopState>,pins:&[String],theme:&Theme,vitals:Option<&Vitals>)->RailOutput {
         let ctx=ui.ctx().clone();self.refresh(&ctx);
         let empty=DesktopState::default();let state=state.unwrap_or(&empty);
-        let all=items_on(&self.entries,&[],state,None);
+        let all=items_on(&self.entries,pins,state,None);
         let body=ui.max_rect();
         let header=(body.height()*0.4).min(164.0);let base_footer=(body.height()*0.3).min(88.0);
         let vitals_height=if vitals.is_some()&&body.height()>=480.0 {78.0}else{0.0};let footer=base_footer+vitals_height;
         let slot=44.0_f32.min((body.height()-header-footer).max(1.0));
         let capacity=((body.height()-header-footer)/slot).floor().max(1.0) as usize;
         let tile=|top:f32,height:f32|Rect::from_min_size(egui::pos2(body.left()+4.0,top),vec2((body.width()-8.0).max(1.0),height.max(1.0)));
-        let mut result=RailOutput::default();let mut seen_popup=false;let mut owns_popup=false;
+        let mut result = RailOutput::default();
+        let mut requested_menu = None;
+        let mut hovered = None;
+        if self.scanned.is_some() {
+            if let Some(id) = self.pending_favorite.take() {
+                if let Some(item) = all.iter().find(|item| item.id.as_ref() == Some(&id)) {
+                    self.rail_click(item, state, &mut requested_menu, &mut result.output);
+                }
+            }
+        }
         let expand=tile(body.top()+4.0,(header-8.0).min(36.0));
         let response=ui.interact(expand,ui.id().with("left-dock-expand"),Sense::click());
         if response.hovered(){ui.painter().rect_filled(expand,ui::CONTROL_RADIUS,theme.tint());}
@@ -175,12 +189,24 @@ impl Dock {
         }
         for (n,item) in all.iter().take(capacity).enumerate() {
             let rect=tile(body.top()+header+n as f32*slot,(slot-4.0).min(40.0));
-            let response=ui.interact(rect,ui.id().with(("left-running-app",item_key(item))),Sense::click());
+            let favorite = item.id.as_ref().filter(|id| pins.contains(id));
+            let sense = if favorite.is_some() { Sense::click_and_drag() } else { Sense::click() };
+            let response = ui.interact(rect, ui.id().with(("left-running-app",item_key(item))), sense)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if n > 0 && n == pins.len() {
+                let y = rect.top() - 2.0;
+                ui.painter().hline(rect.x_range().shrink(5.0), y, egui::Stroke::new(1.0_f32, ui::LINE_STRONG));
+            }
             let active=state.focus.is_some_and(|index|item.windows.contains(&index));
-            if response.hovered()||active {ui.painter().rect_filled(rect,ui::CONTROL_RADIUS,theme.tint());}
+            let pending = favorite.is_some() && favorite == self.pending_favorite.as_ref();
+            if active || pending || response.hovered() || response.is_pointer_button_down_on() {
+                let fill = if response.is_pointer_button_down_on() { theme.main.gamma_multiply(0.28) }
+                    else if active || pending { theme.tint() } else { ui::TRACK };
+                ui.painter().rect_filled(rect, ui::CONTROL_RADIUS, fill);
+            }
             self.icons.paint(ui,Rect::from_center_size(rect.center(),vec2(26.0_f32.min(rect.width()),26.0_f32.min(rect.height()))),item.entry.and_then(|i|self.entries[i].icon.as_deref()));
             if active {ui.painter().rect_filled(Rect::from_min_size(rect.left_top()+vec2(-3.0,5.0),vec2(2.0,(rect.height()-10.0).max(1.0))),1.0,theme.main);}
-            ui.painter().circle_filled(rect.center_bottom()+vec2(0.0,-2.0),1.5,if active{theme.main}else{ui::SECONDARY});
+            if !item.windows.is_empty() { ui.painter().circle_filled(rect.center_bottom()+vec2(0.0,-2.0),1.5,if active{theme.main}else{ui::SECONDARY}); }
             if item.windows.len()>1 {
                 let count=if item.windows.len()>9 {"9+".to_owned()}else{item.windows.len().to_string()};
                 let width=if item.windows.len()>9 {22.0}else{16.0};
@@ -191,28 +217,28 @@ impl Dock {
             }
             // Attention occupies the opposite corner so it never obscures the count.
             if item.windows.iter().any(|&i|state.apps[i].urgent) {ui.painter().circle_filled(rect.left_top()+vec2(3.0,3.0),2.5,theme.main);}
-            let window_label=format!("{} · {} {}",item.label,item.windows.len(),if item.windows.len()==1 {"window"}else{"windows"});
-            response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,&window_label));
-            let popup=ui.id().with(("left-app-windows",item_key(item)));
-            if self.rail_popup==Some(popup){seen_popup=true;}
-            if response.clicked()&&item.windows.len()==1 {self.motion.dismiss();result.output.action=Some(activation(0,item,&self.entries,state));}
-            if response.secondary_clicked() || (response.clicked()&&item.windows.len()>1) {self.motion.dismiss();ctx.memory_mut(|m|m.toggle_popup(popup));self.rail_popup=Some(popup);seen_popup=true;}
-            if let Some(area)=egui::popup_below_widget(ui,popup,&response,egui::PopupCloseBehavior::CloseOnClickOutside,|ui|{
-                ui.set_width(280.0);ui.label(&item.label);
-                egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{
-                    for &index in &item.windows {
-                        let app=&state.apps[index];
-                        if ui::button(ui,theme,&format!("{} · W{} · D{}",crate::panels::truncate(&app.title,34),app.workspace+1,app.screen+1),None,false).clicked(){result.output.action=Some(Action::Command(Command::Activate(index)));ui.close_menu();}
+            let label = format!("{} · {}", item.label, rail_menu::status(item, favorite.is_some(), self.scanned.is_some()));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+            if let Some(id) = favorite {
+                response.dnd_set_drag_payload(FavoriteDrag(id.clone()));
+                if let Some(drag) = response.dnd_hover_payload::<FavoriteDrag>() {
+                    if let Some(source) = pins.iter().position(|pin| pin == &drag.0).filter(|&i| i != n) {
+                        let y = if source < n { rect.bottom() } else { rect.top() };
+                        ui.painter().hline(rect.x_range(), y, egui::Stroke::new(2.0_f32, theme.main));
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if response.dnd_release_payload::<FavoriteDrag>().is_some() {
+                            result.output.action = Some(Action::DropPin { source: drag.0.clone(), target: id.clone() });
+                        }
                     }
-                });
-                if let Some(entry)=item.entry {if ui::button(ui,theme,"Open new window",None,false).clicked(){result.output.action=Some(Action::Launch(self.entries[entry].clone()));ui.close_menu();}}
-                ui.min_rect()
-            }) {owns_popup=true;popup_shape(ui.ctx(),area);result.output.overlay=Some(area.expand(10.0));}
-            if !self.motion.keyboard {
-                response.on_hover_ui(|ui|{
-                    ui.set_max_width(280.0);ui.label(&window_label);ui.label(group_detail(item,state,0));
-                    if !owns_popup {popup_shape(ui.ctx(),ui.min_rect());result.output.overlay=Some(ui.min_rect().expand(10.0));}
-                });
+                }
+            }
+            if response.secondary_clicked() {
+                requested_menu = Some(RailMenu::Actions(item_key(item)));
+            } else if response.clicked() {
+                self.rail_click(item, state, &mut requested_menu, &mut result.output);
+            }
+            if response.hovered() && !ctx.input(|i| i.pointer.any_down()) {
+                hovered = Some((rect, item));
             }
         }
         let footer_control=if all.len()>capacity {((base_footer-4.0)/2.0).clamp(1.0,36.0)}else{(base_footer-4.0).clamp(1.0,36.0)};
@@ -222,25 +248,45 @@ impl Dock {
             let y=rect.bottom()+4.0;
             ui.painter().line_segment([egui::pos2(body.left()+12.0,y),egui::pos2(body.right()-12.0,y)],egui::Stroke::new(1.0_f32,ui::LINE));
         }
-        if all.len()>capacity {
-            let rect=tile(body.bottom()-base_footer,footer_control);
-            let response=ui.put(rect,egui::Button::new("···").frame(false)).on_hover_text("More running applications");
-            let popup=ui.id().with("left-dock-overflow");if self.rail_popup==Some(popup){seen_popup=true;}
-            if response.clicked(){self.motion.dismiss();ctx.memory_mut(|m|m.toggle_popup(popup));self.rail_popup=Some(popup);seen_popup=true;}
-            if let Some(area)=egui::popup_below_widget(ui,popup,&response,egui::PopupCloseBehavior::CloseOnClickOutside,|ui|{
-                ui.set_width(280.0);
-                egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{for item in all.iter().skip(capacity){for &index in &item.windows {
-                    let app=&state.apps[index];if ui::button(ui,theme,&format!("{} · {}",item.label,crate::panels::truncate(&app.title,30)),None,false).clicked(){result.output.action=Some(Action::Command(Command::Activate(index)));ui.close_menu();}
-                }}});ui.min_rect()
-            }) {owns_popup=true;popup_shape(ui.ctx(),area);result.output.overlay=Some(area.expand(10.0));}
+        let overflow = tile(body.bottom()-base_footer, footer_control);
+        if all.len() > capacity {
+            let response = ui.put(overflow, egui::Button::new("···").frame(false));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More apps"));
+            if response.on_hover_text("More apps").clicked() {
+                requested_menu = Some(RailMenu::Overflow);
+            }
         }
         let launcher=tile(body.bottom()-footer_control-2.0,footer_control);
         let response=ui.interact(launcher,ui.id().with("left-dock-launcher"),Sense::click());
         ui::paint_icon(ui.painter(),launcher.shrink(5.0),ui::Icon::Apps,if response.hovered(){theme.main}else{ui::SECONDARY},false);
         if response.clicked(){self.motion.dismiss();result.output.action=Some(Action::Launcher);}
         response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,"Open applications"));response.on_hover_text("Open applications");
-        if !seen_popup {if let Some(id)=self.rail_popup.take(){ctx.memory_mut(|m|{if m.is_popup_open(id){m.close_popup();}});}}
-        result.output.keyboard=owns_popup;
+        if result.expand || result.output.action.is_some() {
+            self.rail_menu = None;
+        } else if let Some(request) = requested_menu {
+            self.pending_favorite = None;
+            self.rail_menu = (self.rail_menu.as_ref() != Some(&request)).then_some(request);
+        }
+        if let Some(menu) = self.rail_menu.clone() {
+            let position = menu.item().and_then(|key| all.iter().position(|item| item_key(item) == key));
+            let available = match &menu {
+                RailMenu::Overflow => all.len() > capacity,
+                RailMenu::Windows(_) => position.is_some_and(|n| all[n].windows.len() >= 2),
+                RailMenu::Actions(_) => position.is_some(),
+            };
+            if available {
+                let anchor = position.filter(|n| *n < capacity)
+                    .map(|n| tile(body.top()+header+n as f32*slot, (slot-4.0).min(40.0))).unwrap_or(overflow);
+                self.show_rail_menu(ui, theme, menu, anchor, &all, position, capacity, pins, state, &mut result.output);
+            } else {
+                self.rail_menu = None;
+            }
+        } else if let Some((rect, item)) = hovered {
+            if result.output.action.is_none() && !self.motion.keyboard && !ctx.input(|i| i.pointer.any_released()) {
+                result.output.overlay = rail_menu::hover_label(ui, rect, item, item.id.as_ref().is_some_and(|id| pins.contains(id)), self.scanned.is_some());
+            }
+        }
+        result.output.keyboard = self.rail_menu.is_some();
         result
     }
 
@@ -503,6 +549,32 @@ mod tests {
     fn window(id:&str, title:&str) -> AppInfo {
         AppInfo { app_id:id.into(), title:title.into(), screen:0, place:Place::Main, workspace:0, pinned:false,urgent:false, dialog: false }
     }
+    #[test]
+    fn a_favorite_clicked_during_the_initial_scan_opens_once_when_resolved() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx, None, None);
+        let pins = vec!["editor.desktop".to_string()];
+        let state = DesktopState::default();
+        let mut dock = Dock::default();
+        let (send, receive) = mpsc::sync_channel(1);
+        dock.scan = Some(receive);
+        let mut output = Output::default();
+        let unresolved = items_on(&[], &pins, &state, None);
+        dock.rail_click(&unresolved[0], &state, &mut None, &mut output);
+        assert!(output.action.is_none());
+        send.send(vec![entry(&pins[0], None)]).unwrap();
+        let mut launches = Vec::new();
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let result = dock.rail_on(ui, Some(&state), &pins, &Theme::load("signal"), None);
+                    if let Some(Action::Launch(app)) = result.output.action { launches.push(app.desktop_id); }
+                });
+            });
+        }
+        assert_eq!(launches, pins);
+    }
+
     #[test]
     fn the_attention_dot_breathes_but_never_vanishes(){
         assert_eq!(attention_alpha(12.3,false),1.0);
@@ -792,7 +864,7 @@ fn vitals_corner(ui:&mut egui::Ui,theme:&Theme,rect:egui::Rect,vitals:&Vitals)->
                 let input=egui::RawInput{screen_rect:Some(Rect::from_min_size(pos2(0.0,0.0),vec2(600.0,600.0))),time:Some(frame as f64*0.05),events,..Default::default()};
                 let _=ctx.run(input,|ctx|{egui::CentralPanel::default().show(ctx,|ui|{
                     let mut rail=ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(0.0,0.0),vec2(44.0,500.0))));
-                    expanded|=dock.rail_on(&mut rail,Some(&state()),&Theme::load("signal"),None).expand;
+                    expanded|=dock.rail_on(&mut rail,Some(&state()),&[],&Theme::load("signal"),None).expand;
                 });});
             }
             assert_eq!(expanded,wanted,"expansion ownership at y={y}");
@@ -806,18 +878,9 @@ fn vitals_corner(ui:&mut egui::Ui,theme:&Theme,rect:egui::Rect,vitals:&Vitals)->
             let input=egui::RawInput{screen_rect:Some(Rect::from_min_size(pos2(0.0,0.0),vec2(600.0,600.0))),time:Some(time),events:vec![egui::Event::PointerMoved(pos2(22.0,y))],..Default::default()};
             let _=ctx.run(input,|ctx|{egui::CentralPanel::default().show(ctx,|ui|{
                 let mut rail=ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(0.0,0.0),vec2(44.0,500.0))));
-                hover.push(dock.rail_on(&mut rail,Some(&state()),&Theme::load("signal"),None).expand);
+                hover.push(dock.rail_on(&mut rail,Some(&state()),&[],&Theme::load("signal"),None).expand);
             });});
         }
         assert!(hover.iter().all(|expanded| !expanded),"hover must never open the system panel");
     }
-}
-
-/// An egui pop-up or tooltip around `content`: its frame is the content and the menu
-/// margin, rounded like menus. Noted for the compositor (material::record), which
-/// then shows applications past its corners.
-fn popup_shape(ctx:&egui::Context,content:egui::Rect){
-    let margin=ctx.style().spacing.menu_margin;
-    let frame=egui::Rect::from_min_max(content.min-egui::vec2(margin.left as f32,margin.top as f32),content.max+egui::vec2(margin.right as f32,margin.bottom as f32));
-    crate::material::record(ctx,frame,ui::CONTROL_RADIUS);
 }
