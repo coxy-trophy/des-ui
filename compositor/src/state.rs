@@ -671,9 +671,16 @@ impl DesComp {
         }
         // Applications out of view are kept ticking slowly: enough that none waits
         // forever for a chance to draw, without having them all render at full rate.
-        for app in self.apps.iter().filter(|app| app.place == Place::Hidden) {
-            let preview=self.overview.as_ref().is_some_and(|overview|overview.layout.thumbs.iter().any(|(window,_,_)|window==&app.window));
-            app.window.send_frame(&output,elapsed,Some(if preview {Duration::ZERO}else{Duration::from_secs(1)}),|_,_|preview.then(||output.clone()));
+        for app in &self.apps {
+            if self.space.element_location(&app.window).is_some() { continue; }
+            // A window on another workspace can still have the Main or Side place.
+            // Give its preview frame callbacks for as long as it is pictured.
+            let preview = self.overview.as_ref().is_some_and(|overview|
+                overview.layout.thumbs.iter().any(|(window, _, _)| window == &app.window));
+            if preview || app.place == Place::Hidden {
+                let interval = if preview { Duration::ZERO } else { Duration::from_secs(1) };
+                app.window.send_frame(&output, elapsed, Some(interval), |_, _| preview.then(|| output.clone()));
+            }
         }
         if let Some(icon)=self.drag_icon.as_ref() {
             smithay::desktop::utils::send_frames_surface_tree(icon,&output,elapsed,Some(Duration::ZERO),|_,_|Some(output.clone()));
