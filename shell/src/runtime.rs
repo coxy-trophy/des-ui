@@ -478,7 +478,6 @@ impl eframe::App for App {
         let center = on_screen(frame_layout.center);
         let status_top = screen.bottom() - des_common::STATUS_HEIGHT;
         let keys_top = frame_layout.keyboard.map(|rect| on_screen(rect).top()).unwrap_or(status_top);
-        let mut apps_output = dock::Output::default();
         let mut left_rail_output=None;
         // What the right panel's quick settings asked for, done once the frame is drawn.
         let mut panel_actions: Vec<quick::Action> = Vec::new();
@@ -804,9 +803,6 @@ impl eframe::App for App {
             }
         }
         if left_rail_output.is_none() { self.dock.clear_rail(); }
-        if let Some(rail)=left_rail_output {
-            if rail.action.is_some() || rail.overlay.is_some() {apps_output=rail;}
-        }
         if let Some(command) = command { self.send(command); }
         let explanation = self.terminal_tabs_mut().find_map(TermTab::take_explain_output);
         if let Some(output) = explanation {
@@ -842,7 +838,7 @@ impl eframe::App for App {
         if self.capture.marking() { self.dock.reset(); }
         let dock = display_dock_keys.and_then(|keys| {
             self.show_display_dock(ctx, &theme, state.as_ref(), keys)
-        }).unwrap_or(apps_output);
+        }).or(left_rail_output).unwrap_or_default();
         let dock_area = dock.overlay.map(|rect| (
             rect.left().floor() as i32, rect.top().floor() as i32,
             rect.width().ceil() as i32 + 1, rect.height().ceil() as i32 + 1,
