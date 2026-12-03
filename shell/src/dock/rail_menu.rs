@@ -129,22 +129,38 @@ fn row(ui: &mut Ui, theme: &Theme, title: &str, detail: Option<&str>) -> Respons
 }
 
 fn window_rows(ui: &mut Ui, theme: &Theme, state: &DesktopState, item: &Item) -> Option<Action> {
+    let elsewhere = item
+        .windows
+        .iter()
+        .any(|&i| state.apps[i].workspace != state.workspace);
+    let other_display = item.windows.iter().any(|&i| state.apps[i].screen != 0);
     for &index in &item.windows {
         let app = &state.apps[index];
-        let mut location = format!("Workspace {}", app.workspace + 1);
-        if state.screens > 1 {
-            location.push_str(&format!(" · Display {}", app.screen + 1));
+        let mut details = Vec::new();
+        if elsewhere {
+            details.push(format!("Workspace {}", app.workspace + 1));
+        }
+        if other_display {
+            details.push(format!("Display {}", app.screen + 1));
         }
         if state.focus == Some(index) {
-            location.push_str(" · Active");
+            details.push("Active window".into());
         }
+        let location = details.join(" · ");
         let title = if app.title.trim().is_empty() {
             &item.label
         } else {
             &app.title
         };
         if ui
-            .push_id((index, title), |ui| row(ui, theme, title, Some(&location)))
+            .push_id((index, title), |ui| {
+                row(
+                    ui,
+                    theme,
+                    title,
+                    (!location.is_empty()).then_some(location.as_str()),
+                )
+            })
             .inner
             .clicked()
         {

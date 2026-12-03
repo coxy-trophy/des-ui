@@ -118,7 +118,8 @@ impl Dock {
         self.motion.dismiss();self.menu_open=false;self.clear_rail();
         ctx.memory_mut(|m|{m.close_popup();m.surrender_focus(egui::Id::new(("app-panel",self.display)).with("search"));});
     }
-    pub fn captures_keyboard(&self) -> bool { self.motion.keyboard || self.motion.closing_keyboard || self.menu_open || self.rail_menu.is_some() }
+    pub fn chooser_has_keyboard(&self) -> bool { self.motion.keyboard || self.motion.closing_keyboard || self.menu_open }
+    pub fn captures_keyboard(&self) -> bool { self.chooser_has_keyboard() || self.rail_menu.is_some() }
     /// Underlying shell screens render first, but must not consume dock/menu keys.
     pub fn reserve_keyboard(&self, ctx:&egui::Context) -> Vec<egui::Event> {
         if !self.captures_keyboard() { return Vec::new(); }
@@ -197,9 +198,10 @@ impl Dock {
                 ui.painter().hline(rect.x_range().shrink(5.0), y, egui::Stroke::new(1.0_f32, ui::LINE_STRONG));
             }
             let active=state.focus.is_some_and(|index|item.windows.contains(&index));
-            if active || response.hovered() || response.is_pointer_button_down_on() {
+            let pending = favorite.is_some() && favorite == self.pending_favorite.as_ref();
+            if active || pending || response.hovered() || response.is_pointer_button_down_on() {
                 let fill = if response.is_pointer_button_down_on() { theme.main.gamma_multiply(0.28) }
-                    else if active { theme.tint() } else { ui::TRACK };
+                    else if active || pending { theme.tint() } else { ui::TRACK };
                 ui.painter().rect_filled(rect, ui::CONTROL_RADIUS, fill);
             }
             self.icons.paint(ui,Rect::from_center_size(rect.center(),vec2(26.0_f32.min(rect.width()),26.0_f32.min(rect.height()))),item.entry.and_then(|i|self.entries[i].icon.as_deref()));
@@ -262,11 +264,17 @@ impl Dock {
         if result.expand || result.output.action.is_some() {
             self.rail_menu = None;
         } else if let Some(request) = requested_menu {
+            self.pending_favorite = None;
             self.rail_menu = (self.rail_menu.as_ref() != Some(&request)).then_some(request);
         }
         if let Some(menu) = self.rail_menu.clone() {
             let position = menu.item().and_then(|key| all.iter().position(|item| item_key(item) == key));
-            if position.is_some() || (menu == RailMenu::Overflow && all.len() > capacity) {
+            let available = match &menu {
+                RailMenu::Overflow => all.len() > capacity,
+                RailMenu::Windows(_) => position.is_some_and(|n| all[n].windows.len() >= 2),
+                RailMenu::Actions(_) => position.is_some(),
+            };
+            if available {
                 let anchor = position.filter(|n| *n < capacity)
                     .map(|n| tile(body.top()+header+n as f32*slot, (slot-4.0).min(40.0))).unwrap_or(overflow);
                 self.show_rail_menu(ui, theme, menu, anchor, &all, position, capacity, pins, state, &mut result.output);

@@ -239,7 +239,8 @@ favorites followed by other running applications, grouped by app. Right-click an
 app to pin or unpin it. Drag a favorite onto another favorite or use Move up and
 Move down. Closing its last window keeps its slot. A click opens a closed
 favorite, focuses a single window, or lists the windows of a group. Overflow
-apps have the same controls under More apps. The compact vertical clock stays above the apps. Click the clock or top expand
+apps have the same controls under More apps. The compact vertical clock stays
+above the apps. Click the clock or top expand
 control to open the full system panel. Hover never expands it. Explicit saved
 panel choices are kept.
 
@@ -251,8 +252,8 @@ their names and shortcuts on hover; status icons keep their readings.
 The launcher also offers app pinning. Its favorites and the dock share saved
 desktop entries. **Super+D** (or **Ctrl+Alt+D**) opens the overview on the primary
 display. On an extended display the shortcut opens its window and favorite
-chooser on the primary shell. Launcher and Apps use installed icons; missing icons use a
-generic app symbol.
+chooser on the primary shell. The launcher and dock use installed icons and
+show a generic app symbol when artwork is missing.
 
 ## Quick settings
 
