@@ -1099,11 +1099,15 @@ impl WorkspacePage {
     }
 }
 
+/// Which windows a dock preview request can include on the primary display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfScope { Local, AllDisplays }
+
 /// A message from the compositor to the shell.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// The compositor supports live dock previews and drag destinations.
-    WindowShelf,
+    WindowShelf(ShelfScope),
     State(DesktopState),
     PanelSlide(Option<crate::frame::PanelSlide>),
     /// The dock keyboard shortcut was pressed.
@@ -1291,7 +1295,8 @@ impl Event {
         if let Some(screen)=line.trim_end().strip_prefix("dock-screen ") { return screen.parse::<usize>().ok().filter(|s|*s<32).map(Event::DockOn); }
 
         match line.trim_end_matches('\n') {
-            "window-shelf" => return Some(Event::WindowShelf),
+            "window-shelf" => return Some(Event::WindowShelf(ShelfScope::Local)),
+            "window-shelf-global" => return Some(Event::WindowShelf(ShelfScope::AllDisplays)),
             "dock" => return Some(Event::Dock),
             "launcher" => return Some(Event::Launcher),
             "primary-terminal" => return Some(Event::Workspace(WorkspacePage::Terminal, 0)),
@@ -1484,8 +1489,9 @@ pub enum Command {
     /// Open the overview on the display under the pointer, or close it.
     Overview,
     Snap,
-    /// Show this application ID on a display; identity is never a stale window index.
-    AppWindows(usize, Vec<String>),
+    /// Show matching windows on the specified display. None shows all matching
+    /// windows on the primary dock and requires the window-shelf-global capability.
+    AppWindows(Option<usize>, Vec<String>),
 }
 
 /// At most this many files go in one drag.
@@ -1605,7 +1611,7 @@ impl Command {
             Command::Unpin => "unpin\n".to_string(),
             Command::Overview => "overview\n".to_string(),
             Command::Snap => "snap\n".to_string(),
-            Command::AppWindows(screen, ids) => format!("app-windows {screen} {}\n", ids.iter().map(|id|if id.is_empty(){"-".into()}else{id.bytes().map(|b|format!("{b:02x}")).collect::<String>()}).collect::<Vec<_>>().join(":")),
+            Command::AppWindows(screen, ids) => format!("app-windows {} {}\n", screen.map_or_else(|| "all".into(), |screen| screen.to_string()), ids.iter().map(|id|if id.is_empty(){"-".into()}else{id.bytes().map(|b|format!("{b:02x}")).collect::<String>()}).collect::<Vec<_>>().join(":")),
             Command::Overlay(None) => "overlay none\n".to_string(),
             Command::Overlay(Some((x, y, w, h))) => format!("overlay {x} {y} {w} {h}\n"),
             Command::DragFiles(uris) => format!("drag-files {}\n", uris.join("\t")),
@@ -1646,7 +1652,10 @@ impl Command {
         }
         if let Some(rest) = line.strip_prefix("app-windows ") {
             let mut words = rest.split_whitespace();
-            let screen = words.next()?.parse::<usize>().ok().filter(|n| *n < 32)?;
+            let screen = match words.next()? {
+                "all" => None,
+                n => Some(n.parse::<usize>().ok().filter(|n| *n < 32)?),
+            };
             let encoded = words.next()?;
             if words.next().is_some() || encoded.len()>3072 {return None;}
             let mut ids=Vec::new();
@@ -2424,14 +2433,18 @@ mod window_shelf_tests {
     use super::*;
     #[test]
     fn chooser_requests_preserve_group_identity_and_reject_untrusted_input() {
-        let request=Command::AppWindows(1,vec!["org.browser.Browser".into(),"browser-beta".into(),"アプリ".into()]);
+        let request=Command::AppWindows(Some(1),vec!["org.browser.Browser".into(),"browser-beta".into(),"アプリ".into()]);
         assert_eq!(Command::decode(request.encode().trim_end()),Some(request));
-        assert_eq!(Command::decode("app-windows 0 -"),Some(Command::AppWindows(0,vec![String::new()])));
+        let all = Command::AppWindows(None, vec!["browser".into()]);
+        assert_eq!(all.encode(), "app-windows all 62726f77736572\n");
+        assert_eq!(Command::decode(&all.encode()), Some(all));
+        assert_eq!(Command::decode("app-windows 0 -"),Some(Command::AppWindows(Some(0),vec![String::new()])));
         for bad in ["app-windows 32 61","app-windows 0 zz","app-windows 0 0","app-windows 0 0a","app-windows 0 ff","app-windows 0 61 extra","app-windows 0 :61"] {
             assert_eq!(Command::decode(bad),None,"{bad}");
         }
         assert_eq!(Command::decode(&format!("app-windows 0 {}","61".repeat(513))),None);
-        assert_eq!(Event::decode("window-shelf\n"),Some(Event::WindowShelf));
+        assert_eq!(Event::decode("window-shelf\n"),Some(Event::WindowShelf(ShelfScope::Local)));
+        assert_eq!(Event::decode("window-shelf-global\n"), Some(Event::WindowShelf(ShelfScope::AllDisplays)));
     }
     #[test]
     fn new_preview_modes_keep_bounded_layout_roundtrips() {

@@ -238,7 +238,8 @@ The left monitoring panel defaults to collapsed. Its rail becomes a dock of
 favorites followed by other running applications, grouped by app. Right-click an
 app to pin or unpin it. Drag a favorite onto another favorite or use Move up and
 Move down. Closing its last window keeps its slot. A click opens a closed
-favorite, focuses a single window, or lists the windows of a group. Overflow
+favorite, focuses a single window, or shows live previews of its open windows.
+Click a preview to switch to that window, even on another workspace or display. Overflow
 apps have the same controls under More apps. The compact vertical clock stays
 above the apps. Click the clock or top expand
 control to open the full system panel. Hover never expands it. Explicit saved

@@ -2,7 +2,7 @@
 mod rail_menu;
 use rail_menu::{RailMenu, FavoriteDrag};
 use crate::{app_icons::IconCache, apps::{self, AppEntry}, theme::Theme, ui::{self}};
-use des_common::ipc::{Command, DesktopState};
+use des_common::ipc::{Command, DesktopState, ShelfScope};
 use eframe::egui::{self, Align2, Key, Modifiers, Rect, Sense, vec2};
 
 #[cfg(test)]
@@ -88,6 +88,7 @@ pub struct RailOutput {pub output:Output,pub expand:bool}
 pub struct Vitals { pub cpu: f32, pub memory: f32, pub failed: usize }
 
 pub struct Dock {
+    pub window_shelf: Option<ShelfScope>,
     entries: Vec<AppEntry>,
     scan: Option<Receiver<Vec<AppEntry>>>,
     scanned: Option<Instant>,
@@ -109,7 +110,7 @@ pub struct Dock {
 }
 impl Default for Dock {
     fn default() -> Self {
-        Self { entries:Vec::new(), scan:None, scanned:None, icons:IconCache::new(), motion:Motion::default(), menu_open:false, selection:0, selection_key:None, revealed_selection:None, coverage:None, search:String::new(), expanded:HashSet::new(), selected_window:None, display:0, page:0, composing:false, rail_menu:None, pending_favorite:None }
+        Self { window_shelf:None, entries:Vec::new(), scan:None, scanned:None, icons:IconCache::new(), motion:Motion::default(), menu_open:false, selection:0, selection_key:None, revealed_selection:None, coverage:None, search:String::new(), expanded:HashSet::new(), selected_window:None, display:0, page:0, composing:false, rail_menu:None, pending_favorite:None }
     }
 }
 impl Dock {
@@ -330,8 +331,12 @@ impl Dock {
                 }
             }
             if escape {self.dismiss_keyboard(&ctx);ctx.memory_mut(|m|m.surrender_focus(id.with("search")));}
-            if enter {key_action=all.get(self.selection).map(|item| {
-                self.selected_window.and_then(|n|item.windows.get(n)).map_or_else(||activation(display,item,&self.entries,state),|&index|Action::Command(Command::Activate(index)))
+            if enter {key_action=all.get(self.selection).and_then(|item| {
+                if let Some(&index) = self.selected_window.and_then(|n| item.windows.get(n)) {
+                    Some(Action::Command(Command::Activate(index)))
+                } else {
+                    self.panel_activation(display, item, state)
+                }
             });}
         }
         let mut close_clicked=false;
@@ -407,8 +412,11 @@ impl Dock {
 
                 if response.clicked() {
                     self.selection=n;self.selected_window=None;
-                    if item.windows.len()>1 {let key=item_key(item);if !self.expanded.remove(&key){self.expanded.insert(key);}}
-                    else {output.action=Some(activation(display,item,&self.entries,state));}
+                    output.action = self.activation(display, item, state);
+                    if output.action.is_none() {
+                        let key = item_key(item);
+                        if !self.expanded.remove(&key) { self.expanded.insert(key); }
+                    }
                 }
                 if let Some(menu)=response.context_menu(|ui| {
                     ui.label(&item.label);
@@ -423,7 +431,7 @@ impl Dock {
                         }
                     }
                     if !item.windows.is_empty() && ui.button("Show window controls").clicked(){self.expanded.insert(item_key(item));ui.close_menu();}
-                    if !item.windows.is_empty() && ui.button("Preview windows").clicked(){output.action=Some(activation(display,item,&self.entries,state));ui.close_menu();}
+                    if !item.windows.is_empty() && ui.button("Preview windows").clicked(){output.action=self.panel_activation(display,item,state);ui.close_menu();}
                 }){menu_open=true;popup_area=Some(popup_area.map_or(menu.response.rect,|r|r.union(menu.response.rect)));}
             }
                 if let Some(window_n)=visible_window {
@@ -493,14 +501,6 @@ impl Dock {
         self.revealed_selection=Some((self.selection,self.selected_window,body.width().to_bits()));
         self.selection_key=all.get(self.selection).map(item_key);
         self.menu_open=menu_open;
-        if let Some(Action::Command(Command::AppWindows(_,ids)))=&output.action {
-            let capable=ctx.data(|data|data.get_temp::<bool>(egui::Id::new("window-shelf-capable"))).unwrap_or(false);
-            let spans_displays=state.apps.iter().any(|app|ids.contains(&app.app_id) && app.screen!=display);
-            if !capable || spans_displays {
-                for item in &all {if item.windows.iter().any(|&w|ids.contains(&state.apps[w].app_id)){self.expanded.insert(item_key(item));}}
-                output.action=None;
-            }
-        }
         if output.action.is_some(){self.motion.dismiss();search.surrender_focus();}
         output.keyboard=self.motion.keyboard || self.menu_open;
         self.coverage=Some(body);
@@ -525,17 +525,36 @@ fn group_detail(item:&Item,state:&DesktopState,display:usize)->String {
     format!("{} {} · {}",item.windows.len(),if item.windows.len()==1{"window"}else{"windows"},places.join(", "))
 }
 
-fn activation(display:usize,item:&Item,entries:&[AppEntry],state:&DesktopState)->Action {
-    match item.windows.as_slice() {
-        [] => item.entry.map_or_else(|| Action::Unavailable(item.label.clone()), |entry| Action::Launch(entries[entry].clone())),
-        [window] => Action::Command(Command::Activate(*window)),
-        [_,..] => {
-            let mut ids=Vec::new();
-            for index in &item.windows {if let Some(app)=state.apps.get(*index) {if !ids.contains(&app.app_id){ids.push(app.app_id.clone());}}}
-            let command=Command::AppWindows(display,ids);
-            if command.encode().len()>3500 {Action::Unavailable("This application reports too many distinct identities to preview safely".into())}
-            else {Action::Command(command)}
-        },
+impl Dock {
+    /// None asks the caller to show the complete title list on its own surface.
+    fn activation(&self, display: usize, item: &Item, state: &DesktopState) -> Option<Action> {
+        match item.windows.as_slice() {
+            [] => Some(item.entry.map_or_else(|| Action::Unavailable(item.label.clone()), |i| Action::Launch(self.entries[i].clone()))),
+            [window] => Some(Action::Command(Command::Activate(*window))),
+            _ => {
+                let support = self.window_shelf?;
+                let scope = if display == 0 && support == ShelfScope::AllDisplays {
+                    None
+                } else {
+                    Some(display)
+                };
+                let mut ids = Vec::new();
+                for &index in &item.windows {
+                    let app = state.apps.get(index)?;
+                    if scope.is_some_and(|local| app.screen != local) { return None; }
+                    if !ids.contains(&app.app_id) { ids.push(app.app_id.clone()); }
+                }
+                let command = Command::AppWindows(scope, ids);
+                // The wire format bounds each ID as well as the whole request.
+                Command::decode(&command.encode()).map(Action::Command)
+            }
+        }
+    }
+
+    fn panel_activation(&mut self, display: usize, item: &Item, state: &DesktopState) -> Option<Action> {
+        let action = self.activation(display, item, state);
+        if action.is_none() { self.expanded.insert(item_key(item)); }
+        action
     }
 }
 
@@ -573,6 +592,42 @@ mod tests {
             });
         }
         assert_eq!(launches, pins);
+    }
+
+    #[test]
+    fn grouped_click_uses_all_aliases_and_never_shows_a_partial_shelf() {
+        let pins = vec!["editor.desktop".to_string()];
+        let mut state = DesktopState { screens: 2, apps: vec![
+            window("Editor", "Draft"), window("editor.desktop", "Preferences"),
+            window("", "Unnamed A"), window("", "Unnamed B"),
+        ], ..Default::default() };
+        state.apps[1].screen = 1;
+        state.apps[1].dialog = true;
+        let all = items_on(&[], &pins, &state, None);
+        assert_eq!(all[0].windows, [0, 1]);
+        assert_eq!(all[1].windows, [2]);
+        assert_eq!(all[2].windows, [3]);
+        let mut dock = Dock::default();
+        for support in [None, Some(ShelfScope::Local), Some(ShelfScope::AllDisplays)] {
+            dock.window_shelf = support;
+            let mut menu = None;
+            let mut output = Output::default();
+            dock.rail_click(&all[0], &state, &mut menu, &mut output);
+            if support == Some(ShelfScope::AllDisplays) {
+                assert!(menu.is_none());
+                assert!(matches!(output.action, Some(Action::Command(Command::AppWindows(None, ids)))
+                    if ids == ["Editor", "editor.desktop"]));
+            } else {
+                assert!(output.action.is_none());
+                assert!(matches!(menu, Some(RailMenu::Windows(_))));
+            }
+        }
+        state.apps[0].screen = 1;
+        assert!(matches!(dock.activation(1, &all[0], &state),
+            Some(Action::Command(Command::AppWindows(Some(1), ids))) if ids.len() == 2));
+        state.apps[0].app_id = "x".repeat(513);
+        assert!(dock.panel_activation(1, &all[0], &state).is_none());
+        assert!(dock.expanded.contains(&item_key(&all[0])));
     }
 
     #[test]
@@ -642,9 +697,10 @@ mod shelf_behavior_tests {
         let app=|id:&str,title:&str,workspace|AppInfo{app_id:id.into(),title:title.into(),workspace,screen:0,place:Place::Main,pinned:false,urgent:false, dialog: false};
         let state=DesktopState{apps:vec![app("browser","First",0),app("browser-beta","Second",3)],focus:Some(0),..Default::default()};
         let group=Item{id:None,label:"Browser".into(),entry:None,windows:vec![0,1]};
-        assert!(matches!(activation(0,&group,&[],&state),Action::Command(Command::AppWindows(0,ids)) if ids==["browser","browser-beta"]));
+        let dock = Dock { window_shelf: Some(ShelfScope::Local), ..Default::default() };
+        assert!(matches!(dock.activation(0,&group,&state),Some(Action::Command(Command::AppWindows(Some(0),ids))) if ids==["browser","browser-beta"]));
         let single=Item{windows:vec![1],..group};
-        assert!(matches!(activation(0,&single,&[],&state),Action::Command(Command::Activate(1))));
+        assert!(matches!(dock.activation(0,&single,&state),Some(Action::Command(Command::Activate(1)))));
     }
 
 }

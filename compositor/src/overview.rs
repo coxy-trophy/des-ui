@@ -254,6 +254,8 @@ pub struct Overview {
     pub layout: Layout,
     /// A press on a workspace's empty ground, to go there when let go.
     pub pressed_workspace: Option<usize>,
+    /// Keep the pressed preview stable if another window closes or the grid reflows.
+    pressed_window: Option<Window>,
     told: Option<String>,
     ground_id: Id,
     strip_id: Id,
@@ -276,6 +278,7 @@ impl Overview {
             drag: None,
             layout: Layout::default(),
             pressed_workspace: None,
+            pressed_window: None,
             told: None,
             ground_id: Id::new(),
             strip_id: Id::new(),
@@ -301,7 +304,11 @@ impl Overview {
 
     /// The picture under `pos`, by its place in the list.
     pub fn thumb_at(&self, pos: Point<f64, Logical>) -> Option<usize> {
-        self.layout.thumbs.iter().position(|(_, _, rect)| rect.to_f64().contains(pos))
+        self.layout.thumbs.iter().position(|(_, _, rect)| {
+            let mut card = *rect;
+            if self.kind == OverviewKind::Windows { card.size.h += LABEL; }
+            card.to_f64().contains(pos)
+        })
     }
 
     pub fn workspace_at(&self, pos: Point<f64, Logical>) -> Option<usize> {
@@ -405,7 +412,9 @@ where
             return;
         }
         let target = Rectangle::new(rect.loc.to_f64() + offset, rect.size.to_f64());
-        let from = space.element_location(window).map(|loc| Rectangle::new(loc, window.geometry().size).to_f64());
+        let from = space.element_location(window)
+            .filter(|loc| overview.kind != OverviewKind::Windows || overview.layout.display.contains(*loc))
+            .map(|loc| Rectangle::new(loc, window.geometry().size).to_f64());
         let (rect, alpha) = match from {
             Some(from) => (between(from, target, open), 1.0),
             None => (between(shrunk(target, 0.9), target, open), open as f32),
@@ -456,7 +465,7 @@ where
         },
         OverviewKind::Switcher | OverviewKind::Windows => {
             if let Some(strip) = overview.layout.strip {
-                let primary = Some(output_geo.loc);
+                let primary = Some(overview.layout.display.loc);
                 let lifted = crate::toast::elements(renderer, &mut crate::toast::IslandShader::default(), &[], shell, Some(strip), primary, &overview.strip_id, output_geo.loc, scale);
                 if lifted.is_empty() {
                     elements.push(C::from(SolidColorRenderElement::new(
@@ -551,9 +560,17 @@ impl DesComp {
         self.begin_overview(Overview::new(OverviewKind::Switcher, screen, order, selected, self.motions.enabled, Instant::now()));
     }
 
-    pub fn open_app_windows(&mut self, screen:usize, ids:&[String]) {
+    pub fn open_app_windows(&mut self, scope: Option<usize>, ids: &[String]) {
+        let screen = scope.unwrap_or(0);
         if !self.may_open_overview() || screen>=self.screens.len() || self.drag_session.is_some() { return; }
-        let order=self.recency.sort(&self.apps.iter().filter(|app| app.screen==screen && ids.contains(&crate::policy::window_app_id(&app.window)))
+        let order=self.recency.sort(&self.apps.iter()
+            .filter(|app| scope.is_none_or(|display| app.screen == display))
+            .filter(|app| {
+                let mut id = crate::policy::window_app_id(&app.window);
+                // Compare the identity as published in DesktopState.
+                id.retain(|c| !c.is_control());
+                ids.contains(&id)
+            })
             .map(|app|app.window.clone()).collect::<Vec<_>>());
         if order.is_empty() { return; }
         self.begin_overview(Overview::new(OverviewKind::Windows,screen,order,0,self.motions.enabled,Instant::now()));
@@ -724,11 +741,11 @@ impl DesComp {
         };
         match key {
             OverviewKey::Close => {
-                if overview.kind==OverviewKind::Windows {
+                if overview.kind == OverviewKind::Windows && overview.screen != 0 {
                     let screen=overview.screen;
                     self.close_overview_now();
-                    self.dock_keyboard=true;
-                    self.dock_keyboard_screen=screen;
+                    self.dock_keyboard=false;
+                    self.dock_keyboard_screen=0;
                     self.arrange();
                     self.tell(des_common::ipc::Event::dock_on(screen));
                 } else { self.close_overview(); }
@@ -828,6 +845,22 @@ impl DesComp {
         let Some(overview) = self.overview.as_mut() else {
             return;
         };
+        if overview.kind == OverviewKind::Windows {
+            let thumb = overview.thumb_at(pos);
+            let window = thumb.map(|i| overview.layout.thumbs[i].0.clone());
+            if pressed {
+                overview.pressed_window = window;
+                if let Some(i) = thumb { overview.selected = i; self.refresh_overview(); }
+            } else {
+                let started = overview.pressed_window.take();
+                if let Some(i) = thumb {
+                    if started == window { self.choose(i); }
+                } else if started.is_none() {
+                    self.close_overview();
+                }
+            }
+            return;
+        }
         if pressed {
             overview.pressed_workspace = None;
             match overview.thumb_at(pos) {
