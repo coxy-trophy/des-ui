@@ -34,6 +34,8 @@ const ALERT_HINT_FOR: Duration = Duration::from_secs(2);
 const HOVER_OPEN: Duration = Duration::from_millis(300);
 /// How long a press is held before it opens the island instead of clicking.
 const HOLD_OPEN: Duration = Duration::from_millis(450);
+const SWIPE_THRESHOLD: f32 = 44.0;
+const SCROLL_THRESHOLD: f32 = 48.0;
 /// An island the pointer opened closes this long after the pointer leaves it.
 const LEAVE_CLOSE: Duration = Duration::from_millis(600);
 const ARRIVING_HEIGHT: f32 = 52.0;
@@ -77,6 +79,9 @@ pub enum Mode {
     /// Something under way with its progress: a download.
     Task,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HiddenActivity { Music, Task }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Card {
@@ -177,6 +182,15 @@ fn mode(facts: Facts, open: Option<Card>) -> Mode {
         return Mode::Waiting;
     }
     Mode::Resting
+}
+
+fn mode_with_hidden(mut facts: Facts, open: Option<Card>, hidden: Option<HiddenActivity>) -> Mode {
+    if hidden == Some(HiddenActivity::Music) {
+        facts.music = false;
+        if open == Some(Card::Music) { return mode(facts, None); }
+    }
+    if hidden == Some(HiddenActivity::Task) { facts.task = false; }
+    mode(facts, open)
 }
 
 /// Keep recording reachable even when the main capsule shows an alert or meter.
@@ -404,9 +418,37 @@ pub struct Island {
     hover_blocked: bool,
     /// A held press opened it: the click its release makes is not a click.
     held: bool,
+    /// One transient slot. A bool task fact cannot distinguish consecutive tasks;
+    /// a hidden task stays hidden until the task fact goes false.
+    hidden: Option<HiddenActivity>,
+    scroll_accum: f32,
+    scroll_latched: bool,
+    after_scroll_hide: bool,
+    scroll_quiet_since: Option<Instant>,
+    drag_origin: Option<Pos2>,
+    drag_consumed: bool,
+    last_rect: Option<Rect>,
 }
 
 impl Island {
+    fn hide_presented(&mut self, facts: Facts, current: Option<Mode>) {
+        let showing = current.unwrap_or_else(|| mode_with_hidden(facts, self.open, self.hidden));
+        let hidden = match showing {
+            Mode::Music | Mode::MusicOpen => Some(HiddenActivity::Music),
+            Mode::Task => Some(HiddenActivity::Task),
+            _ => None,
+        };
+        if let Some(hidden) = hidden && self.hidden.is_none() {
+            self.hidden = Some(hidden);
+            if hidden == HiddenActivity::Music && self.open == Some(Card::Music) {
+                self.close();
+            }
+            self.hover_since = None;
+            self.hover_blocked = true;
+            self.held = true;
+        }
+    }
+
     /// Shuts the card, if it is open.
     pub fn close(&mut self) {
         self.open = None;
@@ -454,6 +496,44 @@ impl Island {
             }
             _ => self.paused_since = None,
         }
+        if self.hidden == Some(HiddenActivity::Music) && !facts.music { self.hidden = None; }
+        if self.hidden == Some(HiddenActivity::Task) && !facts.task { self.hidden = None; }
+        // Accumulate small touchpad deltas and latch until the burst goes quiet.
+        let scroll_y = ctx.input(|input| {
+            if input.pointer.hover_pos().is_some_and(|at| self.last_rect.is_some_and(|rect| rect.contains(at))) {
+                input.smooth_scroll_delta.y
+            } else { 0.0 }
+        });
+        if scroll_y.abs() > 0.0 {
+            self.scroll_accum += scroll_y;
+            if !self.scroll_latched && self.scroll_accum.abs() >= SCROLL_THRESHOLD {
+                self.scroll_latched = true;
+                if self.scroll_accum < 0.0 {
+                    self.hide_presented(facts, self.mode);
+                    self.after_scroll_hide = true;
+                    self.scroll_quiet_since = None;
+                } else {
+                    self.hidden = None;
+                    self.hover_blocked = true;
+                    self.hover_since = None;
+                }
+            }
+        } else {
+            self.scroll_accum = 0.0;
+            self.scroll_latched = false;
+        }
+        if scroll_y.abs() > 0.0 {
+            self.scroll_quiet_since = None;
+        } else if self.after_scroll_hide {
+            let quiet_since = *self.scroll_quiet_since.get_or_insert_with(Instant::now);
+            if quiet_since.elapsed() >= HOVER_OPEN {
+                self.after_scroll_hide = false;
+                self.hover_blocked = false;
+                self.hover_since = None;
+            } else {
+                ctx.request_repaint_after(HOVER_OPEN - quiet_since.elapsed());
+            }
+        }
         let ended = match self.open {
             Some(Card::Music) => !facts.music,
             Some(Card::Recording) => !facts.recording,
@@ -470,11 +550,13 @@ impl Island {
                 Mode::Recording
             }
         } else {
-            mode(facts, self.open)
+            mode_with_hidden(facts, self.open, self.hidden)
         };
         let note = feed.note(mode);
         let card = Card::for_mode(mode, note);
-        let secondary = secondary(facts, mode, room.width());
+        let mut secondary_facts = facts;
+        if self.hidden == Some(HiddenActivity::Music) { secondary_facts.music = false; }
+        let secondary = secondary(secondary_facts, mode, room.width());
         let reserve = secondary.map_or(0.0, |(_, width)| width + CHIP_GAP);
         let hand_width = REST_HEIGHT + CHIP_GAP;
         let hands = feed.hands != des_common::ipc::Hands::Off && room.width() - reserve >= REST_HEIGHT + hand_width;
@@ -527,7 +609,32 @@ impl Island {
                 ui.set_clip_rect(rect.expand(24.0));
                 let identity = (mode, note.map(notify::Notice::key), note.is_some() && feed.private);
                 ui.allocate_space(rect.size());
-                let response = ui.interact(rect, ui.id().with(identity), Sense::click());
+                let response = ui.interact(rect, ui.id().with(identity), Sense::click_and_drag());
+                let (pressed, down, at) = ui.input(|input| (
+                    input.pointer.button_pressed(egui::PointerButton::Primary),
+                    input.pointer.button_down(egui::PointerButton::Primary),
+                    input.pointer.interact_pos(),
+                ));
+                if pressed && at.is_some_and(|at| rect.contains(at)) {
+                    self.drag_origin = at;
+                    self.drag_consumed = false;
+                }
+                if down && let (Some(origin), Some(at)) = (self.drag_origin, at) {
+                    let dx = at.x - origin.x;
+                    if !self.drag_consumed && dx.abs() >= SWIPE_THRESHOLD && dx.abs() > (at.y - origin.y).abs() {
+                        self.drag_consumed = true;
+                        self.held = true;
+                        let inward = if origin.x < rect.center().x { dx > 0.0 } else { dx < 0.0 };
+                        if inward {
+                            self.hide_presented(facts, Some(mode));
+                        } else {
+                            self.hidden = None;
+                            self.hover_blocked = true;
+                            self.hover_since = None;
+                        }
+                    }
+                }
+                if !down && self.drag_origin.take().is_some() { self.drag_consumed = false; }
                 let radius = radius_of(rect.size());
                 let line = match (&mode, &feed.blip) {
                     (Mode::Blip, Some(blip)) => blip_colour(blip, theme.main).gamma_multiply(0.55),
@@ -551,7 +658,7 @@ impl Island {
                 }
                 // Pressed and held: it opens, and the release is not a click.
                 let held_for = ui.input(|input| input.pointer.press_start_time().map(|start| input.time - start)).unwrap_or(0.0);
-                if self.open.is_none() && response.is_pointer_button_down_on() && let Some(card) = card {
+                if self.open.is_none() && !self.drag_consumed && response.is_pointer_button_down_on() && let Some(card) = card {
                     if held_for >= HOLD_OPEN.as_secs_f64() {
                         self.open_now(card, false);
                         self.held = true;
@@ -609,6 +716,8 @@ impl Island {
         if !on_main {
             self.hover_blocked = false;
             self.hover_since = None;
+            self.after_scroll_hide = false;
+            self.scroll_quiet_since = None;
         }
         if self.open.is_none() && on_main && !self.hover_blocked
             && !ctx.input(|input| input.pointer.any_down()) && let Some(card) = card
@@ -679,6 +788,7 @@ impl Island {
         if facts.recording || facts.arriving || feed.song.as_ref().is_some_and(|song| song.playing) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        self.last_rect = Some(rect);
         (rect, deed)
     }
 
@@ -1211,10 +1321,21 @@ mod tests {
         width: f32,
         events: Vec<egui::Event>,
     ) -> (Rect, Deed, egui::FullOutput) {
+        frame_at(island, ctx, feed, width, events, None)
+    }
+
+    fn frame_at(
+        island: &mut Island,
+        ctx: &egui::Context,
+        feed: &Feed,
+        width: f32,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+    ) -> (Rect, Deed, egui::FullOutput) {
         let room = Rect::from_min_size(pos2(20.0, 270.0), vec2(width, REST_HEIGHT));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(width + 40.0, 340.0));
         let mut drawn = None;
-        let output = ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+        let output = ctx.run(egui::RawInput { screen_rect: Some(screen), events, time, ..Default::default() }, |ctx| {
             drawn = Some(island.show(ctx, &Theme::load("signal"), room, feed, false));
         });
         let (rect, deed) = drawn.unwrap();
@@ -1252,6 +1373,85 @@ mod tests {
         assert_eq!(mode(Facts { music: true, ..download }, None), Mode::Music);
         assert_eq!(click(Mode::Blip, None), Click::Nothing);
         assert!(Card::for_mode(Mode::Task, None).is_none());
+    }
+
+    #[test]
+    fn hidden_activity_is_transient_and_does_not_change_its_fact() {
+        let facts = Facts { music: true, recording: true, task: true, ..Default::default() };
+        let mut island = Island::default();
+        island.hide_presented(facts, Some(Mode::Music));
+        assert_eq!(island.hidden, Some(HiddenActivity::Music));
+        assert_eq!(mode_with_hidden(facts, None, island.hidden), Mode::Recording);
+        assert_eq!(secondary(Facts { music: false, ..facts }, Mode::RecordingOpen, 500.0), None);
+        assert!(facts.music && facts.task);
+        island.hidden = None;
+        island.hide_presented(Facts::default(), Some(Mode::Resting));
+        assert_eq!(island.hidden, None);
+        island.hide_presented(facts, Some(Mode::Task));
+        assert_eq!(mode_with_hidden(facts, None, island.hidden), Mode::Music);
+        assert!(facts.task);
+    }
+
+    #[test]
+    fn vertical_scroll_hides_once_per_burst_and_up_restores() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx, None, None);
+        let mut island = Island::default();
+        let mut feed = example_feed();
+        feed.song = Some(example_song());
+        island.open_now(Card::Music, true);
+        let wheel = |y| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, y),
+            modifiers: egui::Modifiers::NONE,
+        };
+        let horizontal = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(-60.0, 0.0),
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (rect, _, _) = frame(&mut island, &ctx, &feed, 500.0, vec![]);
+        assert_eq!(island.open, Some(Card::Music));
+        let pointer = pos2(rect.center().x, rect.center().y);
+        frame(&mut island, &ctx, &feed, 500.0, vec![egui::Event::PointerMoved(pointer), horizontal]);
+        assert_eq!(island.hidden, None, "horizontal-only scrolling is ignored");
+        frame(&mut island, &ctx, &feed, 500.0, vec![wheel(-6.0)]);
+        for _ in 0..6 { frame(&mut island, &ctx, &feed, 500.0, vec![wheel(-6.0)]); }
+        assert_eq!(island.hidden, None);
+        frame(&mut island, &ctx, &feed, 500.0, vec![wheel(-6.0)]);
+        assert_eq!(island.hidden, Some(HiddenActivity::Music));
+        assert!(island.open.is_none());
+        assert_eq!(island.mode, Some(Mode::Resting));
+        // A second delta in the same burst cannot hide a back-to-back task.
+        feed.task = Some(Task { title: "Download".into(), detail: String::new(), progress: None });
+        let rest_pointer = island.last_rect.unwrap().center();
+        frame(&mut island, &ctx, &feed, 500.0, vec![egui::Event::PointerMoved(rest_pointer), wheel(-6.0)]);
+        assert_eq!(island.hidden, Some(HiddenActivity::Music));
+        frame(&mut island, &ctx, &feed, 500.0, vec![]);
+        for _ in 0..8 { frame(&mut island, &ctx, &feed, 500.0, vec![wheel(6.0)]); }
+        assert_eq!(island.hidden, None);
+        assert_eq!(island.mode, Some(Mode::Music));
+        feed.song = None;
+        frame(&mut island, &ctx, &feed, 500.0, vec![]);
+        assert_eq!(island.hidden, None, "suppression clears when music ends");
+    }
+
+    #[test]
+    fn slow_inward_swipe_cancels_hold_and_does_not_click() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx, None, None);
+        let mut island = Island::default();
+        let mut feed = example_feed();
+        feed.song = Some(example_song());
+        let (rect, _, _) = frame_at(&mut island, &ctx, &feed, 500.0, vec![], Some(0.0));
+        let start = pos2(rect.left() + 8.0, rect.center().y);
+        frame_at(&mut island, &ctx, &feed, 500.0, vec![egui::Event::PointerMoved(start), pointer_button(start, true)], Some(0.1));
+        let end = start + vec2(60.0, 0.0);
+        frame_at(&mut island, &ctx, &feed, 500.0, vec![egui::Event::PointerMoved(end)], Some(0.7));
+        let (_, deed, _) = frame_at(&mut island, &ctx, &feed, 500.0, vec![pointer_button(end, false)], Some(0.8));
+        assert_eq!(island.hidden, Some(HiddenActivity::Music));
+        assert!(island.open.is_none());
+        assert_eq!(deed, Deed::Nothing);
     }
 
     #[test]
