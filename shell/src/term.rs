@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use blocks::Block;
 
 mod wheel;
+mod mouse;
 mod links;
 mod completion;
 mod search;
@@ -115,12 +116,40 @@ pub struct TermLook {
     pub bold_bright: bool,
     /// Copy text as soon as it is selected.
     pub copy_on_select: bool,
+    pub terminal_sounds: bool,
+}
+
+#[derive(Default)]
+struct Sounds {
+    bell: bool,
+    submitted: bool,
+    last: Option<Instant>,
+}
+
+impl vt100::Callbacks for Sounds {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell = true;
+    }
+}
+
+impl Sounds {
+    // Coalesce bursts of BEL, do not replay a hidden pane's stale effects.
+    fn take(&mut self, enabled: bool, now: Instant) -> Option<&'static str> {
+        let bell = std::mem::take(&mut self.bell);
+        let submitted = std::mem::take(&mut self.submitted);
+        if !enabled || !(bell || submitted)
+            || self.last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(350)) {
+            return None;
+        }
+        self.last = Some(now);
+        Some(if bell { "bell.oga" } else { "audio-volume-change.oga" })
+    }
 }
 
 pub struct TermTab {
     pub persistent_id: Option<String>,
     pane_pid: Option<u32>,
-    parser: vt100::Parser,
+    parser: vt100::Parser<Sounds>,
     blocks: blocks::Blocks,
     /// Output of one command, chosen from the gutter, as absolute lines.
     block_selection: Option<(u64, u64)>,
@@ -137,6 +166,7 @@ pub struct TermTab {
     ctx: egui::Context,
     size: (u16, u16),
     wheel: wheel::WheelState,
+    mouse: mouse::MouseState,
     input_this_frame: bool,
     completion_dismissed: Option<String>,
     completion_index: usize,
@@ -268,7 +298,7 @@ impl TermTab {
         Ok(TermTab {
             persistent_id: None,
             pane_pid: None,
-            parser: vt100::Parser::new(rows, cols, scrollback),
+            parser: vt100::Parser::new_with_callbacks(rows, cols, scrollback, Sounds::default()),
             blocks: blocks::Blocks::new(scrollback),
             block_selection: None,
             search: search::Search::default(),
@@ -283,6 +313,7 @@ impl TermTab {
             ctx,
             size: (rows, cols),
             wheel: wheel::WheelState::default(),
+            mouse: mouse::MouseState::default(),
             input_this_frame: false,
             completion_dismissed: None,
             completion_index: 0,
@@ -742,6 +773,9 @@ impl TermTab {
                     if crate::shortcuts::matches_event(ctx, "terminal.prompt_next", *key, *modifiers) {
                         self.jump_prompt(false); continue;
                     }
+                    if *key == Key::Enter && !self.parser.screen().alternate_screen() {
+                        self.parser.callbacks_mut().submitted = true;
+                    }
                     if let Some(bytes) = key_bytes(*key, *modifiers, app_cursor) {
                         out.extend_from_slice(&bytes);
                     }
@@ -766,6 +800,9 @@ impl TermTab {
         look: &TermLook,
         focused: bool,
     ) {
+        if let Some(sound) = self.parser.callbacks_mut().take(look.terminal_sounds && focused, Instant::now()) {
+            crate::notify::play(Path::new("/usr/share/sounds/freedesktop/stereo").join(sound).as_path());
+        }
         let mut rect = rect;
         if self.search.open {
             let bar_height = (if rect.width() < 420.0 { 114.0_f32 } else if rect.width() < 700.0 { 76.0 } else { 42.0 }).min(rect.height().max(0.0));
@@ -822,7 +859,24 @@ impl TermTab {
             (row as u16, col as u16)
         };
         let pointer = response.interact_pointer_pos();
-        if response.drag_started() {
+        let reporting = self.mouse.begin(self.parser.screen(), self.search.open);
+        let captured = self.mouse.captured();
+        let mut reports = Vec::new();
+        if reporting {
+            ui.input(|i| {
+                for event in &i.events {
+                    self.mouse.handle(event, response.hovered(), rect, cell_at, i.modifiers, &mut reports);
+                }
+            });
+        }
+        let remote = reporting && (captured || self.mouse.captured() || !reports.is_empty()
+            || ui.input(|i| !i.modifiers.shift && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))));
+        if !reports.is_empty() {
+            self.write(&reports);
+        }
+        if remote {
+            if self.mouse.captured() { self.selection = None; self.block_selection = None; }
+        } else if response.drag_started() {
             self.selection = ui.input(|i| i.pointer.press_origin()).filter(|p| rect.contains(*p))
                 .map(|p| (cell_at(p), cell_at(pointer.unwrap_or(p))));
         } else if response.dragged() {
@@ -855,7 +909,7 @@ impl TermTab {
         // A contextual action uses only the recorded, completed command under
         // the pointer. Full-screen terminal programs keep their own mouse input.
         let command_menu = response.id.with("command-output-menu");
-        if response.secondary_clicked() && !self.parser.screen().alternate_screen() {
+        if !remote && response.secondary_clicked() && !self.parser.screen().alternate_screen() {
             let range = pointer.filter(|p| rect.contains(*p)).and_then(|pos| {
                 let (row, _) = cell_at(pos);
                 let line = self.blocks.top_line(self.parser.screen()) + u64::from(row);
@@ -865,7 +919,7 @@ impl TermTab {
             });
             ui.data_mut(|data| data.insert_temp(command_menu, range));
         }
-        if !self.parser.screen().alternate_screen() {
+        if !remote && !self.parser.screen().alternate_screen() {
             let range = ui.data(|data| data.get_temp::<Option<(u64, u64, Option<(u64, u16)>)>>(command_menu).flatten());
             if let Some((from, to, input)) = range {
                 let candidate = if (response.context_menu_opened() || response.secondary_clicked()) && self.has_empty_shell_prompt() {
@@ -892,8 +946,8 @@ impl TermTab {
                 });
             }
         }
-        // Modifier-click opens links; ordinary dragging continues to select text.
-        if response.hovered() {
+        // Modifier-click opens links when local selection is active.
+        if !remote && response.hovered() {
             if let Some(pos) = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p)) {
                 let (row, col) = cell_at(pos);
                 if let Some(url) = links::at(self.parser.screen(), row, col) {
@@ -907,7 +961,7 @@ impl TermTab {
                 }
             }
         }
-        if response.drag_stopped() && look.copy_on_select {
+        if !remote && response.drag_stopped() && look.copy_on_select {
             if let Some(text) = self.selected_text() {
                 ui.ctx().copy_text(text);
             }
@@ -1416,7 +1470,7 @@ mod tests {
         parser.process(b"|");
         let font = FontId::monospace(size);
         let look = TermLook { font_size: size, line_height: 1.0, cursor: CursorShape::Block,
-            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false };
+            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false, terminal_sounds: false };
         let theme = Theme::load("signal");
         let _ = ctx.run(Default::default(), |ctx| {
             let pixels_per_point = ctx.pixels_per_point();
@@ -1438,7 +1492,7 @@ mod tests {
         let mut parser = vt100::Parser::new(1, 20, 0);
         parser.process(b"\x1b[4m    \x1b[0mX");
         let look = TermLook { font_size: 14.0, line_height: 1.0, cursor: CursorShape::Block,
-            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false };
+            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false, terminal_sounds: false };
         let theme = Theme::load("signal");
         let font = FontId::monospace(14.0);
         let _ = ctx.run(Default::default(), |ctx| ctx.fonts(|fonts| {
@@ -1457,7 +1511,7 @@ mod tests {
         let ctx = egui::Context::default(); crate::ui::install_fonts(&ctx, None, None);
         let parser = vt100::Parser::new(60, 160, 0);
         let look = TermLook { font_size: 14.0, line_height: 1.0, cursor: CursorShape::Block,
-            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false };
+            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false, terminal_sounds: false };
         let theme = Theme::load("signal");
         let font = FontId::monospace(14.0);
         let _ = ctx.run(Default::default(), |ctx| ctx.fonts(|fonts| {
@@ -1485,7 +1539,7 @@ mod tests {
     fn frame(tab: &mut TermTab, ctx: &egui::Context, rect: Rect, events: Vec<Event>, focused: bool, smooth: f32) -> bool {
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 500.0))), events, ..Default::default() };
         let look = TermLook { font_size: 14.0, line_height: 1.0, cursor: CursorShape::Block,
-            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false };
+            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false, terminal_sounds: false };
         let theme = Theme::load("signal");
         let mut hovered = false;
         let _ = ctx.run(input, |ctx| {
@@ -1538,7 +1592,7 @@ mod tests {
         tab.parser.process(b"\x1b[2J\x1b[Hhttps://example.org");
         let pos = rect.min + Vec2::new(GUTTER + 30.0, 5.0);
         let look = TermLook { font_size: 14.0, line_height: 1.0, cursor: CursorShape::Block,
-            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false };
+            cursor_blink: false, cursor_smear: false, bold_bright: true, copy_on_select: false, terminal_sounds: false };
         let theme = Theme::load("signal");
         for ctrl in [false, true] {
             let modifiers = Modifiers { ctrl, ..Modifiers::NONE };
@@ -1601,6 +1655,38 @@ mod tests {
         assert!(frame(&mut tab, &ctx, rect, events, false, 0.0));
         drained(&tab);
         assert_eq!(&*written.lock().unwrap(), b"\x1b[<64;3;2M");
+    }
+
+    #[test]
+    fn terminal_sounds_respect_mute_osc_terminators_and_rate_limits() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 20, 0, Sounds::default());
+        let now = Instant::now();
+        parser.process(b"\x1b]0;title\x07");
+        assert_eq!(parser.callbacks_mut().take(true, now), None);
+        parser.process(b"\x07");
+        assert_eq!(parser.callbacks_mut().take(false, now), None);
+        parser.callbacks_mut().submitted = true;
+        assert_eq!(parser.callbacks_mut().take(true, now), Some("audio-volume-change.oga"));
+        parser.process(b"\x07\x07");
+        assert_eq!(parser.callbacks_mut().take(true, now), None);
+        parser.process(b"\x07");
+        assert_eq!(parser.callbacks_mut().take(true, now + Duration::from_secs(1)), Some("bell.oga"));
+    }
+
+    #[test]
+    fn application_clicks_use_the_terminal_grid_and_release_outside_it() {
+        use std::sync::{Arc, Mutex};
+        let (mut tab, ctx, rect, pos) = terminal_frame_setup();
+        tab.parser.process(b"\x1b[?1000h\x1b[?1006h");
+        let written = Arc::new(Mutex::new(Vec::new()));
+        tab.writer = InputWriter::new(Box::new(Capture(written.clone())));
+        for (pressed, pos) in [(true, pos), (false, Pos2::ZERO)] {
+            frame(&mut tab, &ctx, rect, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }], true, 0.0);
+        }
+        drained(&tab);
+        assert_eq!(&*written.lock().unwrap(), b"\x1b[<0;3;2M\x1b[<0;1;1m");
     }
 
     #[test]

@@ -79,7 +79,7 @@
 //! - `shot <screen|window|region|pick>`, `record <file>` and `record-stop`;
 //! - `reload-input` (the input settings in the configuration file changed) and
 //!   `reload-frame` (the side panel behavior changed);
-//! - `displays-keep`, `displays-revert`, or `displays-apply` followed by one
+//! - `displays-keep`, `displays-revert`, or `displays-apply` (row) / `displays-stack` (column) followed by one
 //!   `<name>=<mode>` per monitor, left to right, with a `*` after the one that is to
 //!   be the main display, then `/<scale>:<turn>:<use>`: the scale in percent, the
 //!   turn in degrees, and `o` for a display of its own, `m` for one mirroring the
@@ -721,6 +721,8 @@ impl Displays {
 /// What the user wants one monitor to do.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayChoice {
+    /// All displays in one request use the same axis.
+    pub stacked: bool,
     pub name: String,
     pub mode: Mode,
     pub main: bool,
@@ -1617,7 +1619,9 @@ impl Command {
             Command::DragFiles(uris) => format!("drag-files {}\n", uris.join("\t")),
             Command::Toast(Some((x, y, w, h))) => format!("toast {x} {y} {w} {h}\n"),
             Command::ApplyDisplays(choices) => {
-                let mut line = "displays-apply".to_string();
+                let mut line = if choices.first().is_some_and(|c| c.stacked) {
+                    "displays-stack"
+                } else { "displays-apply" }.to_string();
                 for choice in choices {
                     let main = if choice.main { "*" } else { "" };
                     line.push_str(&format!(" {}={}{main}/{}", choice.name, choice.mode.encode(), choice.setup.encode()));
@@ -1719,7 +1723,7 @@ impl Command {
             };
             return Some(Command::CompanionWindow { id, screen });
         }
-        if line.split_whitespace().next() == Some("displays-apply") {
+        if let Some(verb @ ("displays-apply" | "displays-stack")) = line.split_whitespace().next() {
             let choices: Option<Vec<DisplayChoice>> = words
                 .skip(1)
                 .map(|word| {
@@ -1733,6 +1737,7 @@ impl Command {
                         None => (mode, false),
                     };
                     Some(DisplayChoice {
+                        stacked: verb == "displays-stack",
                         name: name.to_string(),
                         mode: Mode::decode(mode)?,
                         main,
@@ -2373,13 +2378,17 @@ mod tests {
             Command::Rounded(Vec::new()),
             Command::Rounded(vec![(1500, 52, 380, 120, 14), (1500, 180, 380, 90, 14)]),
             Command::ApplyDisplays(vec![
-                DisplayChoice { name: "eDP-1".into(), mode: mode(1920, 1080, 60052), main: false, setup: Setup::default() },
-                DisplayChoice { name: "HDMI-A-1".into(), mode: mode(3840, 2160, 30000), main: true, setup: Setup { scale: 200, turn: 270, usage: Usage::Off } },
+                DisplayChoice { stacked: true, name: "eDP-1".into(), mode: mode(1920, 1080, 60052), main: true, setup: Setup::default() },
+                DisplayChoice { stacked: true, name: "HDMI-A-1".into(), mode: mode(3840, 2160, 30000), main: false, setup: Setup::default() },
+            ]),
+            Command::ApplyDisplays(vec![
+                DisplayChoice { stacked: false, name: "eDP-1".into(), mode: mode(1920, 1080, 60052), main: false, setup: Setup::default() },
+                DisplayChoice { stacked: false, name: "HDMI-A-1".into(), mode: mode(3840, 2160, 30000), main: true, setup: Setup { scale: 200, turn: 270, usage: Usage::Off } },
             ]),
         ] {
             assert_eq!(Command::decode(command.encode().trim_end()), Some(command));
         }
-        for line in ["displays-apply", "displays-apply eDP-1", "displays-apply eDP-1=big", "displays-keep 1"] {
+        for line in ["displays-stack", "displays-stack eDP-1=bad", "displays-apply", "displays-apply eDP-1", "displays-apply eDP-1=big", "displays-keep 1"] {
             assert_eq!(Command::decode(line), None, "{line}");
         }
         for line in ["activate", "activate -1", "terminal 32", "terminal -1", "close 1 2", "panel top", "split 1"] {

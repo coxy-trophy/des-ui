@@ -15,9 +15,16 @@ url=https://coxy-trophy.github.io/des-ui-apt
 ls "$here"/target/deb/*.deb >/dev/null 2>&1 || { echo "No packages yet: run packaging/build-deb.sh first." >&2; exit 1; }
 gpg --list-secret-keys "$key" >/dev/null 2>&1 || { echo "No signing key called '$key' in your keyring." >&2; exit 1; }
 
-[ -d "$site/.git" ] || git clone https://github.com/coxy-trophy/des-ui-apt.git "$site"
-git -C "$site" pull -q --ff-only 2>/dev/null || true
+[ -e "$site/.git" ] || git clone https://github.com/coxy-trophy/des-ui-apt.git "$site"
+pending=$(git -C "$site" status --porcelain)
+[ -z "$pending" ] || { echo "APT checkout has unrelated changes. Publish from a clean checkout." >&2; exit 1; }
+git -C "$site" pull -q --ff-only
+head=$(git -C "$site" rev-parse HEAD)
+upstream=$(git -C "$site" rev-parse '@{upstream}')
+[ "$head" = "$upstream" ] || { echo "APT checkout has unpublished commits." >&2; exit 1; }
 
+export DESOS_PACKAGE_LEDGER="${DESOS_PACKAGE_LEDGER:-$here/../desos/image/package-ledger.json}"
+[ -f "$DESOS_PACKAGE_LEDGER" ] || { echo "Provide the DesOS image/package-ledger.json via DESOS_PACKAGE_LEDGER." >&2; exit 1; }
 "$here/packaging/make-repo.sh" "$site" "$key" >/dev/null
 # Pages would otherwise run the files through Jekyll.
 : >"$site/.nojekyll"
@@ -70,7 +77,11 @@ HEAD
                { print "<p>" $0 "</p>" }'
 } >"$site/index.html"
 
-git -C "$site" add -A
+git -C "$site" add -- .nojekyll README.md index.html Packages Packages.gz Release Release.gpg InRelease des-ui.gpg
+for item in "$here"/target/deb/*.deb; do
+    name=$(basename "$item")
+    if [ -f "$site/$name" ]; then git -C "$site" add -- "$name"; fi
+done
 if git -C "$site" diff --cached --quiet; then
     echo "Nothing new to publish."
     exit 0

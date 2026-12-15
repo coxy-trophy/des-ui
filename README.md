@@ -72,7 +72,8 @@ covers your desktop, it *is* the desktop.
 | Other applications | Stay outside, behind it | Open inside the frame, with workspaces and splits |
 | Settings, lock and login screens | No; those belong to the desktop under it | Yes |
 | Themes | Its own JSON format | The same format; eDEX-UI theme files work |
-| On-screen keyboard, sound effects | Yes | [Not yet](#not-done-yet) |
+| On-screen keyboard | Yes | Available in the shell |
+| Terminal sound effects | Yes | Optional Enter and bell sounds in Settings → Terminal |
 | Licence | GPL-3.0 | MIT |
 | Status | Archived, no longer maintained | In development |
 
@@ -462,12 +463,13 @@ Esc closes. Changes apply at once and are saved.
   an animal that walks along the foot of the left column where there is room
   (a dog, fox, crab, duck, snake or turtle, or none)
 - **Displays** — each monitor's resolution and refresh rate, how large things are
-  drawn on it (100% to 200%), which way it is turned, their order left to right,
+  drawn on it (100% to 200%), which way it is turned, their order left to right or top to bottom,
   which one is the main display, and whether each other one is a desktop of its
   own, mirrors the main display, or is off
 - **Network** — Wi-Fi on or off, and joining, leaving and forgetting networks;
   wired ports; and VPNs, brought in from a WireGuard `.conf` or OpenVPN `.ovpn`
-  file, then connected, disconnected or forgotten
+  file, then connected, disconnected or forgotten. For a fresh password or token,
+  use **Ask in terminal** to run NetworkManager interactively in a temporary tab.
 - **Bluetooth** — on or off, and pairing, connecting and forgetting devices,
   including those that show a code to type or to confirm
 - **Keyboard** — layout, and how held keys repeat
@@ -819,17 +821,26 @@ run `sudo systemctl disable greetd && sudo systemctl enable gdm3 && sudo reboot`
 
 </details>
 
+Terminal applications can request mouse presses, releases, drags and cell motion. Hold Shift for local selection and scrolling.
+
+The compositor centres floating dialogs at their requested size and bridges the
+primary selection between X11 and Wayland. Hardware and cross-application
+validation remain in the release checklist.
+
+The greetd login screen handles additional text challenges in the same conversation.
+Answers are masked by default. Escape cancels a follow-up question, which also
+times out after two minutes. A particular PAM stack still needs end-to-end testing.
+
 ## Not done yet
 
-- Dialogs at their natural size; sharing the middle-click selection with X11 applications
-- Placing displays above one another
-- VPNs that ask for a password each time they connect
-- In the music player: removing from or reordering the queue (Spotify offers outside
-  apps no way to), an artist's most played tracks, the artists you follow, adding
-  to and editing playlists, podcasts
-- In notifications: icons that exist only as SVG drawings
-- On the login screen: accounts that need more than a password
-- From the original: sound effects, mouse click and motion reporting to terminal apps
+- In the music player: removing from or reordering the live playback queue, and native audiobook chapter playback. Playlist editing is separate from queue editing.
+
+## Publishing the Ubuntu desktop packages
+
+`packaging/publish.sh` requires a clean archive checkout in sync with its upstream.
+It checks new Debian packages against that checkout and the sibling DesOS
+`image/package-ledger.json`. Set `DESOS_PACKAGE_LEDGER` if DesOS is elsewhere.
+Use a new version for any change in package bytes, including rebuilds.
 
 ## Validation
 

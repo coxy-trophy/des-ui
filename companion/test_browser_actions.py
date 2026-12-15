@@ -15,6 +15,17 @@ from service import Responses, Service, Store
 INSPECT = {'action':'inspect', 'control':None, 'path':None, 'value':None}
 
 
+class PickerPathTests(unittest.TestCase):
+    def test_long_runtime_path_has_actionable_error(self):
+        from browser_actions import picker_socket
+        with TemporaryDirectory() as base:
+            long_dir = Path(base) / ('x' * 112)
+            long_dir.mkdir(mode=0o700)
+            with self.assertRaisesRegex(BrowserError, 'XDG_RUNTIME_DIR'):
+                with picker_socket(long_dir):
+                    self.fail('long socket path accepted')
+
+
 class BrowserFixture:
     class error(Exception):
         pass

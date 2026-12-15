@@ -106,7 +106,7 @@ impl Blocks {
     }
 
     /// Feeds shell output to the parser, taking the OSC 133 marks out on the way.
-    pub fn feed(&mut self, parser: &mut vt100::Parser, bytes: &[u8]) {
+    pub fn feed(&mut self, parser: &mut vt100::Parser<impl vt100::Callbacks>, bytes: &[u8]) {
         let mut data;
         let bytes = if self.held.is_empty() {
             bytes
@@ -135,7 +135,7 @@ impl Blocks {
     }
 
     /// Feeds what was held back, when no continuation is coming.
-    pub fn flush(&mut self, parser: &mut vt100::Parser) {
+    pub fn flush(&mut self, parser: &mut vt100::Parser<impl vt100::Callbacks>) {
         if !self.held.is_empty() {
             let held = std::mem::take(&mut self.held);
             self.process(parser, &held);
@@ -200,7 +200,7 @@ impl Blocks {
     }
 
     /// Feeds bytes to the parser and keeps `scrolled` right.
-    fn process(&mut self, parser: &mut vt100::Parser, bytes: &[u8]) {
+    fn process(&mut self, parser: &mut vt100::Parser<impl vt100::Callbacks>, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }

@@ -17,8 +17,8 @@ set -eu
 [ $# -ge 1 ] || { sed -n '2,6p' "$0" | cut -c3- >&2; exit 2; }
 packages=$(cd "$(dirname "$0")/../target/deb" && pwd)
 mkdir -p "$1"
+python3 "$(dirname "$0")/import_packages.py" "$packages" "$1"
 cd "$1"
-cp "$packages"/*.deb .
 
 dpkg-scanpackages --multiversion . >Packages 2>/dev/null
 gzip -9 -k -f Packages

@@ -585,6 +585,22 @@ impl App {
         Ok(())
     }
 
+    fn prompt_vpn(&mut self, name: &str) -> Result<(), String> {
+        let argv = radio::vpn_prompt(name)?;
+        if self.terminal.tabs.len() >= MAX_TABS {
+            return Err("Close a terminal tab to make room for the VPN prompt.".into());
+        }
+        // Let nmcli read from its own PTY, without a shell, persistent session or scrollback.
+        let tab = TermTab::spawn_command(&argv, std::path::Path::new("/"), self.ctx.clone(), 0)
+            .map_err(|e| e.to_string())?;
+        self.terminal.tabs.push(tab);
+        self.show_tab(self.terminal.tabs.len() - 1);
+        self.scratchpad.close_now();
+        self.fs.blur();
+        self.reveal_primary_terminal();
+        Ok(())
+    }
+
     fn terminal_here(&mut self, folder: PathBuf) -> Result<(), String> {
         self.new_tab_in(folder, true)?;
         self.settings.open = false;
@@ -967,6 +983,11 @@ impl App {
             Change::Brightness(percent) => {
                 self.osd.hold(osd::Kind::Brightness, Instant::now());
                 set_brightness(percent);
+            }
+            Change::PromptVpn(name) => {
+                if let Err(error) = self.prompt_vpn(&name) {
+                    self.notices.post("Could not open VPN prompt", &error, true);
+                }
             }
             Change::ApplyDisplays(choices) => self.send(Command::ApplyDisplays(choices)),
             Change::KeepDisplays => self.send(Command::KeepDisplays),

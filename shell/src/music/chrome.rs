@@ -122,7 +122,7 @@ impl Music {
         let edit = ui.put(
             Rect::from_min_max(field.min + vec2(10.0, 6.0), field.max - vec2(10.0, 6.0)),
             TextEdit::singleline(&mut self.query).vertical_align(Align::Center).frame(false).font(ui::display(13.0)).text_color(ui::TEXT)
-                .hint_text(crate::ui::hint("Songs, artists, podcasts")),
+                .hint_text(crate::ui::hint(if field.width() < 192.0 { "Search Spotify" } else { "Songs, artists, podcasts" })),
         );
         edit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Search Spotify"));
         if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.query.trim().is_empty() {

@@ -125,7 +125,29 @@ fn receive(stream: &mut UnixStream) -> std::io::Result<Value> {
 
 /// Signs `user` in with `password` and asks for `session` to be started. On success
 /// the login screen only has to exit. The error is a sentence for the user.
-pub fn sign_in(socket: &std::path::Path, user: &str, password: &str, session: &Session) -> Result<(), String> {
+#[cfg(test)]
+fn sign_in(socket: &std::path::Path, user: &str, password: &str, session: &Session) -> Result<(), String> {
+    converse(socket, user, password.to_owned(), session, |_| None)
+}
+
+struct Challenge {
+    label: String,
+    answer: std::sync::mpsc::Sender<String>,
+}
+
+enum LoginEvent {
+    Ask(Challenge),
+    Done(Result<(), String>),
+}
+
+fn converse(
+    socket: &std::path::Path,
+    user: &str,
+    password: String,
+    session: &Session,
+    mut ask: impl FnMut(String) -> Option<String>,
+) -> Result<(), String> {
+    let mut initial = Some(password);
     let lost = |e: std::io::Error| format!("The login service went away: {e}");
     let mut stream = UnixStream::connect(socket).map_err(lost)?;
     send(&mut stream, &json!({ "type": "create_session", "username": user })).map_err(lost)?;
@@ -133,10 +155,31 @@ pub fn sign_in(socket: &std::path::Path, user: &str, password: &str, session: &S
         let reply = receive(&mut stream).map_err(lost)?;
         match reply["type"].as_str() {
             Some("success") => break,
-            // A question: the password, whatever it is worded as. Notices need no answer.
             Some("auth_message") => {
-                let asked = matches!(reply["auth_message_type"].as_str(), Some("secret" | "visible"));
-                let answer = json!({ "type": "post_auth_message_response", "response": asked.then_some(password) });
+                let kind = reply["auth_message_type"].as_str();
+                let prompt = reply["auth_message"].as_str().unwrap_or("").trim();
+                let response = match kind {
+                    Some("info" | "error") => None,
+                    Some("secret" | "visible") => {
+                        // Never reuse a password for a second factor or a visible prompt.
+                        let first = initial.take();
+                        let automatic = first.filter(|_| kind == Some("secret")
+                            && prompt.trim_end_matches(':').trim().eq_ignore_ascii_case("password"));
+                        let label = prompt.chars().filter(|c| !c.is_control()).take(64).collect::<String>();
+                        let Some(value) = automatic.or_else(|| ask(if label.is_empty() {
+                            "Additional verification".into()
+                        } else { label })) else {
+                            let _ = send(&mut stream, &json!({"type":"cancel_session"}));
+                            return Err("Sign-in cancelled or timed out".into());
+                        };
+                        Some(value)
+                    }
+                    _ => {
+                        let _ = send(&mut stream, &json!({"type":"cancel_session"}));
+                        return Err("Unsupported sign-in request".into());
+                    }
+                };
+                let answer = json!({ "type": "post_auth_message_response", "response": response });
                 send(&mut stream, &answer).map_err(lost)?;
             }
             _ => {
@@ -200,7 +243,8 @@ pub struct Greeter {
     session: usize,
     password: String,
     state: State,
-    result: Option<Receiver<Result<(), String>>>,
+    result: Option<Receiver<LoginEvent>>,
+    challenge: Option<Challenge>,
     socket: Option<PathBuf>,
     /// The picture for the user shown, once looked for: none means draw a sigil.
     picture: Option<(usize, Option<TextureHandle>)>,
@@ -234,6 +278,7 @@ impl Greeter {
             password: String::new(),
             state: State::Ready,
             result: None,
+            challenge: None,
             socket: std::env::var_os("GREETD_SOCK").map(PathBuf::from),
             picture: None,
             armed: None,
@@ -252,6 +297,11 @@ impl Greeter {
             return;
         }
         self.state = State::Checking;
+        self.revealed = false;
+        if let Some(challenge) = self.challenge.take() {
+            let _ = challenge.answer.send(std::mem::take(&mut self.password));
+            return;
+        }
         let (tx, rx) = channel();
         self.result = Some(rx);
         let password = std::mem::take(&mut self.password);
@@ -261,14 +311,19 @@ impl Greeter {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let outcome = match (socket, session) {
-                (Some(socket), Some(session)) => sign_in(&socket, &user, &password, &session),
+                (Some(socket), Some(session)) => converse(&socket, &user, password, &session, |label| {
+                    let (answer, input) = channel();
+                    tx.send(LoginEvent::Ask(Challenge { label, answer })).ok()?;
+                    ctx.request_repaint();
+                    input.recv_timeout(Duration::from_secs(120)).ok()
+                }),
                 (Some(_), None) => Err("No session is installed to sign in to".to_string()),
                 (None, _) => {
                     std::thread::sleep(Duration::from_millis(900));
                     Err("This is a preview: nothing was checked".to_string())
                 }
             };
-            let _ = tx.send(outcome);
+            let _ = tx.send(LoginEvent::Done(outcome));
             ctx.request_repaint();
         });
     }
@@ -363,7 +418,7 @@ impl Greeter {
         let picture = self.picture.as_ref().and_then(|(_, texture)| texture.as_ref());
         crate::lock::paint_face(ui, &painter, &theme, face, if denied { ui::CAUTION } else { Color32::from_white_alpha(90) }, busy, picture, &user);
         // Either side of the picture, the way to the other accounts.
-        if self.users.len() > 1 {
+        if self.users.len() > 1 && self.result.is_none() {
             for (dx, label) in [(-1.0, "Previous account"), (1.0, "Next account")] {
                 let rect = Rect::from_center_size(face.center() + vec2(dx * (side / 2.0 + 34.0), 0.0), vec2(34.0, 34.0));
                 let response = ui.interact(rect, ui.id().with(("account", label)), Sense::click());
@@ -393,7 +448,7 @@ impl Greeter {
             painter.galley(pos2(x, field.center().y - galley.size().y / 2.0), galley.clone(), text);
             x += galley.size().x + 2.0;
         } else if self.password.is_empty() {
-            painter.text(pos2(x, field.center().y), Align2::LEFT_CENTER, "Enter password", ui::display(13.5), Color32::from_gray(220));
+            painter.text(pos2(x, field.center().y), Align2::LEFT_CENTER, if self.challenge.is_some() { "Enter response" } else { "Enter password" }, ui::display(13.5), Color32::from_gray(220));
         } else {
             let fit = ((room.width() - 8.0) / 14.0).max(1.0) as usize;
             for _ in 0..self.password.chars().count().min(fit) {
@@ -416,7 +471,7 @@ impl Greeter {
         if response.clicked() { self.submit(&ctx); }
         // Only what happened: checking, or why it did not sign in. No instructions.
         let message = match &self.state {
-            State::Ready => None,
+            State::Ready => self.challenge.as_ref().map(|c| (format!("{}  ·  Esc cancels", c.label), text)),
             State::Checking => Some(("Checking…".to_string(), text)),
             State::Denied(why) => Some((why.clone(), ui::CAUTION)),
         };
@@ -428,7 +483,7 @@ impl Greeter {
         // Bottom left: which desktop starts.
         let session_name = self.sessions.get(self.session).map_or("None installed", |session| session.name.as_str()).to_string();
         let chosen = ui::galley(ui, &session_name, ui::display_bold(13.0), text, 0.5);
-        let several = self.sessions.len() > 1;
+        let several = self.sessions.len() > 1 && self.result.is_none();
         let pill = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 36.0), vec2(chosen.size().x + if several { 52.0 } else { 36.0 }, 36.0));
         let response = ui.interact(pill, ui.id().with("session"), if several { Sense::click() } else { Sense::hover() });
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, several, format!("Session: {session_name}")));
@@ -553,11 +608,21 @@ impl eframe::App for Greeter {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(outcome) = self.result.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.result = None;
+            self.revealed = false;
+            self.password.clear();
             match outcome {
-                // greetd starts the session as soon as the login screen is gone.
-                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
-                Err(why) => { self.state = State::Denied(why); self.revealed = false; }
+                LoginEvent::Ask(challenge) => {
+                    self.challenge = Some(challenge);
+                    self.state = State::Ready;
+                }
+                LoginEvent::Done(result) => {
+                    self.result = None;
+                    self.challenge = None;
+                    match result {
+                        Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                        Err(why) => self.state = State::Denied(why),
+                    }
+                }
             }
         }
 
@@ -577,10 +642,14 @@ impl eframe::App for Greeter {
                         self.password.pop();
                     }
                     Key::H if modifiers.ctrl || modifiers.command => self.revealed = !self.revealed,
-                    Key::Escape => self.password.clear(),
+                    Key::Escape => {
+                        self.password.clear();
+                        self.revealed = false;
+                        if self.challenge.take().is_some() { self.state = State::Checking; }
+                    }
                     Key::Enter => self.submit(ctx),
-                    Key::F1 if !self.sessions.is_empty() => self.session = (self.session + 1) % self.sessions.len(),
-                    Key::Tab if self.users.len() > 1 => self.next_user(),
+                    Key::F1 if self.result.is_none() && !self.sessions.is_empty() => self.session = (self.session + 1) % self.sessions.len(),
+                    Key::Tab if self.result.is_none() && self.users.len() > 1 => self.next_user(),
                     _ => {}
                 },
                 _ => {}
@@ -745,6 +814,41 @@ mod tests {
             }
             seen
         })
+    }
+
+    #[test]
+    fn fresh_prompt_per_factor_and_no_password_for_visible_questions() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mock.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let session = Session { name: "Test".into(), command: vec!["test".into()], desktop: String::new() };
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(receive(&mut stream).unwrap()["type"], "create_session");
+                for (kind, prompt, expected) in [
+                    ("secret", "Password:", "sample"),
+                    ("visible", "Account ID", "identifier"),
+                    ("secret", "Second factor", "second"),
+                ] {
+                    send(&mut stream, &json!({"type":"auth_message", "auth_message_type":kind, "auth_message":prompt})).unwrap();
+                    let response = receive(&mut stream).unwrap();
+                    if cancel && kind == "visible" {
+                        assert_eq!(response["type"], "cancel_session");
+                        return;
+                    }
+                    assert_eq!(response["response"], expected);
+                }
+                send(&mut stream, &json!({"type":"success"})).unwrap();
+                assert_eq!(receive(&mut stream).unwrap()["type"], "start_session");
+                send(&mut stream, &json!({"type":"success"})).unwrap();
+            });
+            let outcome = converse(&path, "example", "sample".into(), &session, |label| {
+                if cancel { None } else { Some(if label == "Account ID" { "identifier" } else { "second" }.into()) }
+            });
+            worker.join().unwrap();
+            assert_eq!(outcome.is_err(), cancel);
+        }
     }
 
     #[test]

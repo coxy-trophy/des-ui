@@ -92,7 +92,18 @@ impl Icon {
     }
 
     fn open(path: &Path) -> Option<Icon> {
-        let image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 { return None; }
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+            return crate::app_icons::svg_icon(path).map(Icon::new);
+        }
+        let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode().ok()?;
         Some(Icon::new(image))
     }
 
@@ -128,29 +139,29 @@ fn icon_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Finds the file for an icon given by name, among `roots`. Only pictures this shell
-/// can read are looked for, which leaves out drawings (SVG).
+/// Prefer PNG, with a scalable fallback for themes that ship only vector icons.
 pub fn find_icon(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     if name.is_empty() || name.contains('/') || name.contains("..") {
         return None;
     }
     for root in roots {
         for theme in ["hicolor", "Yaru", "Adwaita"] {
-            for size in ["64x64", "48x48", "96x96", "128x128", "256x256", "32x32"] {
+            for size in ["64x64", "48x48", "96x96", "128x128", "256x256", "32x32", "scalable", "symbolic"] {
                 for kind in ["apps", "status", "devices", "actions", "categories", "places", "legacy", "emblems", "mimetypes"] {
                     // Themes disagree on which of the two comes first.
                     for path in [root.join(theme).join(size).join(kind), root.join(theme).join(kind).join(size)] {
-                        let file = path.join(format!("{name}.png"));
-                        if file.is_file() {
-                            return Some(file);
+                        for ext in ["png", "svg"] {
+                            let file = path.join(format!("{name}.{ext}"));
+                            if file.is_file() { return Some(file); }
                         }
                     }
                 }
             }
         }
     }
-    let pixmap = Path::new("/usr/share/pixmaps").join(format!("{name}.png"));
-    pixmap.is_file().then_some(pixmap)
+    ["png", "svg"].iter()
+        .map(|ext| Path::new("/usr/share/pixmaps").join(format!("{name}.{ext}")))
+        .find(|p| p.is_file())
 }
 
 /// The picture named by a notification: a file, a `file://` address, or an icon's name.
@@ -179,7 +190,7 @@ pub fn asked_sound(suppress: bool, file: Option<&str>, name: Option<&str>) -> Op
 }
 
 /// Plays a sound file, without waiting for it.
-fn play(path: &Path) {
+pub(crate) fn play(path: &Path) {
     if !path.is_file() {
         return;
     }
@@ -1394,6 +1405,22 @@ mod tests {
         let large = vec![9u8; 400 * 200 * 4];
         let icon = Icon::from_raw(400, 200, 1600, 4, &large).unwrap();
         assert_eq!((icon.width, icon.height), (96, 48));
+    }
+
+    #[test]
+    fn scalable_notification_icon_handles_alpha_and_rejects_bad_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("hicolor/scalable/apps");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("sample.svg");
+        std::fs::write(&file, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><rect width="40" height="20" fill="red" opacity="0.5"/></svg>"#).unwrap();
+        let found = find_icon("sample", &[dir.path().to_owned()]).unwrap();
+        assert_eq!(file, found);
+        let image = Icon::open(&file).unwrap();
+        assert_eq!(image.width, image.height * 2);
+        assert!(image.rgba[0] > 245 && (125..=130).contains(&image.rgba[3]));
+        std::fs::write(&file, b"<svg>").unwrap();
+        assert!(Icon::open(&file).is_none());
     }
 
     #[test]

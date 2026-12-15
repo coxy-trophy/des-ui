@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 /// Something the user changed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
+    PromptVpn(String),
     Appearance(des_common::appearance::AppearanceSettings),
     SaveSession,
     RestoreSession,
@@ -40,7 +41,7 @@ pub enum Change {
     Brightness(u8),
     /// Save a plain setting in the configuration file; `None` goes back to its default.
     Set(&'static str, Option<String>),
-    /// Try this arrangement of the monitors, listed left to right.
+    /// Try this arrangement of the monitors, in row or column order.
     ApplyDisplays(Vec<DisplayChoice>),
     KeepDisplays,
     RevertDisplays,
@@ -339,7 +340,7 @@ pub struct Settings {
     brightness_held: Option<(u8, Instant)>,
     /// Logging out takes two clicks; this is when the first one happened.
     log_out_armed: Option<Instant>,
-    /// The arrangement being edited, left to right, and the report it started from.
+    /// The arrangement being edited, in display order, and the report it started from.
     draft: Vec<DisplayChoice>,
     draft_basis: Vec<DisplayInfo>,
     /// Which monitor of the draft the controls act on.
@@ -398,9 +399,14 @@ impl Default for Settings {
 
 /// The arrangement the compositor reports, as choices.
 pub(crate) fn current_choices(monitors: &[DisplayInfo]) -> Vec<DisplayChoice> {
+    let mut active = monitors.iter().filter(|m| m.setup.usage == Usage::Own);
+    let stacked = active.next().is_some_and(|first| {
+        active.any(|m| m.x == first.x && first.y != m.y)
+    });
     monitors
         .iter()
         .map(|monitor| DisplayChoice {
+            stacked,
             name: monitor.name.clone(),
             mode: monitor.current,
             main: monitor.main,
@@ -540,7 +546,9 @@ impl Settings {
                             Section::Network => {
                                 let radio = settings.radio.get_or_insert_with(|| Radio::new(ui.ctx().clone()));
                                 radio.show_wifi(ui, theme);
-                                radio.show_links(ui, theme);
+                                if let Some(name) = radio.show_links(ui, theme) {
+                                    changes.push(Change::PromptVpn(name));
+                                }
                             }
                             Section::Bluetooth => {
                                 let radio = settings.radio.get_or_insert_with(|| Radio::new(ui.ctx().clone()));
@@ -1003,6 +1011,9 @@ impl Settings {
         if switch_row(ui, theme, "Animate tab selection", "A brief underline transition; respects Reduce motion and desktop animation settings", config.terminal_tab_animation) {
             changes.push(Change::Set("terminal_tab_animation", config.terminal_tab_animation.then(|| "off".to_string())));
         }
+        if switch_row(ui, theme, "Terminal sounds", "Play a sound for Enter and the terminal bell in the focused pane", config.terminal_sounds) {
+            changes.push(Change::Set("terminal_sounds", (!config.terminal_sounds).then(|| "on".to_string())));
+        }
         if switch_row(ui, theme, "Copy on select", "Selected text goes to the clipboard at once, without Ctrl+Shift+C", config.copy_on_select) {
             changes.push(Change::Set("copy_on_select", (!config.copy_on_select).then(|| "on".to_string())));
         }
@@ -1304,8 +1315,20 @@ impl Settings {
             ui.add_space(18.0);
         }
 
-        heading(ui, "ARRANGEMENT", "As they stand on your desk, left to right. Click one to change it.");
-        // The monitors to scale, in a row.
+        heading(ui, "ARRANGEMENT", "Choose how your screens line up, then select one to move it.");
+        let mut stacked = self.draft[0].stacked;
+        if self.draft.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                for (value, label) in [(false, "SIDE BY SIDE"), (true, "TOP TO BOTTOM")] {
+                    if ui::chip(ui, theme, label, None, stacked == value).clicked() {
+                        stacked = value;
+                        for choice in &mut self.draft { choice.stacked = value; }
+                    }
+                }
+            });
+            ui.add_space(12.0);
+        }
+        // The monitors to scale, in a row or column.
         // Each is drawn the shape it has on the desktop: turned, and as large as its
         // scale leaves it. Those that are no display of their own keep a place here,
         // so that they can be chosen and changed back.
@@ -1315,9 +1338,15 @@ impl Settings {
         };
         let total: f32 = self.draft.iter().map(|choice| shape(choice).0).sum();
         let tallest = self.draft.iter().map(|choice| shape(choice).1).fold(1.0, f32::max);
-        let scale = ((ui.available_width() - 8.0 * self.draft.len() as f32) / total.max(1.0)).min(130.0 / tallest);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+        let scale = if stacked {
+            let widest = self.draft.iter().map(|c| shape(c).0).fold(1.0, f32::max);
+            (ui.available_width() / widest).min(110.0 / tallest)
+        } else {
+            ((ui.available_width() - 8.0 * self.draft.len() as f32) / total.max(1.0)).min(130.0 / tallest)
+        };
+        let layout = if stacked { Layout::top_down(Align::Min) } else { Layout::left_to_right(Align::Min) };
+        ui.with_layout(layout, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             for (index, choice) in self.draft.iter().enumerate() {
                 let size = vec2(shape(choice).0 * scale, shape(choice).1 * scale).max(vec2(92.0, 64.0));
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -1356,11 +1385,11 @@ impl Settings {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if self.draft.len() > 1 {
-                if selected > 0 && ui::button(ui, theme, "MOVE LEFT", None, false).clicked() {
+                if selected > 0 && ui::button(ui, theme, if stacked { "MOVE UP" } else { "MOVE LEFT" }, None, false).clicked() {
                     self.draft.swap(selected, selected - 1);
                     self.selected_display = selected - 1;
                 }
-                if selected + 1 < self.draft.len() && ui::button(ui, theme, "MOVE RIGHT", None, false).clicked() {
+                if selected + 1 < self.draft.len() && ui::button(ui, theme, if stacked { "MOVE DOWN" } else { "MOVE RIGHT" }, None, false).clicked() {
                     self.draft.swap(selected, selected + 1);
                     self.selected_display = selected + 1;
                 }
@@ -2554,6 +2583,11 @@ mod tests {
         assert_eq!(hertz(59940), "59.94 Hz");
         assert_eq!(hertz(60052), "60.05 Hz");
         let choices = current_choices(std::slice::from_ref(&monitor));
+        assert!(!choices[0].stacked);
+        let mut lower = monitor.clone();
+        lower.y = 1280;
+        let stack = current_choices(&[monitor.clone(), lower]);
+        assert!(stack.iter().all(|choice| choice.stacked));
         assert_eq!(choices[0].mode, monitor.current);
         assert_eq!(choices[0].setup.logical(monitor.current), (720, 1280), "on its side, at one and a half times");
     }

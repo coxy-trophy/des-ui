@@ -1009,7 +1009,7 @@ impl Companion {
                         ui.spacing_mut().item_spacing.x=8.0;
                         ui.add(egui::Image::new(&attachment.texture).max_size(egui::vec2(36.0,20.0)).corner_radius(3))
                             .on_hover_ui(|ui| { ui.label("Will send to OpenAI with your message"); ui.add(egui::Image::new(&attachment.texture).max_size(egui::vec2(320.0, 180.0))); });
-                        ui.add(egui::Label::new(RichText::new(if active {"Screen attached · Share with voice sends it to OpenAI"} else {"Screen attached · sent to OpenAI with your message"}).font(ui::mono(11.0)).color(ui::SECONDARY)).truncate());
+                        ui.add(egui::Label::new(RichText::new(if active {"Screen attached · Share with voice sends it to OpenAI"} else {"Screen attached locally · Send will share it with OpenAI"}).font(ui::mono(11.0)).color(ui::SECONDARY)).truncate());
                         if active {
                             let label=if self.voice_screen_pending {"QUEUING…"} else {"SHARE WITH VOICE"};
                             if ui.add_enabled_ui(!self.voice_screen_pending,|ui|ui::button(ui,theme,label,None,true)).inner.on_hover_text("Send this preview to OpenAI for the current voice conversation").clicked() { share_screen = true; }

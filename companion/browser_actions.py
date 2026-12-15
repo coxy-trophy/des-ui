@@ -486,6 +486,8 @@ def picker_socket(runtime):
             path.unlink()
         except FileNotFoundError:
             pass
+        if len(os.fsencode(path)) >= 108:
+            raise BrowserError('The runtime path is too long for the file chooser. Use a shorter XDG_RUNTIME_DIR.')
         listener.bind(str(path))
         try:
             listener.listen(2)

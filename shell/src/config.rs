@@ -151,6 +151,7 @@ pub struct Config {
     pub terminal_completions: bool,
     pub bold_bright: bool,
     pub copy_on_select: bool,
+    pub terminal_sounds: bool,
     /// Lines kept above the screen, for new tabs.
     pub scrollback: usize,
     /// The centre of the status strip as a dynamic island (island.rs): it shows
@@ -219,6 +220,7 @@ impl Default for Config {
             terminal_completions: true,
             bold_bright: true,
             copy_on_select: false,
+            terminal_sounds: false,
             scrollback: 5000,
             status_island: true,
             island_private: false,
@@ -305,6 +307,7 @@ impl Config {
                 "terminal_completions" => config.terminal_completions = value != "off",
                 "bold_bright" => config.bold_bright = value != "off",
                 "copy_on_select" => config.copy_on_select = value == "on",
+                "terminal_sounds" => config.terminal_sounds = value == "on",
                 "scrollback" => {
                     if let Ok(lines) = value.parse::<usize>() {
                         config.scrollback = lines.clamp(100, 1_000_000);
@@ -382,6 +385,7 @@ impl Config {
             cursor_smear: self.terminal_cursor_smear && self.animate && !self.appearance.reduce_motion,
             bold_bright: self.bold_bright,
             copy_on_select: self.copy_on_select,
+            terminal_sounds: self.terminal_sounds,
         }
     }
 
@@ -776,12 +780,12 @@ mod tests {
     fn reads_terminal_settings() {
         let config = Config::parse(
             "terminal_font = /usr/share/fonts/x.ttf\nline_height = 1.3\ncursor = bar\ncursor_blink = on\n\
-             bold_bright = off\ncopy_on_select = on\nscrollback = 20000\n",
+             bold_bright = off\ncopy_on_select = on\nterminal_sounds = on\nscrollback = 20000\n",
         );
         assert_eq!(config.terminal_font, Some(PathBuf::from("/usr/share/fonts/x.ttf")));
         assert_eq!(config.line_height, 1.3);
         assert_eq!(config.cursor, CursorShape::Bar);
-        assert!(config.cursor_blink && !config.bold_bright && config.copy_on_select);
+        assert!(config.cursor_blink && !config.bold_bright && config.copy_on_select && config.terminal_sounds);
         assert_eq!(config.scrollback, 20000);
         assert_eq!(Config::parse("line_height = 9\ncursor = star\nscrollback = 1\n").line_height, LINE_HEIGHT_RANGE.1);
         assert_eq!(Config::parse("cursor = star").cursor, CursorShape::Block);

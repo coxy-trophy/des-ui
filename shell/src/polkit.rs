@@ -587,13 +587,13 @@ impl Polkit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
 
     fn helper(body: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("helper");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(path.with_extension("body"), body).unwrap();
+        symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/run-polkit-test.sh"), &path).unwrap();
         (dir, path)
     }
 

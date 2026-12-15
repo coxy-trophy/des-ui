@@ -78,7 +78,7 @@ impl WheelState {
             return Vec::new();
         }
         let bytes = match route {
-            Route::Mouse(mode, encoding) => mouse_bytes(mode, encoding, ticks > 0, cell, *modifiers),
+            Route::Mouse(mode, encoding) => encode(mode, encoding, if ticks > 0 { 64 } else { 65 }, false, cell, *modifiers),
             Route::Arrows(app_cursor) => super::key_bytes(
                 if ticks > 0 { Key::ArrowUp } else { Key::ArrowDown },
                 *modifiers,
@@ -90,10 +90,11 @@ impl WheelState {
     }
 }
 
-fn mouse_bytes(
+pub(super) fn encode(
     mode: MouseProtocolMode,
     encoding: MouseProtocolEncoding,
-    up: bool,
+    code: u32,
+    release: bool,
     (row, col): (u16, u16),
     modifiers: Modifiers,
 ) -> Vec<u8> {
@@ -102,11 +103,12 @@ fn mouse_bytes(
     } else {
         4 * u32::from(modifiers.shift) + 8 * u32::from(modifiers.alt) + 16 * u32::from(modifiers.ctrl)
     };
-    let button = if up { 64 } else { 65 } + modifier;
+    let button = if release && encoding != MouseProtocolEncoding::Sgr { 3 } else { code } + modifier;
+    let suffix = if release { 'm' } else { 'M' };
     let x = u32::from(col) + 1;
     let y = u32::from(row) + 1;
     match encoding {
-        MouseProtocolEncoding::Sgr => format!("\x1b[<{button};{x};{y}M").into_bytes(),
+        MouseProtocolEncoding::Sgr => format!("\x1b[<{button};{x};{y}{suffix}").into_bytes(),
         MouseProtocolEncoding::Default if x <= 223 && y <= 223 => {
             vec![0x1b, b'[', b'M', (button + 32) as u8, (x + 32) as u8, (y + 32) as u8]
         }

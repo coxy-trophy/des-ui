@@ -4,12 +4,13 @@ The MIT Rust service implements LAN discovery, protocol-8 mutual TLS, explicit
 pairing, durable certificate pins, battery/ping, explicit file transfers, owner-only local IPC and an opt-in
 screen bridge. It does not start automatically with the desktop. The standalone
 [DES Connect Preview](android/README.md) supports foreground pairing, battery and
-ping, and [wireless phone casting](CAST.md). The separate GPL fork at `../des-connect-android` remains available for
+ping, and [wireless phone casting](CAST.md). The separate GPL fork at `../../des-connect-android` remains available for
 features the preview does not yet offer. The native crate and preview contain no
 implementation copied from the fork.
 
-A paired phone can also act as a key (walk-away lock, signed unlock decision,
-signed administrator approval), every part off by default: see [PHONEKEY.md](PHONEKEY.md).
+Phone key experiments are off by default. The desktop implements walk-away
+locking and signed decision checks. A decision cannot release the lock screen.
+See [PHONEKEY.md](PHONEKEY.md) for the remaining integration work.
 
 ```sh
 cargo build -p des-connect
@@ -70,8 +71,10 @@ See MEDIA.md for supported operations and limits.
 
 `features.rs` contains tested default-disabled URL, clipboard, notification, calls,
 SMS and contacts packet contracts, but their runtime dispatch and panel controls
-remain unfinished. Input, command allowlists, physical-desktop mirroring, wireless
-video and release packaging also remain outstanding. Do not advertise unsupported
+remain unfinished. Physical desktop mirroring and general remote input and command
+allowlists remain outstanding. Foreground phone casting and its bounded controls
+are documented in [CAST.md](CAST.md). Desktop packaging includes the native
+service. Test both Android clients separately before making release claims. Do not advertise unsupported
 capabilities before their runtime permission/lock checks and UI exist.
 
 ## Verification

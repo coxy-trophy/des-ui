@@ -1016,7 +1016,7 @@ impl DesComp {
             .collect();
         displays.extend(udev.dark.iter().cloned());
         // Left to right; a mirror follows what it shows, and the dark ones come last.
-        displays.sort_by_key(|display| (display.x, display.setup.usage != Usage::Own));
+        displays.sort_by_key(|display| (display.x, display.y, display.setup.usage != Usage::Own));
         Some(displays)
     }
 

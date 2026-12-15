@@ -217,10 +217,49 @@ fn find(dir: &Path, icon: &str, depth: usize, budget: &mut usize) -> Option<Path
     }
     None
 }
+/// Read an icon at bounded resolution, without loading external SVG resources.
+/// Decode straight RGBA for both launcher textures and notification thumbnails.
+pub(crate) fn svg_icon(path: &Path) -> Option<image::DynamicImage> {
+    use resvg::{tiny_skia, usvg};
+    use std::io::Read;
+    const MAX: u64 = 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX { return None; }
+    let mut xml = String::new();
+    file.take(MAX + 1).read_to_string(&mut xml).ok()?;
+    if xml.len() > MAX as usize { return None; }
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_str(&xml, &options).ok()?;
+    let size = tree.size();
+    let scale = 128.0 / size.width().max(size.height());
+    let width = (size.width() * scale).round().clamp(1., 128.) as u32;
+    let height = (size.height() * scale).round().clamp(1., 128.) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let mut rgba = pixmap.take();
+    for p in rgba.chunks_exact_mut(4) {
+        let a = u32::from(p[3]);
+        if a > 0 && a < 255 {
+            for color in &mut p[..3] {
+                *color = ((u32::from(*color) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    Some(image::RgbaImage::from_raw(width, height, rgba)?.into())
+}
+
 fn decode(path: &Path) -> Option<ColorImage> {
     if std::fs::metadata(path).ok()?.len() > 8 * 1024 * 1024 { return None; }
     let raster = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "svg" | "xpm" => {
+        "svg" => svg_icon(path)?,
+        "xpm" => {
             let output = tempfile::Builder::new().suffix(".png").tempfile().ok()?;
             let mut child = std::process::Command::new("/usr/bin/convert")
                 .args(["-limit", "memory", "32MiB", "-limit", "map", "64MiB", "-background", "none"])

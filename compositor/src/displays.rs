@@ -169,6 +169,7 @@ fn projection_layout(profile: DisplayProfile, connected: &[DisplayInfo]) -> Opti
             let main = main.name == monitor.name;
             let usage = profile.usage(&monitor.name, main);
             DisplayChoice {
+                stacked: false,
                 name: monitor.name.clone(),
                 mode: monitor.current,
                 main,
@@ -247,7 +248,7 @@ impl DisplayPlacement {
 }
 
 /// Turns the user's choices into a layout: the monitors that are displays of their own
-/// side by side in the order given, tops aligned, and those that mirror the main
+/// in a row or column in the order given, and those that mirror the main
 /// display where it is. Returns `None` unless the choices name exactly the connected
 /// monitors, each with a mode it offers.
 pub fn layout_for(choices: &[DisplayChoice], connected: &[DisplayInfo]) -> Option<Vec<Saved>> {
@@ -261,7 +262,9 @@ pub fn layout_for(choices: &[DisplayChoice], connected: &[DisplayInfo]) -> Optio
         .iter()
         .position(|choice| choice.main && own(choice))
         .or_else(|| choices.iter().position(own))?;
-    let mut x = 0;
+    let stacked = choices.first()?.stacked;
+    if choices.iter().any(|c| c.stacked != stacked) { return None; }
+    let (mut x, mut y) = (0_i32, 0_i32);
     let mut layout = Vec::new();
     for (index, choice) in choices.iter().enumerate() {
         let monitor = connected
@@ -285,7 +288,7 @@ pub fn layout_for(choices: &[DisplayChoice], connected: &[DisplayInfo]) -> Optio
             height: choice.mode.height as i32,
             rate: choice.mode.refresh as f64 / 1000.0,
             x: if own(choice) { x } else { 0 },
-            y: 0,
+            y: if own(choice) { y } else { 0 },
             scale: choice.setup.scale as f64 / 100.0,
             primary: index == main,
             turn: choice.setup.turn,
@@ -293,16 +296,22 @@ pub fn layout_for(choices: &[DisplayChoice], connected: &[DisplayInfo]) -> Optio
             own: true,
         });
         if own(choice) {
-            x += choice.setup.logical(choice.mode).0;
+            let (width, height) = choice.setup.logical(choice.mode);
+            if stacked {
+                y = y.checked_add(height)?;
+            } else {
+                x = x.checked_add(width)?;
+            }
         }
     }
     // What mirrors the main display lies where it does.
-    let main_x = layout[main].x;
+    let (main_x, main_y) = (layout[main].x, layout[main].y);
     for saved in layout
         .iter_mut()
         .filter(|saved| saved.usage == Usage::Mirror)
     {
         saved.x = main_x;
+        saved.y = main_y;
     }
     Some(layout)
 }
@@ -642,6 +651,7 @@ mod tests {
 
     fn choice(name: &str, mode: Mode, main: bool) -> DisplayChoice {
         DisplayChoice {
+            stacked: false,
             name: name.into(),
             mode,
             main,
@@ -658,6 +668,7 @@ mod tests {
         usage: Usage,
     ) -> DisplayChoice {
         DisplayChoice {
+            stacked: false,
             name: name.into(),
             mode,
             main,
@@ -861,6 +872,26 @@ mod tests {
             None,
             "something has to be a display"
         );
+    }
+
+    #[test]
+    fn stacks_logical_heights_and_mirrors_both_coordinates() {
+        let mut inputs = connected();
+        let mut mirror = inputs.iter().find(|m| m.name == "eDP-1").unwrap().clone();
+        mirror.name = "DP-3".into();
+        inputs.push(mirror);
+        let mut choices = [
+            set("HDMI-A-1", mode(3840, 2160, 30000), false, 200, 90, Usage::Own),
+            choice("eDP-1", mode(1280, 720, 60000), true),
+            set("DP-3", mode(1280, 720, 60000), false, 100, 0, Usage::Mirror),
+        ];
+        for c in &mut choices { c.stacked = true; }
+        let saved = layout_for(&choices, &inputs).unwrap();
+        assert_eq!((saved[0].x, saved[0].y), (0, 0));
+        assert_eq!((saved[1].x, saved[1].y), (0, 1920));
+        assert_eq!((saved[2].x, saved[2].y), (0, 1920));
+        choices[0].stacked = false;
+        assert!(layout_for(&choices, &inputs).is_none());
     }
 
     #[test]

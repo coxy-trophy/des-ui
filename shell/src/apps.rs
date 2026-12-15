@@ -442,15 +442,16 @@ mod tests {
 
     #[test]
     fn browser_opener_passes_one_literal_url_and_reports_failures() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("browser");
-        std::fs::write(&program, "#!/bin/sh\nprintf '%s' \"$1\" > \"$0.args\"\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/record-argument.sh"), &program).unwrap();
+
         let url = "https://example.org/?q=$(touch%20no)&a=b";
         open_url_using(program.as_os_str(), url).unwrap();
         assert_eq!(std::fs::read_to_string(program.with_extension("args")).unwrap(), url);
-        std::fs::write(&program, "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::remove_file(&program).unwrap();
+        symlink("/bin/false", &program).unwrap();
         assert!(open_url_using(program.as_os_str(), url).is_err());
         assert!(open_url_using(program.as_os_str(), "file:///tmp/a").is_err());
         assert!(open_url_using(program.as_os_str(), "https://example.org/\nmalformed").is_err());
@@ -458,15 +459,16 @@ mod tests {
 
     #[test]
     fn document_opener_preserves_path_arguments_and_reports_viewer_failure(){
-        use std::os::unix::{fs::PermissionsExt,ffi::OsStringExt};
+        use std::os::unix::{fs::symlink,ffi::OsStringExt};
         let dir=tempfile::tempdir().unwrap();let program=dir.path().join("viewer");
-        std::fs::write(&program,"#!/bin/sh\nprintf '%s' \"$1\" > \"$0.args\"\n").unwrap();
-        std::fs::set_permissions(&program,std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/record-argument.sh"), &program).unwrap();
+
         let path=dir.path().join(std::ffi::OsString::from_vec(b"literal-$(no-exec)-\xff.txt".to_vec()));
         open_document_using(program.as_os_str(),&path).unwrap();
         use std::os::unix::ffi::OsStrExt;
         assert_eq!(std::fs::read(program.with_extension("args")).unwrap(),path.as_os_str().as_bytes());
-        std::fs::write(&program,"#!/bin/sh\nexit 7\n").unwrap();
+        std::fs::remove_file(&program).unwrap();
+        symlink("/bin/false", &program).unwrap();
         assert!(open_document_using(program.as_os_str(),&path).is_err());
         assert!(open_document_using(program.as_os_str(),std::path::Path::new("relative")).is_err());
     }

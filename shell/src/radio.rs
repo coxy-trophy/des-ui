@@ -206,6 +206,15 @@ pub fn parse_vpns(output: &str) -> Vec<Link> {
     vpns
 }
 
+/// No shell or stored secret. NetworkManager owns the interactive prompt.
+pub(crate) fn vpn_prompt(name: &str) -> Result<Vec<String>, String> {
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err("Invalid VPN profile name.".into());
+    }
+    Ok(["/usr/bin/nmcli", "--ask", "connection", "up", "id", name]
+        .into_iter().map(str::to_owned).collect())
+}
+
 /// The kind of VPN a settings file is for, going by its name: what `nmcli connection
 /// import` is to be told.
 pub fn vpn_kind(path: &str) -> Option<&'static str> {
@@ -593,7 +602,8 @@ impl Radio {
     }
 
     /// Cables and VPNs, under the Wi-Fi networks.
-    pub fn show_links(&mut self, ui: &mut Ui, theme: &Theme) {
+    pub fn show_links(&mut self, ui: &mut Ui, theme: &Theme) -> Option<String> {
+        let mut prompt = None;
         let (found, links, working, problem, stale) = {
             let state = self.links.lock().unwrap();
             let stale = state.refreshed.is_none_or(|at| at.elapsed() > Duration::from_secs(12));
@@ -602,9 +612,7 @@ impl Radio {
         if stale && working.is_none() {
             self.links_do("READING", Vec::new());
         }
-        if found.is_none() {
-            return;
-        }
+        found?;
         let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<String>>();
 
         ui.add_space(26.0);
@@ -678,8 +686,13 @@ impl Radio {
                     if ui::button(ui, theme, "DISCONNECT", None, false).clicked() {
                         self.links_do("DISCONNECTING", vec![args(&["connection", "down", "id", &link.name])]);
                     }
-                } else if ui::button(ui, theme, "CONNECT", None, true).clicked() {
-                    self.links_do("CONNECTING", vec![args(&["connection", "up", "id", &link.name])]);
+                } else {
+                    if ui::button(ui, theme, "CONNECT", None, true).clicked() {
+                        self.links_do("CONNECTING", vec![args(&["connection", "up", "id", &link.name])]);
+                    }
+                    if ui::button(ui, theme, "ASK IN TERMINAL", None, false).clicked() {
+                        prompt = Some(link.name.clone());
+                    }
                 }
                 if ui::button(ui, theme, "FORGET", None, false).clicked() {
                     self.links_do("FORGETTING", vec![args(&["connection", "delete", "id", &link.name])]);
@@ -710,7 +723,9 @@ impl Radio {
             }
         });
         ui.add_space(8.0);
-        ui::text(ui, "A VPN that asks for a password each time needs it saved first.", ui::mono(12.0), ui::LABEL);
+        ui::text(ui, "Use ASK IN TERMINAL for a password or one-time code.", ui::mono(12.0), ui::LABEL);
+        if prompt.is_some() { self.links.lock().unwrap().refreshed = None; }
+        prompt
     }
 
     /// What the device being paired asks, with the means to answer. Returns whether
@@ -1496,6 +1511,14 @@ mod tests {
         assert_eq!(split_terse(r" :40::Cafe\: upstairs", 4), [" ", "40", "", "Cafe: upstairs"]);
         assert_eq!(split_terse("802-11-wireless:My:Net", 2), ["802-11-wireless", "My:Net"]);
         assert_eq!(split_terse(r"a\\b:c", 2), [r"a\b", "c"]);
+    }
+
+    #[test]
+    fn vpn_prompt_passes_a_single_literal_name_and_no_secret() {
+        let name = "Office VPN (west) $HOME";
+        assert_eq!(vpn_prompt(name).unwrap(), ["/usr/bin/nmcli", "--ask", "connection", "up", "id", name]);
+        assert!(vpn_prompt("two\nlines").is_err());
+        assert!(vpn_prompt("").is_err());
     }
 
     #[test]

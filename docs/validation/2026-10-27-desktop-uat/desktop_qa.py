@@ -1,6 +1,6 @@
 import os,time,json,subprocess,shutil,pathlib,urllib.parse,struct
 from evdev import UInput,AbsInfo,ecodes as e
-ROOT=pathlib.Path('/home/coxy/Locker/desui/des-ui/docs/validation/2026-10-27-desktop-uat')
+ROOT=pathlib.Path(__file__).resolve().parent
 class Desktop:
  def __enter__(self):
   self.keyboard=UInput({e.EV_KEY:list(range(1,249)),e.EV_REL:[e.REL_X,e.REL_Y,e.REL_WHEEL]},name='DEs-UI validation keyboard')
