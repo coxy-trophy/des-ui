@@ -109,6 +109,21 @@ impl SysMon {
         let (latest, stop) = watch_samples(move || {
             sampler.get_or_insert_with(Sampler::new).sample()
         });
+        Self::with_sources(latest, stop, watch_volume())
+    }
+
+    /// Deterministic panel and alarm fixtures never poll the host in the background.
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        let (stop, _) = mpsc::channel();
+        Self::with_sources(Arc::new(Mutex::new(None)), stop, Arc::new(AtomicU8::new(NO_VOLUME)))
+    }
+
+    fn with_sources(
+        latest: Arc<Mutex<Option<Snapshot>>>,
+        stop: mpsc::Sender<()>,
+        volume: Arc<AtomicU8>,
+    ) -> Self {
         let host = System::host_name().unwrap_or_else(|| "localhost".into());
         let os = System::name().unwrap_or_else(|| "Linux".into());
         let kernel = System::kernel_version().unwrap_or_default();
@@ -153,7 +168,7 @@ impl SysMon {
             power: None,
             brightness: None,
             wifi: None,
-            volume: watch_volume(),
+            volume,
             remote: None,
             local: None,
             remote_uptime: None,
@@ -805,7 +820,7 @@ mod tests {
 
     #[test]
     fn processor_warning_opt_out_keeps_other_alarms_and_readings() {
-        let mut mon = SysMon::new();
+        let mut mon = SysMon::fixture();
         mon.set_processor_temperature_warnings(false);
         let mut snapshot = Snapshot::default();
         snapshot.temps = vec![Temperature { label: "CPU".into(), degrees: 95.0 }];
@@ -849,7 +864,7 @@ mod tests {
 
     #[test]
     fn tick_does_not_take_a_sample_on_the_calling_thread() {
-        let mut mon = SysMon::new();
+        let mut mon = SysMon::fixture();
         let latest = mon.latest.clone();
         let publishing = latest.lock().unwrap();
         let (completed, done) = mpsc::channel();
@@ -880,9 +895,7 @@ mod tests {
             released.recv().unwrap();
             Snapshot::default()
         });
-        let mut mon = SysMon::new();
-        mon.latest = latest;
-        mon._stop = stop;
+        let mut mon = SysMon::with_sources(latest, stop, Arc::new(AtomicU8::new(NO_VOLUME)));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let start = Instant::now();
         for _ in 0..100 { mon.tick(); }
@@ -896,10 +909,7 @@ mod tests {
     #[test]
     fn a_followed_host_takes_the_panels_and_hands_them_back_with_local_history() {
         // A monitor fed by hand: no worker, one slot it reads from on each tick.
-        let (stop, _) = mpsc::channel();
-        let mut mon = SysMon::new();
-        mon.latest = Arc::new(Mutex::new(None));
-        mon._stop = stop;
+        let mut mon = SysMon::fixture();
         let local = |used: u64| {
             let mut snapshot = Snapshot::default();
             snapshot.mem_total = 100;
@@ -957,15 +967,13 @@ mod tests {
             sample.mem_total = value;
             sample.clone()
         });
-        let mut mon = SysMon::new();
-        mon.latest = latest.clone();
-        mon._stop = stop;
+        let mut mon = SysMon::with_sources(latest.clone(), stop, Arc::new(AtomicU8::new(NO_VOLUME)));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let ready = latest.lock().unwrap().as_ref().is_some_and(|sample| sample.mem_total >= 2);
             if ready { break; }
             assert!(Instant::now() < deadline, "second background sample did not arrive");
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(10));
         }
         mon.tick();
         assert!(mon.mem_total >= 2);
@@ -1005,7 +1013,7 @@ mod tests {
 
     #[test]
     fn tick_queues_alerts_until_taken_and_bounds_them() {
-        let mut mon = SysMon::new();
+        let mut mon = SysMon::fixture();
         assert!(mon.take_alerts().is_empty());
         for i in 0..(PENDING_ALERTS + 4) {
             mon.alerts.push(Alert { kind: AlertKind::Service, title: format!("{i}"), body: String::new(), urgent: false });
@@ -1013,8 +1021,7 @@ mod tests {
         let mut snapshot = Snapshot::default();
         snapshot.mem_total = 100;
         snapshot.mem_used = 96;
-        // A slot of its own, so the real sampler cannot overwrite the planted sample.
-        mon.latest = Arc::new(Mutex::new(Some(snapshot)));
+        *mon.latest.lock().unwrap() = Some(snapshot);
         mon.tick();
         let alerts = mon.take_alerts();
         assert_eq!(alerts.len(), PENDING_ALERTS);
@@ -1035,10 +1042,12 @@ mod tests {
     #[test]
     fn samples_have_sane_values() {
         let mut mon = SysMon::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Exercise the real worker once. Host probes include bounded subprocesses
+        // and may share a busy CI runner with the rest of the workspace.
+        let deadline = Instant::now() + Duration::from_secs(15);
         while mon.mem_total == 0 && Instant::now() < deadline {
             mon.tick();
-            std::thread::yield_now();
+            if mon.mem_total == 0 { std::thread::sleep(Duration::from_millis(10)); }
         }
         assert!(mon.mem_total > 0, "background sample did not arrive before deadline");
         assert!(mon.mem_used <= mon.mem_total);

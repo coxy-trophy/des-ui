@@ -624,7 +624,7 @@ mod status_island_tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx, None, None);
         let theme = Theme::load("signal");
-        let mut mon = SysMon::new();
+        let mut mon = SysMon::fixture();
         mon.wifi = Some(80);
         mon.power = Some(crate::sysmon::Battery { percent: 14, plugged: false, minutes: Some(81) });
         let band = Rect::from_min_size(pos2(0.0, 1080.0 - des_common::STATUS_HEIGHT), vec2(width, des_common::STATUS_HEIGHT));
@@ -688,7 +688,7 @@ mod right_column_tests {
         ui::install_fonts(&ctx, None, None);
         ctx.style_mut(|style| style.spacing.interact_size = vec2(30.0, 30.0));
         let theme = Theme::load("signal");
-        let mon = SysMon::new();
+        let mon = SysMon::fixture();
         let widgets = crate::widgets::Widgets::new(ctx.clone());
         let mut companion = Companion::default();
         let output = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), area.max.to_vec2() + vec2(20.0, 20.0))), ..Default::default() }, |ctx| {
@@ -1670,7 +1670,7 @@ mod left_footer_tests {
             let ctx = eframe::egui::Context::default();
             ui::install_fonts(&ctx,None,None);
             let theme = Theme::load("signal");
-            let mon = SysMon::new();
+            let mon = SysMon::fixture();
             let widgets = crate::widgets::Widgets::new(ctx.clone());
             let mut pet = crate::pet::Pet::new("crab");
             let area = Rect::from_min_size(pos2(20.0,20.0),vec2(192.0,height));
@@ -1703,7 +1703,7 @@ mod integrity_row_tests {
         let ctx = eframe::egui::Context::default();
         ui::install_fonts(&ctx, None, None);
         let theme = Theme::load("signal");
-        let mut mon = SysMon::new();
+        let mut mon = SysMon::fixture();
         if remote { mon.remote = Some(crate::sysmon::Following { name: "build-host".into(), live: true, word: "" }); }
         let widgets = crate::widgets::Widgets::new(ctx.clone());
         let mut pet = crate::pet::Pet::new("crab");
